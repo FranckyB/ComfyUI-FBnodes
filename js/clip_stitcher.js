@@ -3,7 +3,8 @@
  *
  * Each row shows the clip and the in, out and fade that are set. Trim opens
  * an editor with the picture, the same in/out rail as Load Video+, and the
- * fade drawn on that rail. The last clip's fade goes to black; every other
+ * fade drawn on that rail. The first clip can fade in from black; that control
+ * is only in the trim editor. The last clip's fade goes to black; every other
  * fade crossfades into the next clip. clip_list holds the stack as JSON.
  * The old length widgets stay hidden so a workflow saved before still loads.
  */
@@ -57,6 +58,7 @@ function clipOf(entry, blend) {
         in_frame: Math.max(0, Math.round(Number(entry.in_frame) || 0)),
         out_frame: Math.max(0, Math.round(Number(entry.out_frame) || 0)),
         blend: Number.isFinite(Number(entry.blend)) ? Math.max(0, Number(entry.blend)) : blend,
+        fade_in: Number.isFinite(Number(entry.fade_in)) ? Math.max(0, Number(entry.fade_in)) : 0,
     };
 }
 
@@ -114,6 +116,9 @@ function setupNode(node) {
         return -1;
     };
     const fadeWord = (entry) => (list.entries.indexOf(entry) === lastOn() ? "Fade" : "Blend");
+    // The first clip that will play. Its fade-in is only edited in the trim window.
+    const firstOn = () => list.entries.findIndex((item) => item.enabled !== false);
+    const isLead = (entry) => list.entries.indexOf(entry) === firstOn();
 
     const readyOf = (entry) => {
         const info = infoCache.get(`${entry.source}|${entry.file}`);
@@ -136,6 +141,12 @@ function setupNode(node) {
         entry.trim = true;
         entry.in_frame = start;
         entry.out_frame = Math.min(last, Math.max(start, Math.round(seconds * info.fps) - 1));
+    }
+    function writeFadeIn(entry, seconds) {
+        const info = readyOf(entry);
+        const span = info ? spanOf(entry, info) : null;
+        const room = span?.fps > 0 ? (span.stop - span.start + 1) / span.fps : seconds;
+        entry.fade_in = Math.min(room, Math.max(0, seconds));
     }
     function writeFade(entry, seconds) {
         const info = readyOf(entry);
@@ -177,7 +188,10 @@ function setupNode(node) {
         let inn = null;
         let out = null;
         let fade = null;
+        let fadeIn = null;
+        const lead = isLead(entry);
         const fadeSep = el("span", "fbui-sep", fadeWord(entry));
+        const fadeInSep = el("span", "fbui-sep", "Fade in");
 
         const dialog = openModal({
             title: clipLabel(entry),
@@ -222,18 +236,28 @@ function setupNode(node) {
             const info = readyInfo();
             const { count, last, fps, start, stop } = spanOf(entry, info);
             const headFrame = video?.duration && fps > 0 ? Math.round(video.currentTime * fps) : start;
-            const fadeFrames = fps > 0 ? Math.min(stop - start + 1, Math.round(Number(entry.blend) * fps)) : 0;
+            const room = Math.max(0, stop - start + 1);
+            const fadeFrames = fps > 0 ? Math.min(room, Math.round(Number(entry.blend) * fps)) : 0;
             const fadeAt = Math.max(start, stop - Math.max(0, fadeFrames - 1));
+            const inFrames = lead && fps > 0 ? Math.min(room, Math.round(Number(entry.fade_in) * fps)) : 0;
+            const fadeInAt = Math.min(stop, start + Math.max(0, inFrames - 1));
             track?.set({
                 start: last > 0 ? start / last : 0,
                 stop: last > 0 ? stop / last : 1,
                 head: last > 0 ? Math.max(0, Math.min(last, headFrame)) / last : 0,
                 fade: last > 0 ? fadeAt / last : 1,
+                fadeIn: lead && last > 0 ? fadeInAt / last : null,
             });
-            inn?.set(start);
-            out?.set(stop);
-            fade?.setRange({ max: fps > 0 ? (stop - start + 1) / fps : 1000 });
+            const maxSec = fps > 0 ? count / fps : 0;
+            inn?.setRange({ max: maxSec });
+            out?.setRange({ max: maxSec });
+            inn?.set(fps > 0 ? start / fps : 0);
+            out?.set(fps > 0 ? (stop + 1) / fps : 0);
+            const spanSec = fps > 0 ? room / fps : 0;
+            fade?.setRange({ max: spanSec || 1000 });
             fade?.set(entry.blend);
+            fadeIn?.setRange({ max: spanSec || 1000 });
+            fadeIn?.set(entry.fade_in || 0);
             fadeSep.textContent = fadeWord(entry);
             fadeSep.title = fadeSep.textContent === "Fade"
                 ? "Seconds this clip fades to black, picture and audio."
@@ -288,7 +312,7 @@ function setupNode(node) {
             stage.prepend(video);
 
             track = rangeRail({
-                title: "Drag an edge to set the first or last frame. The gold mark is the fade.",
+                title: "Drag an edge to set the in or out point. Gold marks are the fades.",
                 onEdge(edge, fraction, settled) {
                     const { last, start, stop } = spanOf(entry, info);
                     const frame = Math.round(fraction * last);
@@ -313,6 +337,17 @@ function setupNode(node) {
                     paint();
                     if (settled) settle();
                 },
+                ...(lead ? {
+                    onFadeIn(fraction, settled) {
+                        const { last, fps, start, stop } = spanOf(entry, info);
+                        const frame = Math.round(fraction * last);
+                        const at = Math.min(stop, Math.max(start, frame));
+                        const frames = at <= start ? 0 : at - start + 1;
+                        entry.fade_in = fps > 0 ? Math.round((frames / fps) * 10) / 10 : 0;
+                        paint();
+                        if (settled) settle();
+                    },
+                } : {}),
                 onSeek: (fraction) => {
                     hideFrame();
                     const { count, last } = spanOf(entry, info);
@@ -325,31 +360,26 @@ function setupNode(node) {
             railRow.append(track.root);
             body.insertBefore(railRow, framesRow);
 
-            const { last, start, stop, fps } = spanOf(entry, info);
+            const { start, stop, fps, count } = spanOf(entry, info);
+            const maxSec = fps > 0 ? count / fps : 0;
             const inField = el("div", "fbui-field");
             const outField = el("div", "fbui-field");
             inn = makeScrub({
-                value: start, min: 0, max: last, step: 1, fineStep: 1, decimals: 0,
-                title: "First frame, included",
+                value: fps > 0 ? start / fps : 0, min: 0, max: maxSec, step: 0.1, fineStep: 0.01, decimals: 1, unit: "s",
+                title: "In point, in seconds",
                 onChange: (value) => {
-                    const edge = spanOf(entry, info).stop;
-                    entry.trim = true;
-                    entry.in_frame = Math.min(Math.max(0, Math.round(value)), edge);
-                    entry.out_frame = edge;
-                    showFrame(entry.in_frame);
+                    writeIn(entry, value);
+                    showFrame(spanOf(entry, info).start);
                     paint();
                 },
                 onSettle: settle,
             });
             out = makeScrub({
-                value: stop, min: 0, max: last, step: 1, fineStep: 1, decimals: 0,
-                title: "Last frame, included",
+                value: fps > 0 ? (stop + 1) / fps : 0, min: 0, max: maxSec, step: 0.1, fineStep: 0.01, decimals: 1, unit: "s",
+                title: "Out point, in seconds",
                 onChange: (value) => {
-                    const edge = spanOf(entry, info).start;
-                    entry.trim = true;
-                    entry.out_frame = Math.max(Math.round(value), edge);
-                    entry.in_frame = edge;
-                    showFrame(entry.out_frame);
+                    writeOut(entry, value);
+                    showFrame(spanOf(entry, info).stop);
                     paint();
                 },
                 onSettle: settle,
@@ -370,10 +400,28 @@ function setupNode(node) {
             inField.append(inn.root);
             outField.append(out.root);
             fadeField.append(fade.root);
-            const framesLabel = el("span", "fbui-label", "Frames");
-            framesLabel.title = "First and last frame of the clip, both included";
+            const framesLabel = el("span", "fbui-label", "Time");
+            framesLabel.title = "In and out points, in seconds";
             const frames = el("div", "fbui-control");
-            frames.append(el("span", "fbui-sep", "In"), inField, el("span", "fbui-sep", "·"), el("span", "fbui-sep", "Out"), outField, el("span", "fbui-sep", "·"), fadeSep, fadeField);
+            const fields = [el("span", "fbui-sep", "In"), inField, el("span", "fbui-sep", "·"), el("span", "fbui-sep", "Out"), outField];
+            if (lead) {
+                const fadeInField = el("div", "fbui-field");
+                fadeIn = makeScrub({
+                    value: entry.fade_in || 0, min: 0, max: fps > 0 ? (stop - start + 1) / fps : 1000,
+                    step: 0.1, fineStep: 0.1, decimals: 1, unit: "s",
+                    title: "Seconds this clip fades in from black, picture and audio",
+                    onChange: (value) => {
+                        writeFadeIn(entry, value);
+                        paint();
+                    },
+                    onSettle: settle,
+                });
+                fadeInSep.title = fadeIn.root.title;
+                fadeInField.append(fadeIn.root);
+                fields.push(el("span", "fbui-sep", "·"), fadeInSep, fadeInField);
+            }
+            fields.push(el("span", "fbui-sep", "·"), fadeSep, fadeField);
+            frames.append(...fields);
             framesRow.append(framesLabel, frames);
             framesRow.hidden = caption.hidden = false;
             paint();
@@ -393,7 +441,7 @@ function setupNode(node) {
             title: "Open the trim editor",
             onClick: () => openTrimEditor(entry),
         });
-        trim.classList.toggle("primary", entry.trim === true);
+        trim.classList.toggle("primary", entry.trim === true || (isLead(entry) && Number(entry.fade_in) > 0));
         const info = readyOf(entry);
         const span = info ? spanOf(entry, info) : null;
         const fps = span?.fps || 0;
@@ -482,6 +530,7 @@ if (!document.getElementById(CSS_ID)) {
 .fbnodes-trim .fbui-stage{height:min(520px, 58vh)}
 .fbnodes-trim .fbui-row.panel{height:28px}
 .fbui-range-fade{position:absolute;top:10px;height:5px;pointer-events:none;background:linear-gradient(90deg, transparent, #e0a040)}
+.fbui-range-fade.in{background:linear-gradient(90deg, #e0a040, transparent)}
 .fbui-range-edge.fade{top:1px;height:8px;background:#e0a040}
 `;
     document.head.append(style);

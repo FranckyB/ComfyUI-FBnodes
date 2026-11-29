@@ -662,14 +662,16 @@ class SaveVideoPlus:
         # Build metadata dict for MP4 container
         metadata_dict = {}
         if not args.disable_metadata:
-            if metadata is not None:
-                # Connected metadata replaces the default workflow/prompt metadata
+            parsed = None
+            if metadata:
+                # A connected JSON object replaces the workflow metadata. An empty
+                # string, from a stitch that found no tags, keeps the normal workflow.
                 try:
                     parsed = json.loads(metadata)
-                    if isinstance(parsed, dict):
-                        metadata_dict.update(parsed)
                 except (json.JSONDecodeError, TypeError):
-                    pass
+                    parsed = None
+            if isinstance(parsed, dict) and parsed:
+                metadata_dict.update(parsed)
             else:
                 if extra_pnginfo is not None:
                     metadata_dict.update(extra_pnginfo)

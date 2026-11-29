@@ -249,21 +249,25 @@ export function rail({ onSeek, title = "" } = {}) {
 
 // A rail with in and out edges and a playhead, for trimming: press near an
 // edge to move it, anywhere else to move the playhead. `fade` (0..1) is the
-// start of a fade painted up to the out edge; press it to drag that edge.
-// rangeRail({ onEdge(edge, fraction, settled), onSeek(fraction, settled), onFade(fraction, settled) })
-//   -> { root, set({ start, stop, head, fade }) } with edge "in" | "out", all 0..1.
-export function rangeRail({ onEdge, onSeek, onFade, title = "" } = {}) {
+// start of a fade painted up to the out edge. `fadeIn` is the end of a fade
+// painted from the in edge. Press either mark to drag it.
+// rangeRail({ onEdge(edge, fraction, settled), onSeek(fraction, settled), onFade(fraction, settled), onFadeIn(fraction, settled) })
+//   -> { root, set({ start, stop, head, fade, fadeIn }) } with edge "in" | "out", all 0..1.
+export function rangeRail({ onEdge, onSeek, onFade, onFadeIn, title = "" } = {}) {
   const root = el("div", "fbui-rail fbui-range");
   const fill = el("div", "fbui-range-fill");
   const fadeFill = el("div", "fbui-range-fade");
+  const fadeInFill = el("div", "fbui-range-fade in");
   const edgeIn = el("div", "fbui-range-edge");
   const edgeOut = el("div", "fbui-range-edge");
   const fadeEdge = el("div", "fbui-range-edge fade");
+  const fadeInEdge = el("div", "fbui-range-edge fade in");
   fadeEdge.title = "Drag to set how long the clip fades";
+  fadeInEdge.title = "Drag to set how long the clip fades in";
   const head = el("div", "fbui-rail-head");
-  root.append(fill, fadeFill, edgeIn, edgeOut, fadeEdge, head);
+  root.append(fill, fadeInFill, fadeFill, edgeIn, edgeOut, fadeInEdge, fadeEdge, head);
   if (title) root.title = title;
-  let shown = { start: 0, stop: 1, head: 0, fade: null };
+  let shown = { start: 0, stop: 1, head: 0, fade: null, fadeIn: null };
   let drag = null;
   const at = (event) => {
     const box = root.getBoundingClientRect();
@@ -272,6 +276,7 @@ export function rangeRail({ onEdge, onSeek, onFade, title = "" } = {}) {
   const send = (event, settled) => {
     if (drag === "head") onSeek?.(at(event), settled);
     else if (drag === "fade") onFade?.(at(event), settled);
+    else if (drag === "fadeIn") onFadeIn?.(at(event), settled);
     else onEdge?.(drag, at(event), settled);
   };
   root.addEventListener("pointerdown", (event) => {
@@ -287,8 +292,14 @@ export function rangeRail({ onEdge, onSeek, onFade, title = "" } = {}) {
     const toIn = Math.abs(x - shown.start) * width;
     const toOut = Math.abs(x - shown.stop) * width;
     const fadeOn = typeof shown.fade === "number" && onFade;
+    const fadeInOn = typeof shown.fadeIn === "number" && onFadeIn;
     const toFade = fadeOn ? Math.abs(x - shown.fade) * width : Infinity;
-    if (fadeOn && toOut > 4 && toFade <= 8 && toFade <= toIn && x <= shown.stop) drag = "fade";
+    const toFadeIn = fadeInOn ? Math.abs(x - shown.fadeIn) * width : Infinity;
+    // A fade of zero sits on an edge: that edge keeps a press within 4px.
+    const fadeHit = fadeOn && toOut > 4 && toFade <= 8 && toFade <= toIn && x <= shown.stop;
+    const fadeInHit = fadeInOn && toIn > 4 && toFadeIn <= 8 && toFadeIn <= toOut && x >= shown.start;
+    if (fadeHit && (!fadeInHit || toFade <= toFadeIn)) drag = "fade";
+    else if (fadeInHit) drag = "fadeIn";
     else drag = Math.min(toIn, toOut) > 8 ? "head" : toIn < toOut || (toIn === toOut && x < shown.start) ? "in" : "out";
     send(event, false);
   });
@@ -321,6 +332,15 @@ export function rangeRail({ onEdge, onSeek, onFade, title = "" } = {}) {
         fadeFill.style.left = pct(fadeAt);
         fadeFill.style.width = pct(Math.max(0, shown.stop - fadeAt));
         fadeEdge.style.left = pct(fadeAt);
+      }
+      const fadeInAt = shown.fadeIn;
+      const hasFadeIn = typeof fadeInAt === "number";
+      fadeInEdge.hidden = !hasFadeIn;
+      fadeInFill.hidden = !hasFadeIn || fadeInAt <= shown.start;
+      if (hasFadeIn) {
+        fadeInFill.style.left = pct(shown.start);
+        fadeInFill.style.width = pct(Math.max(0, fadeInAt - shown.start));
+        fadeInEdge.style.left = pct(fadeInAt);
       }
     },
   };

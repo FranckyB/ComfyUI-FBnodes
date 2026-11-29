@@ -6,70 +6,79 @@ Each clip keeps the frames from its in point to its out point. Its blend is a
 crossfade into the next clip. The last clip's blend fades to black, picture
 and audio together.
 
-Reuses the VACE Stitcher's video/audio loading helpers.
+Whole clips with no fade are passed through as the source files. A cut, a
+fade in on the first clip, or a fade out is rendered with ffmpeg into one
+video file, so Save Video+ can copy it when Custom encoding is off.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import subprocess
+import uuid
+from fractions import Fraction
 
-import torch
 import av
-
+import folder_paths
 from comfy_api.latest import InputImpl
 
-from .vace_stitcher import (
-    load_video_file,
-    load_video_audio,
-    resolve_clip_entry_path,
-    _to_stereo_waveform,
-    _resample_waveform_linear,
-)
+from .vace_stitcher import resolve_clip_entry_path
 
 
-def _probe_video(file_path: str):
-    """Return (fps, width, height, frame_count) for a video file."""
-    with av.open(file_path, mode='r') as container:
+def probe_clip(file_path):
+    """fps, size, frame count, codec and whether the file has audio."""
+    with av.open(file_path, mode="r") as container:
         stream = container.streams.video[0]
-        fps = 0.0
-        if stream.average_rate:
-            fps = float(stream.average_rate)
-        elif stream.guessed_rate:
-            fps = float(stream.guessed_rate)
-        width = int(stream.codec_context.width or 0)
-        height = int(stream.codec_context.height or 0)
-        return fps, width, height
+        rate = stream.average_rate or stream.guessed_rate or Fraction(16, 1)
+        fps = float(rate)
+        codec = stream.codec.canonical_name if stream.codec else ""
+        frames = int(stream.frames or 0)
+        if frames <= 0 and stream.duration and stream.time_base:
+            frames = int(round(float(stream.duration * stream.time_base) * fps))
+        audio = next((item for item in container.streams if item.type == "audio"), None)
+        sample_rate = 0
+        if audio is not None:
+            sample_rate = int(getattr(audio, "sample_rate", 0) or getattr(audio, "rate", 0) or audio.codec_context.sample_rate or 0)
+        if frames <= 0:
+            frames = sum(1 for _ in container.decode(stream))
+        return {
+            "fps": fps,
+            "rate": rate,
+            "width": int(stream.codec_context.width or 0),
+            "height": int(stream.codec_context.height or 0),
+            "frames": frames,
+            "codec": codec or "h264",
+            "pix_fmt": _pix_fmt(stream),
+            "audio": audio is not None,
+            "sample_rate": sample_rate or 48000,
+            "metadata": _clip_metadata(container),
+        }
 
 
-def _extract_audio_window(payload, start_frame: int, end_frame: int, samples_per_frame: float, seg_samples: int) -> torch.Tensor:
-    """Extract audio samples matching [start_frame, end_frame), padding with silence."""
-    start_sample = int(round(start_frame * samples_per_frame))
-    end_sample = int(round(end_frame * samples_per_frame))
-    if payload is None or "waveform" not in payload:
-        return torch.zeros((1, 2, seg_samples), dtype=torch.float32)
-    w = payload["waveform"]
-    channels = w.shape[-2]
-    total = w.shape[-1]
-    if start_sample >= total:
-        return torch.zeros((1, channels, seg_samples), dtype=w.dtype, device=w.device)
-    if end_sample <= 0:
-        return torch.zeros((1, channels, seg_samples), dtype=w.dtype, device=w.device)
-    pre_pad = max(0, -start_sample)
-    post_pad = max(0, end_sample - total)
-    s = max(0, start_sample)
-    e = min(total, end_sample)
-    chunk = w[..., s:e]
-    if pre_pad > 0:
-        chunk = torch.cat([torch.zeros((1, channels, pre_pad), dtype=w.dtype, device=w.device), chunk], dim=-1)
-    if post_pad > 0:
-        chunk = torch.cat([chunk, torch.zeros((1, channels, post_pad), dtype=w.dtype, device=w.device)], dim=-1)
-    # Trim/pad to exact seg_samples length.
-    if chunk.shape[-1] > seg_samples:
-        chunk = chunk[..., :seg_samples]
-    elif chunk.shape[-1] < seg_samples:
-        chunk = torch.nn.functional.pad(chunk, (0, seg_samples - chunk.shape[-1]))
-    return chunk
+def _clip_metadata(container):
+    meta = {}
+    for key, value in container.metadata.items():
+        if key and value:
+            meta[str(key)] = value if isinstance(value, str) else str(value)
+    return meta
+
+
+def first_metadata(metas):
+    """JSON of the first clip that has container tags, or "" when none do."""
+    for meta in metas:
+        if isinstance(meta, dict) and meta:
+            return json.dumps(meta)
+    return ""
+
+
+def _pix_fmt(stream):
+    fmt = getattr(stream, "format", None)
+    name = getattr(fmt, "name", None)
+    if name:
+        return name
+    ctx_fmt = getattr(stream.codec_context, "format", None)
+    return getattr(ctx_fmt, "name", None) or "yuv420p"
 
 
 def clip_span(entry, count):
@@ -99,8 +108,17 @@ def keeps_whole_file(entry):
     return int(entry.get("in_frame") or 0) <= 0 and int(entry.get("out_frame") or 0) <= 0
 
 
+def fade_in_frames(entry, fps):
+    """Frames the first clip fades in from black. Missing or zero stays off."""
+    raw = entry.get("fade_in") if isinstance(entry, dict) else None
+    seconds = 0.0 if raw is None else float(raw)
+    return max(0, int(round(max(0.0, seconds) * float(fps or 0.0))))
+
+
 def can_pass_through(entries, fps, fallback):
     """True when the stack is the source files joined, with nothing mixed or cut."""
+    if entries and fade_in_frames(entries[0], fps) > 0:
+        return False
     return all(keeps_whole_file(entry) and blend_frames(entry, fps, fallback) == 0 for entry in entries)
 
 
@@ -110,6 +128,145 @@ def direct_video(paths):
     if len(videos) == 1:
         return videos[0]
     return InputImpl.VideoFromList(videos)
+
+
+def _fmt_seconds(frames, fps):
+    return f"{(int(frames) / float(fps)):.6f}"
+
+
+def _fmt_fps(fps):
+    numerator = getattr(fps, "numerator", None)
+    denominator = getattr(fps, "denominator", None)
+    if numerator and denominator:
+        return f"{numerator}/{denominator}"
+    return f"{float(fps):.6f}"
+
+
+def stitch_filter(segments, fps, pix_fmt, sample_rate):
+    """ffmpeg filter_complex for trimmed clips.
+
+    blend on each clip is a frame count: a crossfade into the next clip, or a
+    fade to black on the last clip. fade_in on the first clip fades in from
+    black. Returns the graph and its video and audio labels.
+    """
+    if not segments:
+        raise ValueError("Need at least 1 clip")
+    pix = pix_fmt or "yuv420p"
+    rate = int(sample_rate or 48000)
+    fps_text = _fmt_fps(fps)
+    parts = []
+    durations = []
+    for index, seg in enumerate(segments):
+        start = int(seg["start"])
+        end = int(seg["end"])
+        kept = end - start
+        if kept <= 0:
+            raise ValueError("Clip has no frames")
+        durations.append(kept)
+        parts.append(
+            f"[{index}:v]trim=start_frame={start}:end_frame={end},setpts=PTS-STARTPTS,"
+            f"format={pix},setsar=1,fps={fps_text}[v{index}]"
+        )
+        dur = _fmt_seconds(kept, fps)
+        if seg.get("audio"):
+            parts.append(
+                f"[{index}:a]atrim=start={_fmt_seconds(start, fps)}:end={_fmt_seconds(end, fps)},"
+                f"asetpts=PTS-STARTPTS,apad=whole_dur={dur},atrim=0:{dur},"
+                f"aformat=sample_fmts=fltp:channel_layouts=stereo:sample_rates={rate}[a{index}]"
+            )
+        else:
+            parts.append(
+                f"anullsrc=sample_rate={rate}:channel_layout=stereo,atrim=0:{dur},asetpts=PTS-STARTPTS[a{index}]"
+            )
+
+    vlabel = "v0"
+    alabel = "a0"
+    opening = max(0, min(int(segments[0].get("fade_in") or 0), durations[0]))
+    if opening > 0:
+        dur = _fmt_seconds(opening, fps)
+        parts.append(f"[v0]fade=t=in:st=0:d={dur}:color=black[v0in]")
+        parts.append(f"[a0]afade=t=in:st=0:d={dur}[a0in]")
+        vlabel, alabel = "v0in", "a0in"
+    acc = durations[0]
+    for index in range(1, len(segments)):
+        blend = max(0, min(int(segments[index - 1]["blend"]), durations[index - 1], durations[index], acc))
+        # xfade needs a frame of the current timeline outside the dissolve.
+        if blend >= acc:
+            blend = acc - 1
+        if blend >= durations[index]:
+            blend = durations[index] - 1
+        out_v = f"vx{index}"
+        out_a = f"ax{index}"
+        if blend <= 0:
+            parts.append(f"[{vlabel}][v{index}]concat=n=2:v=1:a=0[{out_v}]")
+            parts.append(f"[{alabel}][a{index}]concat=n=2:v=0:a=1[{out_a}]")
+            acc += durations[index]
+        else:
+            fade = _fmt_seconds(blend, fps)
+            offset = _fmt_seconds(acc - blend, fps)
+            parts.append(f"[{vlabel}][v{index}]xfade=transition=fade:duration={fade}:offset={offset}[{out_v}]")
+            parts.append(f"[{alabel}][a{index}]acrossfade=d={fade}:c1=tri:c2=tri[{out_a}]")
+            acc = acc + durations[index] - blend
+        vlabel = out_v
+        alabel = out_a
+
+    fade_frames = max(0, min(int(segments[-1]["blend"]), durations[-1], acc))
+    if fade_frames > 0:
+        parts.append(
+            f"[{vlabel}]fade=t=out:st={_fmt_seconds(acc - fade_frames, fps)}:d={_fmt_seconds(fade_frames, fps)}:color=black[vout]"
+        )
+        parts.append(
+            f"[{alabel}]afade=t=out:st={_fmt_seconds(acc - fade_frames, fps)}:d={_fmt_seconds(fade_frames, fps)}[aout]"
+        )
+        vlabel, alabel = "vout", "aout"
+    return ";".join(parts), vlabel, alabel
+
+
+def output_encode(codec, pix_fmt):
+    """Container suffix and ffmpeg codec args matching the source picture."""
+    name = (codec or "h264").lower()
+    pix = pix_fmt or "yuv420p"
+    audio = ["-c:a", "aac", "-b:a", "192k"]
+    if name == "prores":
+        pix = pix if pix.startswith("yuv") else "yuv422p10le"
+        return ".mov", ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", pix, *audio]
+    if name in ("hevc", "h265"):
+        return ".mp4", ["-c:v", "libx265", "-crf", "16", "-preset", "fast", "-pix_fmt", pix, "-tag:v", "hvc1", "-x265-params", "log-level=error", *audio]
+    if name == "av1":
+        return ".mp4", ["-c:v", "libsvtav1", "-crf", "16", "-pix_fmt", pix, *audio]
+    if name in ("vp9", "vp8"):
+        return ".webm", ["-c:v", "libvpx-vp9", "-crf", "16", "-b:v", "0", "-pix_fmt", pix, "-c:a", "libopus", "-b:a", "128k"]
+    video = ["-c:v", "libx264", "-crf", "16", "-preset", "fast", "-pix_fmt", pix]
+    if "444" in pix:
+        video += ["-profile:v", "high444"]
+    elif "422" in pix:
+        video += ["-profile:v", "high422"]
+    elif "10" in pix or "12" in pix:
+        video += ["-profile:v", "high10"]
+    return ".mp4", video + audio
+
+
+def render_stitch(paths, segments, fps, pix_fmt, sample_rate, codec):
+    """Render cuts and fades to one file. The frames are not held in memory."""
+    graph, vlabel, alabel = stitch_filter(segments, fps, pix_fmt, sample_rate)
+    suffix, encode = output_encode(codec, pix_fmt)
+    if suffix in (".mp4", ".mov"):
+        encode = [*encode, "-movflags", "+faststart"]
+    folder = folder_paths.get_temp_directory()
+    os.makedirs(folder, exist_ok=True)
+    target = os.path.join(folder, f"clipstitch_{uuid.uuid4().hex}{suffix}")
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+    for path in paths:
+        cmd += ["-i", path]
+    cmd += ["-filter_complex", graph, "-map", f"[{vlabel}]", "-map", f"[{alabel}]", *encode, target]
+    print(f"[Clip Stitcher] Rendering {len(paths)} clip(s) with ffmpeg")
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0 or not os.path.isfile(target) or os.path.getsize(target) <= 0:
+        if os.path.isfile(target):
+            os.remove(target)
+        detail = (result.stderr or result.stdout or "ffmpeg failed").strip()
+        raise RuntimeError(detail)
+    return target
 
 
 class ClipStitcher:
@@ -147,14 +304,15 @@ class ClipStitcher:
             },
         }
 
-    RETURN_TYPES = ("VIDEO",)
-    RETURN_NAMES = ("video",)
+    RETURN_TYPES = ("VIDEO", "STRING")
+    RETURN_NAMES = ("video", "metadata")
     FUNCTION = "execute"
     OUTPUT_NODE = True
     CATEGORY = "FBnodes/Video"
     DESCRIPTION = (
         "Stack clips into one video. Trim each clip, then crossfade it into the next. "
-        "The last clip's blend fades to black, picture and audio."
+        "The last clip's blend fades to black, picture and audio. "
+        "metadata is the first clip that has any, ready for Save Video+."
     )
 
     @classmethod
@@ -166,7 +324,6 @@ class ClipStitcher:
         return float("nan")
 
     def execute(self, source_folder, clip_list, clip_duration, blend_duration):
-        # ── Parse clip list and resolve paths ──
         try:
             entries = json.loads(clip_list) if isinstance(clip_list, str) else clip_list
         except (json.JSONDecodeError, TypeError):
@@ -175,7 +332,7 @@ class ClipStitcher:
         if not isinstance(entries, list):
             entries = []
 
-        enabled = [e for e in entries if isinstance(e, dict) and e.get("enabled", True)]
+        enabled = [entry for entry in entries if isinstance(entry, dict) and entry.get("enabled", True)]
         if len(enabled) < 1:
             raise ValueError("Need at least 1 enabled clip. Use the Browse button to add clips.")
 
@@ -186,118 +343,49 @@ class ClipStitcher:
                 raise FileNotFoundError(f"Clip not found: {full or entry}")
             clip_files.append(full)
 
-        # ── Validate compatibility (format/fps/resolution) ──
         ext0 = os.path.splitext(clip_files[0])[1].lower()
-        if ext0 not in ('.mp4', '.webm', '.mov', '.avi'):
+        if ext0 not in (".mp4", ".webm", ".mov", ".avi"):
             raise ValueError(f"Unsupported file type: {ext0}. Only video files (.mp4, .webm, .mov, .avi) are supported.")
 
-        fps0, w0, h0 = _probe_video(clip_files[0])
-        for f in clip_files[1:]:
-            ext = os.path.splitext(f)[1].lower()
+        infos = [probe_clip(path) for path in clip_files]
+        first = infos[0]
+        for path, info in zip(clip_files, infos):
+            ext = os.path.splitext(path)[1].lower()
             if ext != ext0:
-                raise ValueError(f"Clip format mismatch: {os.path.basename(clip_files[0])} is {ext0} but {os.path.basename(f)} is {ext}.")
-            fps, w, h = _probe_video(f)
-            if abs(fps - fps0) > 0.01:
-                raise ValueError(f"Clip fps mismatch: {os.path.basename(clip_files[0])} is {fps0:.3f} but {os.path.basename(f)} is {fps:.3f}.")
-            if w != w0 or h != h0:
-                raise ValueError(f"Clip resolution mismatch: {os.path.basename(clip_files[0])} is {w0}x{h0} but {os.path.basename(f)} is {w}x{h}.")
+                raise ValueError(f"Clip format mismatch: {os.path.basename(clip_files[0])} is {ext0} but {os.path.basename(path)} is {ext}.")
+            if abs(info["fps"] - first["fps"]) > 0.01:
+                raise ValueError(f"Clip fps mismatch: {os.path.basename(clip_files[0])} is {first['fps']:.3f} but {os.path.basename(path)} is {info['fps']:.3f}.")
+            if info["width"] != first["width"] or info["height"] != first["height"]:
+                raise ValueError(
+                    f"Clip resolution mismatch: {os.path.basename(clip_files[0])} is {first['width']}x{first['height']} "
+                    f"but {os.path.basename(path)} is {info['width']}x{info['height']}."
+                )
 
-        fps = float(fps0 or 16.0)
-        print(f"[Clip Stitcher] {len(clip_files)} clips @ {fps:.3f} fps, {w0}x{h0}")
+        fps = float(first["fps"] or 16.0)
+        print(f"[Clip Stitcher] {len(clip_files)} clips @ {fps:.3f} fps, {first['width']}x{first['height']}")
+        metadata = first_metadata(info["metadata"] for info in infos)
 
         # Nothing was cut or mixed, so the original files go out as the video.
         # Save Video+ then copies them when Custom encoding is off.
         if can_pass_through(enabled, fps, blend_duration):
             print(f"[Clip Stitcher] Passing {len(clip_files)} clip(s) through without re-encoding")
-            return (direct_video(clip_files),)
+            return (direct_video(clip_files), metadata)
 
-        # ── Load clip pixels ──
-        clip_pixels = [load_video_file(f) for f in clip_files]  # each (T, H, W, 3) float32
-
-        # ── Load + normalize clip audio ──
-        clip_audio = []
-        first_audio_sr = None
-        for f in clip_files:
-            waveform, sample_rate = load_video_audio(f)
-            if waveform is None:
-                clip_audio.append(None)
-                continue
-            if first_audio_sr is None:
-                first_audio_sr = int(sample_rate)
-            clip_audio.append({"waveform": waveform.to(torch.float32).contiguous(), "sample_rate": int(sample_rate)})
-
-        target_sr = int(first_audio_sr or 44100)
-        for i, payload in enumerate(clip_audio):
-            if payload is None:
-                continue
-            w = payload["waveform"]
-            sr = int(payload["sample_rate"])
-            if sr != target_sr:
-                w = _resample_waveform_linear(w, sr, target_sr)
-            clip_audio[i] = {"waveform": _to_stereo_waveform(w).contiguous(), "sample_rate": target_sr}
-
-        # Each clip contributes its trimmed window. Its blend overlaps the next
-        # clip; the last blend fades that clip out to black.
-        samples_per_frame = target_sr / fps
         segments = []
-        audio_segments = []
-        blends = []
-        for entry, pixels, payload in zip(enabled, clip_pixels, clip_audio):
-            start, end = clip_span(entry, int(pixels.shape[0]))
+        for entry, info in zip(enabled, infos):
+            if info["frames"] <= 0:
+                raise ValueError(f"Clip has no frames: {entry.get('file')}")
+            start, end = clip_span(entry, info["frames"])
             if end <= start:
                 raise ValueError(f"Clip has no frames: {entry.get('file')}")
-            segments.append(pixels[start:end])
-            seg_samples = max(1, int(round((end - start) * samples_per_frame)))
-            audio_segments.append(_extract_audio_window(payload, start, end, samples_per_frame, seg_samples))
-            blends.append(blend_frames(entry, fps, blend_duration))
+            segments.append({
+                "start": start,
+                "end": end,
+                "blend": blend_frames(entry, fps, blend_duration),
+                "fade_in": fade_in_frames(entry, fps) if not segments else 0,
+                "audio": info["audio"],
+            })
 
-        images = segments[0]
-        for i in range(1, len(segments)):
-            nxt = segments[i]
-            n = min(blends[i - 1], segments[i - 1].shape[0], nxt.shape[0], images.shape[0])
-            if n <= 0:
-                images = torch.cat([images, nxt], dim=0)
-                continue
-            alpha = torch.linspace(0.0, 1.0, n, dtype=images.dtype, device=images.device).view(n, 1, 1, 1)
-            mixed = (1.0 - alpha) * images[-n:] + alpha * nxt[:n]
-            images = torch.cat([images[:-n], mixed, nxt[n:]], dim=0)
-
-        fade = min(blends[-1], segments[-1].shape[0], images.shape[0])
-        if fade > 0:
-            ramp = torch.zeros(fade, dtype=images.dtype, device=images.device) if fade == 1 else torch.linspace(1.0, 0.0, fade, dtype=images.dtype, device=images.device)
-            images = torch.cat([images[:-fade], images[-fade:] * ramp.view(fade, 1, 1, 1)], dim=0)
-
-        audio_w = audio_segments[0]
-        for i in range(1, len(audio_segments)):
-            nxt = audio_segments[i]
-            frames = min(blends[i - 1], segments[i - 1].shape[0], segments[i].shape[0])
-            n = min(int(round(frames * samples_per_frame)), audio_w.shape[-1], nxt.shape[-1])
-            if n <= 0:
-                audio_w = torch.cat([audio_w, nxt], dim=-1)
-                continue
-            alpha = torch.linspace(0.0, 1.0, n, dtype=audio_w.dtype, device=audio_w.device).view(1, 1, n)
-            mixed = (1.0 - alpha) * audio_w[..., -n:] + alpha * nxt[..., :n]
-            audio_w = torch.cat([audio_w[..., :-n], mixed, nxt[..., n:]], dim=-1)
-        fade_samples = min(int(round(fade * samples_per_frame)), audio_w.shape[-1])
-        if fade_samples > 0:
-            ramp = torch.zeros(fade_samples, dtype=audio_w.dtype, device=audio_w.device) if fade_samples == 1 else torch.linspace(1.0, 0.0, fade_samples, dtype=audio_w.dtype, device=audio_w.device)
-            audio_w = torch.cat([audio_w[..., :-fade_samples], audio_w[..., -fade_samples:] * ramp.view(1, 1, fade_samples)], dim=-1)
-        audio_out = {"waveform": audio_w.contiguous(), "sample_rate": target_sr}
-
-        # ── Build the output VIDEO at 10-bit via ComfyUI's CreateVideo ──
-        video = self._create_video(images, fps, audio_out)
-
-        return (video,)
-
-    @staticmethod
-    def _create_video(images, fps, audio_out):
-        """Build a VIDEO from frames/audio at 10-bit using ComfyUI's CreateVideo node."""
-        try:
-            import nodes as comfy_nodes
-            cls = comfy_nodes.NODE_CLASS_MAPPINGS.get("CreateVideo")
-            if cls is None:
-                raise RuntimeError("CreateVideo node not available")
-            out = cls.execute(images=images, fps=float(fps), audio=audio_out, bit_depth=10)
-            return out.result[0] if hasattr(out, "result") else out[0]
-        except Exception as e:
-            raise RuntimeError(f"[Clip Stitcher] Could not build output video: {e}") from e
+        sample_rate = next((info["sample_rate"] for info in infos if info["audio"]), 48000)
+        target = render_stitch(clip_files, segments, first["rate"], first["pix_fmt"], sample_rate, first["codec"])
+        return (InputImpl.VideoFromFile(target), metadata)
