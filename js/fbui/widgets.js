@@ -29,11 +29,20 @@ export function hideWidget(widget) {
   try {
     Object.defineProperty(widget, "options", {
       configurable: true,
-      enumerable: true,
+      enumerable: false,
       get: () => options,
       set: (next) => {
         options = next ?? {};
         options.hidden = true;
+        // A replacement options object brings its own enumerable values list.
+        if (Array.isArray(options.values)) {
+          Object.defineProperty(options, "values", {
+            configurable: true,
+            enumerable: false,
+            writable: true,
+            value: options.values,
+          });
+        }
       },
     });
   } catch {

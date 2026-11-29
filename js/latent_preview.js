@@ -16,6 +16,32 @@ let previewImagesDict = {};
 // Animation intervals for each node
 let animateIntervals = {};
 
+// Play/pause is one switch for every preview on screen. Video Review pauses it
+// while its own player is up. A new run starts playing, and muted.
+let playbackPaused = false;
+let previewMuted = true;
+// Frame the canvas loop was on, so a new step continues instead of jumping to 0.
+const playIndex = {};
+// The node currently being sampled. Leaving it, or the run ending, pauses playback.
+// A different sampler, including one inside a subgraph, starts playback again.
+let samplingId = null;
+
+function sameSampler(a, b) {
+    const left = String(a);
+    const right = String(b);
+    return left === right || left.startsWith(right + ":") || right.startsWith(left + ":");
+}
+
+function noteSampling(id) {
+    const next = String(id);
+    if (samplingId && !sameSampler(samplingId, next)) setPlaybackPaused(false);
+    samplingId = next;
+}
+
+const PAUSE_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="5" height="18" rx="1.2" fill="#fff"/><rect x="14" y="3" width="5" height="18" rx="1.2" fill="#fff"/></svg>`;
+const MUTED_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 9h3.2L11 5.4v13.2L7.2 15H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+const SOUND_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 9h3.2L11 5.4v13.2L7.2 15H4z"/><path d="M15 9.2a3.4 3.4 0 0 1 0 5.6M17.4 7a6.2 6.2 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
+
 // Avoid log spam if lookup throws in a hot path.
 let nodeLookupWarned = false;
 
@@ -167,71 +193,256 @@ function fitHeight(node) {
     node.graph?.setDirtyCanvas(true, true);
 }
 
+function postPreviewSettings() {
+    try {
+        const get = (id) => app.ui.settings.getSettingValue(id);
+        api.fetchApi("/fbnodes/latent-preview/settings", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                enabled: get("FBnodes.LatentPreview"),
+                seconds: get("FBnodes.LatentPreviewSeconds"),
+                max_res: get("FBnodes.PreviewMaxRes"),
+                fps: get("FBnodes.PreviewFps"),
+                audio_vae: get("FBnodes.PreviewAudioVae") || "",
+                ltx_audio_vae: get("FBnodes.PreviewLtxAudioVae") || "",
+                review_use_preview: get("FBnodes.ReviewUsePreview"),
+            }),
+        }).catch(() => {});
+    } catch (err) {
+        // The settings panel can fire before the API client is ready.
+    }
+}
+
+function previewBox(id) {
+    return getNodeById(id)?.widgets?.find((w) => w.name === "pmlatentpreview")?._fb;
+}
+
+function outerPreviewId() {
+    let best = null;
+    let bestDepth = Infinity;
+    for (const id of latentPreviewNodes) {
+        const depth = String(id).split(":").length;
+        if (depth < bestDepth) {
+            best = id;
+            bestDepth = depth;
+        }
+    }
+    return best;
+}
+
+function paintTransport() {
+    const outer = outerPreviewId();
+    for (const id of latentPreviewNodes) {
+        const box = previewBox(id);
+        if (!box) continue;
+        box.wrap.classList.toggle("paused", playbackPaused);
+        box.video.muted = previewMuted || String(id) !== String(outer);
+        box.mute.dataset.muted = previewMuted ? "1" : "0";
+        box.mute.title = previewMuted ? "Unmute" : "Mute";
+        box.mute.innerHTML = previewMuted ? MUTED_ICON : SOUND_ICON;
+        if (box.video.style.display !== "none") {
+            if (playbackPaused) box.video.pause();
+            else if (box.video.src && box.video.dataset.holding !== "1") box.video.play().catch(() => {});
+        }
+    }
+}
+
+function setPlaybackPaused(paused) {
+    playbackPaused = paused;
+    paintTransport();
+}
+
+function setPreviewMuted(muted) {
+    previewMuted = muted;
+    paintTransport();
+}
+
+function ensurePreviewStyles() {
+    if (document.getElementById("fbnodes-latent-preview-css")) return;
+    const style = document.createElement("style");
+    style.id = "fbnodes-latent-preview-css";
+    style.textContent = `
+.fb-latent-preview{position:relative;width:100%;line-height:0;pointer-events:auto;cursor:pointer}
+.fb-latent-preview canvas,.fb-latent-preview video{width:100%;display:block;pointer-events:none;background:#000}
+.fb-latent-pause{position:absolute;inset:0;display:none;align-items:center;justify-content:center;pointer-events:none;background:transparent}
+.fb-latent-preview.paused .fb-latent-pause{display:flex}
+.fb-latent-pause svg{width:72px;height:72px;opacity:.55;filter:drop-shadow(0 2px 8px rgba(0,0,0,.45))}
+.fb-latent-mute{position:absolute;right:8px;bottom:8px;z-index:2;width:56px;height:56px;padding:0;display:flex;align-items:center;justify-content:center;border:none;border-radius:8px;background:transparent;color:#fff;cursor:pointer;pointer-events:auto;opacity:.2}
+.fb-latent-mute:hover,.fb-latent-mute:focus-visible{opacity:1}
+.fb-latent-mute svg{width:44px;height:44px;display:block;filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
+`;
+    document.head.append(style);
+}
+
+/**
+ * Click the picture to pause or play. A pause mark covers it while it is held.
+ * The mute button sits in the bottom right and starts muted on every run.
+ */
+function ensurePreviewBox(node) {
+    let widget = node.widgets?.find((w) => w.name === "pmlatentpreview");
+    if (widget?._fb) return widget;
+
+    const nativePreview = node.widgets?.findIndex((w) => w.name === "$$canvas-image-preview");
+    if (nativePreview >= 0) {
+        node.imgs = [];
+        node.widgets.splice(nativePreview, 1);
+    }
+
+    ensurePreviewStyles();
+    const wrap = document.createElement("div");
+    wrap.className = "fb-latent-preview";
+    if (playbackPaused) wrap.classList.add("paused");
+    const canvasEl = document.createElement("canvas");
+    const video = document.createElement("video");
+    video.loop = true;
+    video.playsInline = true;
+    video.muted = true;
+    video.style.display = "none";
+    const pause = document.createElement("div");
+    pause.className = "fb-latent-pause";
+    pause.innerHTML = PAUSE_ICON;
+    const mute = document.createElement("button");
+    mute.type = "button";
+    mute.className = "fb-latent-mute";
+    mute.title = "Unmute";
+    mute.innerHTML = MUTED_ICON;
+    mute.addEventListener("pointerdown", (event) => event.stopPropagation());
+    mute.addEventListener("click", (event) => {
+        event.stopPropagation();
+        setPreviewMuted(!previewMuted);
+    });
+    wrap.addEventListener("pointerdown", (event) => {
+        if (event.target.closest(".fb-latent-mute")) return;
+        event.stopPropagation();
+    });
+    wrap.addEventListener("click", (event) => {
+        if (event.target.closest(".fb-latent-mute")) return;
+        event.stopPropagation();
+        setPlaybackPaused(!playbackPaused);
+    });
+    wrap.append(canvasEl, video, pause, mute);
+
+    widget = node.addDOMWidget("pmlatentpreview", "pmcanvas", wrap, {
+        serialize: false,
+        hideOnZoom: false,
+    });
+    widget.serialize = false;
+    widget._fb = { wrap, canvas: canvasEl, video, mute };
+    widget.computeSize = function (width) {
+        if (this.aspectRatio) {
+            let height = (node.size[0] - 20) / this.aspectRatio + 10;
+            if (!(height > 0)) height = 0;
+            this.computedHeight = height + 10;
+            return [width, height];
+        }
+        return [width, -4];
+    };
+    return widget;
+}
+
 /**
  * Get or create the canvas context for latent preview
  */
 function getLatentPreviewCtx(id, width, height) {
     const node = getNodeById(id);
-    if (!node) {
-        return undefined;
-    }
+    if (!node) return undefined;
 
-    let previewWidget = node.widgets?.find((w) => w.name === "pmlatentpreview");
-    
-    if (!previewWidget) {
-        // Check for and remove any native preview
-        const nativePreview = node.widgets?.findIndex((w) => w.name === '$$canvas-image-preview');
-        if (nativePreview >= 0) {
-            node.imgs = [];
-            node.widgets.splice(nativePreview, 1);
-        }
-        
-        // Create canvas element
-        const canvasEl = document.createElement("canvas");
-        canvasEl.style.width = "100%";
-        // Presses go through to the node and graph beneath (drag, menu,
-        // zoom), in both renderers.
-        canvasEl.style.pointerEvents = "none";
-        
-        previewWidget = node.addDOMWidget("pmlatentpreview", "pmcanvas", canvasEl, {
-            serialize: false,
-            hideOnZoom: false,
-        });
-        previewWidget.serialize = false;
-        
-
-        previewWidget.computeSize = function(width) {
-            if (this.aspectRatio) {
-                let height = (node.size[0] - 20) / this.aspectRatio + 10;
-                if (!(height > 0)) {
-                    height = 0;
-                }
-                this.computedHeight = height + 10;
-                return [width, height];
-            }
-            return [width, -4]; // No loaded src, widget should not display
-        };
+    const widget = ensurePreviewBox(node);
+    const canvasEl = widget._fb.canvas;
+    const video = widget._fb.video;
+    if (video.style.display !== "none") {
+        video.pause();
+        video.removeAttribute("src");
+        video.dataset.src = "";
+        video.style.display = "none";
+        canvasEl.style.display = "block";
     }
-    
-    const canvasEl = previewWidget.element;
-    if (!previewWidget.ctx || canvasEl.width !== width || canvasEl.height !== height) {
-        previewWidget.aspectRatio = width / height;
+    if (!widget.ctx || canvasEl.width !== width || canvasEl.height !== height) {
+        widget.aspectRatio = width / height;
         canvasEl.width = width;
         canvasEl.height = height;
         fitHeight(node);
-        previewWidget.ctx = canvasEl.getContext("2d");
+        widget.ctx = canvasEl.getContext("2d");
     }
-    
-    return previewWidget.ctx;
+    return widget.ctx;
+}
+
+function showPreviewClip(id, url) {
+    const node = getNodeById(id);
+    if (!node) return;
+    latentPreviewNodes.add(id);
+    const widget = ensurePreviewBox(node);
+    const { canvas, video } = widget._fb;
+    canvas.style.display = "none";
+    video.style.display = "block";
+    video.onplay = () => {
+        if (playbackPaused) video.pause();
+    };
+    const swapping = video.dataset.src !== url;
+    // Keep the playhead. A new step replaces the file but the same moment stays on screen.
+    const resumeAt = swapping ? (video.currentTime || 0) : 0;
+    video.dataset.holding = swapping && resumeAt > 0.05 ? "1" : "";
+    video.onloadedmetadata = () => {
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+            widget.aspectRatio = video.videoWidth / video.videoHeight;
+            fitHeight(node);
+        }
+        const play = () => {
+            video.dataset.holding = "";
+            if (!playbackPaused) video.play().catch(() => {});
+        };
+        const duration = video.duration;
+        const known = Number.isFinite(duration) && duration > 0 && duration !== Infinity;
+        if (!(resumeAt > 0.05) || !known) {
+            play();
+            return;
+        }
+        const target = Math.min(resumeAt, Math.max(0, duration - 0.05));
+        if (Math.abs((video.currentTime || 0) - target) < 0.05) {
+            play();
+            return;
+        }
+        const giveUp = setTimeout(play, 400);
+        video.addEventListener("seeked", () => {
+            clearTimeout(giveUp);
+            play();
+        }, { once: true });
+        try {
+            video.currentTime = target;
+        } catch (err) {
+            clearTimeout(giveUp);
+            play();
+        }
+    };
+    if (swapping) {
+        video.dataset.src = url;
+        video.src = url;
+    }
+    if (animateIntervals[id]) {
+        clearInterval(animateIntervals[id]);
+        delete animateIntervals[id];
+    }
+    paintTransport();
 }
 
 function clearLatentPreview(id) {
-    const widget = getNodeById(id)?.widgets?.find((w) => w.name === "pmlatentpreview");
-    const canvasEl = widget?.element;
+    const box = getNodeById(id)?.widgets?.find((w) => w.name === "pmlatentpreview")?._fb;
+    const canvasEl = box?.canvas;
     canvasEl?.getContext("2d")?.clearRect(0, 0, canvasEl.width, canvasEl.height);
+    if (box?.video) {
+        box.video.pause();
+        box.video.removeAttribute("src");
+        box.video.dataset.src = "";
+    }
 }
 
 function resetLatentPreviews() {
+    playbackPaused = false;
+    previewMuted = true;
+    samplingId = null;
+    for (const id of Object.keys(playIndex)) delete playIndex[id];
+    paintTransport();
     for (const id of Object.keys(animateIntervals)) {
         clearInterval(animateIntervals[id]);
         delete animateIntervals[id];
@@ -258,7 +469,8 @@ function beginLatentPreview(id, previewImages, rate) {
         clearInterval(animateIntervals[id]);
     }
 
-    let displayIndex = 0;
+    let displayIndex = playIndex[id] || 0;
+    if (previewImages.length) displayIndex = displayIndex % previewImages.length;
     // Last frame we actually drew - reused as a placeholder when the current
     // frame hasn't arrived yet, so timing never stalls waiting for the decoder.
     let lastDrawn = null;
@@ -273,7 +485,7 @@ function beginLatentPreview(id, previewImages, rate) {
 
     animateIntervals[id] = setInterval(() => {
         const currentNode = getNodeById(id);
-        if (!currentNode?.progress && currentNode?.progress !== 0) {
+        if (!currentNode) {
             clearInterval(animateIntervals[id]);
             delete animateIntervals[id];
             return;
@@ -285,6 +497,10 @@ function beginLatentPreview(id, previewImages, rate) {
             delete animateIntervals[id];
             return;
         }
+
+        // Held while Video Review is open, and by a click on the preview.
+        // The loop keeps its place so the next click continues the same window.
+        if (playbackPaused) return;
 
         // Prefer the frame for this timeslot; if it isn't decoded yet, fall back
         // to the last drawn frame so the display updates but the clock keeps moving.
@@ -302,6 +518,7 @@ function beginLatentPreview(id, previewImages, rate) {
 
         // Always advance - real-time pacing, never slow down waiting for frames.
         displayIndex = (displayIndex + 1) % previewImages.length;
+        playIndex[id] = displayIndex;
     }, frameDuration);
 }
 
@@ -325,84 +542,19 @@ function isVHSLatentPreviewActive() {
 app.registerExtension({
     name: "FBnodes.LatentPreview",
     settings: [
-        // NOTE: the settings panel renders this array in REVERSE order, so the
-        // last entry appears first. Kept so "Display animated..." shows on top.
-        {
-            id: "FBnodes.PreviewMaxRes",
-            category: ["FBnodes", "Preview Injection", "Preview Resolution"],
-            name: "Max preview resolution",
-            tooltip: "Maximum resolution (longest side) the TAESD preview is displayed at.\nMatches ComfyUI's 512px default. Raise for sharper previews (slower), lower for faster.\nApplies to the displayed preview only - the video is decoded at full size first.",
-            type: "number",
-            defaultValue: 512,
-            attrs: { min: 128, max: 1024, step: 16 },
-        },
-        {
-            id: "FBnodes.InjectKrea2File",
-            category: ["FBnodes", "Preview Injection", "Krea2"],
-            name: "Krea2 TAESD filename",
-            tooltip: "The vae_approx file used for Krea2 true-color previews.\nLeave blank to use the default (TAE_Krea2_AcademiaSD.safetensors).",
-            type: "text",
-            defaultValue: "",
-        },
-        {
-            id: "FBnodes.InjectKrea2",
-            category: ["FBnodes", "Preview Injection", "Krea2 Enable"],
-            name: "Enable Krea2 latent preview injection",
-            tooltip: "Enables true-color (TAESD) previews for Krea2 image models.\nPlace TAE_Krea2_AcademiaSD.safetensors in models/vae_approx.\nRequires FBnodes animated or subgraph previews and ComfyUI's TAESD or Auto preview method.",
-            type: "boolean",
-            defaultValue: true,
-        },
-        {
-            id: "FBnodes.InjectLtxFile",
-            category: ["FBnodes", "Preview Injection", "LTX"],
-            name: "LTX TAESD filename",
-            tooltip: "The vae_approx file used for LTX true-color previews.\nLeave blank to use the default (taeltx2_3.safetensors).",
-            type: "text",
-            defaultValue: "",
-        },
-        {
-            id: "FBnodes.InjectLtx",
-            category: ["FBnodes", "Preview Injection", "LTX Enable"],
-            name: "Enable LTX latent preview injection",
-            tooltip: "Enables true-color (TAESD) animated previews for LTX video models.\n\nComfyUI does not ship a preview VAE for LTX - place the LTX TAESD file in models/vae_approx.",
-            type: "boolean",
-            defaultValue: true,
-        },
-        {
-            id: "FBnodes.InjectMinimaxFile",
-            category: ["FBnodes", "Preview Injection", "MiniMax"],
-            name: "MiniMax TAESD filename",
-            tooltip: "The vae_approx file used for MiniMax true-color previews.\nLeave blank to use the default (taeh3.safetensors).",
-            type: "text",
-            defaultValue: "",
-        },
-        {
-            id: "FBnodes.InjectMinimax",
-            category: ["FBnodes", "Preview Injection", "MiniMax Enable"],
-            name: "Enable MiniMax latent preview injection",
-            tooltip: "Enables true-color (TAESD) animated previews for MiniMax H3 video models.\n\nComfyUI does not ship a preview VAE for MiniMax - place the MiniMax TAESD file in models/vae_approx.",
-            type: "boolean",
-            defaultValue: true,
-        },
-        {
-            id: "FBnodes.LatentPreviewSeconds",
-            category: ["FBnodes", "3. Video Sampling", "Animated Preview"],
-            name: "Preview length (seconds)",
-            tooltip: "How many seconds of the video (from the start) are shown in the animated preview.\nThe same segment is re-decoded each sampling step, so you watch it progressively sharpen.\nLower = less decode cost per step.",
-            type: "number",
-            defaultValue: 5,
-            attrs: { min: 1, max: 30, step: 1 },
-        },
+        // The top-bar menu edits everything else. This is the one switch left
+        // in ComfyUI's preferences: off hides that menu on the next load.
         {
             id: "FBnodes.LatentPreview",
-            category: ["FBnodes", "3. Video Sampling", "Animated Latent Preview"],
-            name: "Display animated or subgraph previews when sampling",
-            tooltip: "Enable animated preview as well as subgraph previews during ksampling.\nWill be ignored if VideoHelperSuite provides this feature.",
+            category: ["FBnodes", "Latent Preview", "Enable"],
+            name: "Latent preview",
+            tooltip: "Animated previews while sampling, including from inside a subgraph.\nThe top-bar preview menu is shown only while this is on.",
             type: "boolean",
             defaultValue: true,
             onChange(value) {
+                postPreviewSettings();
+                window.dispatchEvent(new CustomEvent("fbnodes-latent-preview-enabled", { detail: Boolean(value) }));
                 if (!value) {
-                    // Remove any preview widgets when disabled
                     for (const id of latentPreviewNodes) {
                         const node = app.graph?.getNodeById(id);
                         const widgetIndex = node?.widgets?.findIndex((w) => w.name === 'pmlatentpreview');
@@ -415,11 +567,122 @@ app.registerExtension({
                 }
             },
         },
+        // Playback and per-model VAE choices stay saved, and the menu edits them.
+        {
+            id: "FBnodes.PreviewMaxRes",
+            name: "Max preview resolution",
+            onChange() { postPreviewSettings(); },
+            type: "hidden",
+            defaultValue: 512,
+        },
+        {
+            id: "FBnodes.InjectKrea2File",
+            name: "Krea2 TAESD filename",
+            type: "hidden",
+            defaultValue: "",
+        },
+        {
+            id: "FBnodes.InjectKrea2",
+            name: "Enable Krea2 latent preview injection",
+            type: "hidden",
+            defaultValue: true,
+        },
+        {
+            id: "FBnodes.InjectLtxFile",
+            name: "LTX TAESD filename",
+            type: "hidden",
+            defaultValue: "",
+        },
+        {
+            id: "FBnodes.InjectLtx",
+            name: "Enable LTX latent preview injection",
+            type: "hidden",
+            defaultValue: true,
+        },
+        {
+            id: "FBnodes.InjectMinimaxFile",
+            name: "MiniMax TAESD filename",
+            type: "hidden",
+            defaultValue: "",
+        },
+        {
+            id: "FBnodes.InjectMinimax",
+            name: "Enable MiniMax latent preview injection",
+            type: "hidden",
+            defaultValue: true,
+        },
+        {
+            id: "FBnodes.ReviewUsePreview",
+            name: "Video Review plays the latent preview",
+            type: "hidden",
+            defaultValue: false,
+            onChange() {
+                postPreviewSettings();
+                window.dispatchEvent(new CustomEvent("fbnodes-review-use-preview"));
+            },
+        },
+        {
+            id: "FBnodes.PreviewAudioVae",
+            name: "MiniMax audio VAE",
+            type: "hidden",
+            defaultValue: "",
+            onChange() { postPreviewSettings(); },
+        },
+        {
+            id: "FBnodes.PreviewLtxAudioVae",
+            name: "LTX audio VAE",
+            type: "hidden",
+            defaultValue: "",
+            onChange() { postPreviewSettings(); },
+        },
+        {
+            id: "FBnodes.PreviewFps",
+            name: "Preview frame rate",
+            type: "hidden",
+            defaultValue: 8,
+            onChange() { postPreviewSettings(); },
+        },
+        {
+            id: "FBnodes.LatentPreviewSeconds",
+            name: "Preview length (seconds)",
+            type: "hidden",
+            defaultValue: 5,
+            onChange() { postPreviewSettings(); },
+        },
     ],
     
     async setup() {
         // Hook into graphToPrompt to pass our settings to the backend
         const originalGraphToPrompt = app.graphToPrompt;
+
+        // An unconnected Video Review socket plays the preview file, so the
+        // sampler has to write one even when the menu option is off.
+        const reviewNeedsClip = () => {
+            let needs = false;
+            const seen = new Set();
+            const linked = (node, name) => {
+                const inputs = node.inputs || [];
+                const index = inputs.findIndex((input) => input?.name === name);
+                if (index < 0) return false;
+                try {
+                    if (node.getInputLink?.(index)) return true;
+                } catch { /* slot link is the fallback */ }
+                const slot = inputs[index];
+                return slot?.link != null && slot.link !== -1;
+            };
+            const visit = (graph) => {
+                if (!graph || seen.has(graph)) return;
+                seen.add(graph);
+                for (const node of graph._nodes || graph.nodes || []) {
+                    if (!node) continue;
+                    const type = node.comfyClass || node.type || "";
+                    if (type === "LTXReview" && (!linked(node, "video_vae") || !linked(node, "audio_vae"))) needs = true;
+                    if (node.subgraph) visit(node.subgraph);
+                }
+            };
+            try { visit(app.graph); } catch { /* a missing graph just writes no clip */ }
+            return needs;
+        };
         
         app.graphToPrompt = async function() {
             const res = await originalGraphToPrompt.apply(this, arguments);
@@ -439,6 +702,11 @@ app.registerExtension({
                 res.workflow.extra['FB_inject_krea2'] = app.ui.settings.getSettingValue("FBnodes.InjectKrea2");
                 res.workflow.extra['FB_inject_krea2_file'] = app.ui.settings.getSettingValue("FBnodes.InjectKrea2File");
                 res.workflow.extra['FB_preview_max_res'] = app.ui.settings.getSettingValue("FBnodes.PreviewMaxRes");
+                res.workflow.extra['FB_preview_fps'] = app.ui.settings.getSettingValue("FBnodes.PreviewFps");
+                res.workflow.extra['FB_preview_audio_vae'] = app.ui.settings.getSettingValue("FBnodes.PreviewAudioVae") || "";
+                res.workflow.extra['FB_preview_ltx_audio_vae'] = app.ui.settings.getSettingValue("FBnodes.PreviewLtxAudioVae") || "";
+                res.workflow.extra['FB_review_use_preview'] = app.ui.settings.getSettingValue("FBnodes.ReviewUsePreview");
+                res.workflow.extra['FB_review_needs_clip'] = reviewNeedsClip();
             }
             
             return res;
@@ -449,18 +717,23 @@ app.registerExtension({
     
     async init() {
         api.addEventListener('execution_start', resetLatentPreviews);
+        window.addEventListener("fbnodes-pause-latent-preview", () => setPlaybackPaused(true));
+        api.addEventListener("execution_error", () => setPlaybackPaused(true));
+        api.addEventListener("execution_interrupted", () => setPlaybackPaused(true));
 
-        // Clear preview nodes on execution complete
+        // Pause once the sampler hands off, and when the run itself ends.
         api.addEventListener('executing', ({ detail }) => {
             if (detail === null) {
-                // Execution complete - clean up progress indicators
+                samplingId = null;
+                setPlaybackPaused(true);
                 for (const id of latentPreviewNodes) {
                     const node = getNodeById(id);
-                    if (node) {
-                        delete node.progress;
-                    }
+                    if (node) delete node.progress;
                 }
+                return;
             }
+            if (!samplingId) return;
+            if (!sameSampler(samplingId, detail)) setPlaybackPaused(true);
         });
         
         // Handler for latent preview init events (shared by PM and VHS-compatible sources)
@@ -474,6 +747,7 @@ app.registerExtension({
                 return;
             }
             
+            noteSampling(detail.id);
             const previewImages = previewImagesDict[detail.id] = [];
             previewImages.length = detail.length;
 
@@ -488,6 +762,17 @@ app.registerExtension({
 
         // Listen for our own latent preview initialization
         api.addEventListener('PM_latentpreview', ({ detail }) => handleLatentPreviewInit(detail));
+
+        api.addEventListener('PM_latentpreview_clip', ({ detail }) => {
+            if (!detail?.id || !detail.url || isVHSLatentPreviewActive()) return;
+            noteSampling(detail.id);
+            const idParts = String(detail.id).split(':');
+            for (let i = 1; i <= idParts.length; i++) {
+                const id = idParts.slice(0, i).join(':');
+                // One soundtrack: the node you see from outside the subgraph.
+                showPreviewClip(id, detail.url);
+            }
+        });
 
         // Also catch VHS_latentpreview events (e.g. from KJNodes' LTX2SamplingPreviewOverride)
         // so animated previews work for LTX2 even without VideoHelperSuite installed

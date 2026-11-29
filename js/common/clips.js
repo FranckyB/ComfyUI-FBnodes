@@ -5,7 +5,8 @@ import { createFileBrowserModal } from "../file_browser.js";
 import { basenameOf, classifySelection, getMediaRoots, isAbsolutePath, previewUrl } from "../path_browser.js";
 import { findWidget } from "../fbui/widgets.js";
 
-// The saved list (the node's clip_list widget): [{ file, source, enabled }].
+// The saved list: [{ file, source, enabled }]. Clip Stitcher also stores
+// trim, in_frame, out_frame and blend on each entry.
 export function parseClips(raw) {
     try {
         const entries = JSON.parse(raw || "[]");

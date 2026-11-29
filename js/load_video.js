@@ -34,10 +34,13 @@ const files = loadPlus({ widget: "video", navKind: "video", allowedTypes: ["vide
 // Videos the browser cannot decode: later loads go straight to the still frame.
 const unplayable = new Set();
 
-// { codec, needs_preview, frames, fps, duration } of a video, or null.
+const MISSING = "This video wasn't found.";
+
+// { codec, needs_preview, frames, fps, duration }, { missing: true } on a 404, or null.
 async function videoInfo(filename, source) {
     try {
         const response = await api.fetchApi(`/fbnodes/video-info?${new URLSearchParams({ filename, source })}`);
+        if (response.status === 404) return { missing: true };
         return response.ok ? await response.json() : null;
     } catch {
         return null;
@@ -118,6 +121,11 @@ async function showFile(node, filename) {
     fb.stage.show(null, "Loading…");
     const info = await videoInfo(filename, source);
     if (!current()) return;
+    if (info?.missing) {
+        fb.stage.show(null, MISSING);
+        fb.card.refresh();
+        return;
+    }
     fb.info = info;
     if (fb.resetTrim) {
         fb.resetTrim = false;
@@ -238,19 +246,38 @@ function stagePanel(node) {
                     fb.trimSync?.();
                 });
                 video.addEventListener("seeked", () => fb.trimSync?.());
-                // The browser gave up after all: fall back to the still frame.
+                // A file video-info already described falls back to its still frame.
+                // Anything else, including a missing file, is not a codec failure.
                 media.addEventListener("error", () => {
                     const value = files.current(node);
                     if (!files.isFile(value) || unplayable.has(value)) return;
+                    if (!fb.info?.needs_preview && !fb.info?.frames) {
+                        fb.unplayable = false;
+                        fb.stage.show(null, MISSING);
+                        fb.card.refresh();
+                        return;
+                    }
                     unplayable.add(value);
                     showFile(node, value);
                 });
             } else if (content?.image) {
-                media = el("img");
-                media.src = content.image;
-                media.draggable = false;
-                media.addEventListener("load", () => {
-                    if (content.image !== PLACEHOLDER_IMAGE_PATH) fb.size = [media.naturalWidth, media.naturalHeight];
+                const image = el("img");
+                media = image;
+                image.src = content.image;
+                image.draggable = false;
+                image.addEventListener("load", () => {
+                    if (media !== image || content.image === PLACEHOLDER_IMAGE_PATH) return;
+                    fb.size = [image.naturalWidth, image.naturalHeight];
+                    fb.card.refresh();
+                });
+                image.addEventListener("error", () => {
+                    if (media !== image || content.image === PLACEHOLDER_IMAGE_PATH) return;
+                    fb.unplayable = false;
+                    fb.size = null;
+                    notice.remove();
+                    image.remove();
+                    media = null;
+                    empty.textContent = MISSING;
                     fb.card.refresh();
                 });
             }
@@ -342,16 +369,19 @@ function setupNode(node) {
     const fb = { request: 0, info: null, size: null, unplayable: false, resetTrim: false, configured: false, reload: (value) => showFile(node, value) };
     node._fb = fb;
     hideWidget(findWidget(node, "source_folder"));
+    // Folder listing stays on the dropdown only. The draft keeps the folder,
+    // the file, and the in and out frames.
+    files.seal(node);
 
     const videoWidget = findWidget(node, "video");
     chainCallback(videoWidget, "callback", (value) => {
         // An annotated value ("clip.mp4 [output]") from an older workflow.
         const clean = stripAnnotation(value);
-        if (clean !== value) videoWidget.value = clean;
-        node.properties._videoFileSelection = clean;
+        if (typeof clean === "string" && clean !== value) videoWidget.value = clean;
+        const file = typeof clean === "string" ? clean : "";
         // A file picked by hand starts with the whole of it as the trim.
-        fb.resetTrim = files.isFile(clean);
-        showFile(node, clean);
+        fb.resetTrim = files.isFile(file);
+        showFile(node, file);
     });
 
     fb.card = mountCard(node, {
@@ -380,10 +410,11 @@ function setupNode(node) {
     chainCallback(node, "onConfigure", () => {
         fb.configured = true;
         fb.resetTrim = false;
-        // A tab switch can hand the hidden combo back as (none); the last
-        // pick is kept on the node.
+        // Older builds kept a second copy of the filename on the node.
         const kept = node.properties._videoFileSelection;
-        if (kept && files.current(node) === NONE && kept !== NONE) videoWidget.value = kept;
+        if (typeof kept === "string" && files.current(node) === NONE && kept !== NONE) videoWidget.value = kept;
+        delete node.properties._videoFileSelection;
+        files.seal(node);
         files.refreshOptions(node, files.current(node));
         showFile(node, files.current(node));
     });

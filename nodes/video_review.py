@@ -1,7 +1,7 @@
 """
-LTX Review node
+Video Review node
 
-Pauses execution to let the user review an LTX video pass before continuing.
+Pauses execution to let the user review a video pass before continuing.
 """
 
 from __future__ import annotations
@@ -275,8 +275,12 @@ class LTXReview:
             "required": {
                 "video_latent": ("LATENT", {"tooltip": "Video latent to pass through if you proceed."}),
                 "audio_latent": ("LATENT", {"tooltip": "Audio latent to pass through if you proceed."}),
-                "video_vae": ("VAE", {"tooltip": "Video VAE used to decode video_latent for review clip generation."}),
-                "audio_vae": ("VAE", {"tooltip": "Audio VAE used by LTXV Audio VAE Decode behavior to decode audio_latent for review clip generation."}),
+            },
+            # These stay in this order so existing links keep their sockets.
+            # Leave either VAE unconnected to play the latent preview.
+            "optional": {
+                "video_vae": ("VAE", {"tooltip": "Leave unconnected to play the latent preview. Connect this and Audio VAE for a full-resolution decode."}),
+                "audio_vae": ("VAE", {"tooltip": "Leave unconnected to play the latent preview. Connect this and Video VAE for a full-resolution decode."}),
                 "fps": ("FLOAT", {
                     "default": 24.0,
                     "min": 1.0,
@@ -315,9 +319,9 @@ class LTXReview:
     )
     FUNCTION = "review"
     CATEGORY = "FBnodes/Video"
-    DESCRIPTION = "Pause to review a video pass. Decodes the video/audio latents with the VAEs into a review clip, then proceed or cancel while keeping the latents."
+    DESCRIPTION = "Pause to review a video pass. Plays the latent preview when a VAE is unconnected, or when the latent preview menu says so. Connect both VAEs for a full-resolution decode."
 
-    def review(self, video_latent, audio_latent, video_vae, audio_vae, fps=24.0, timeout=120, on_timeout="proceed", enable=True, unique_id=None, extra_pnginfo=None):
+    def review(self, video_latent, audio_latent, video_vae=None, audio_vae=None, fps=24.0, timeout=120, on_timeout="proceed", enable=True, unique_id=None, extra_pnginfo=None):
         review_metadata = _build_review_metadata(extra_pnginfo)
 
         origin_graph_id = ""
@@ -335,20 +339,42 @@ class LTXReview:
         if not bool(enable):
             return (video_latent, audio_latent, None)
 
+        review_clip_path = None
+        missing_vae = video_vae is None or audio_vae is None
         try:
-            decoded_images = _decode_video_images(video_latent, video_vae)
-            decoded_audio, decoded_sample_rate = _decode_audio_waveform(audio_latent, audio_vae)
-            review_clip_path = _build_temp_preview_path()
-            _encode_h264_preview_from_decoded(
-                decoded_images,
-                decoded_audio,
-                decoded_sample_rate,
-                fps,
-                review_clip_path,
-                review_metadata,
+            from ..py.latent_preview import latest_preview_clip, review_preview_clip
+            clip = latest_preview_clip() if missing_vae else review_preview_clip(extra_pnginfo)
+        except Exception:
+            clip = None
+        if clip is not None:
+            review_clip_path = clip["path"]
+            fps = clip.get("fps") or fps
+        elif missing_vae:
+            raise RuntimeError(
+                "Video Review needs a latent preview clip, or both a Video VAE and an Audio VAE."
             )
-        except Exception as e:
-            raise RuntimeError(f"Video Review could not decode/encode the review clip: {e}") from e
+        else:
+            try:
+                from ..py.latent_preview import review_preview_requested
+                wants_preview = review_preview_requested(extra_pnginfo)
+            except Exception:
+                wants_preview = False
+            if wants_preview:
+                print("[FBnodes] Video Review is set to play the latent preview, but this run has no preview clip. Decoding the full clip.")
+            try:
+                decoded_images = _decode_video_images(video_latent, video_vae)
+                decoded_audio, decoded_sample_rate = _decode_audio_waveform(audio_latent, audio_vae)
+                review_clip_path = _build_temp_preview_path()
+                _encode_h264_preview_from_decoded(
+                    decoded_images,
+                    decoded_audio,
+                    decoded_sample_rate,
+                    fps,
+                    review_clip_path,
+                    review_metadata,
+                )
+            except Exception as e:
+                raise RuntimeError(f"Video Review could not decode/encode the review clip: {e}") from e
 
         request_id = str(uuid.uuid4())
         timeout = max(0, int(timeout or 0))

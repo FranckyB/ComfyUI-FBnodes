@@ -1,10 +1,10 @@
 """
 Clip Stitcher Node
-Merges multiple video clips into one continuous output.
+Stacks video clips into one.
 
-No generation - pure blending. With blend_duration=0 the clips are simply
-concatenated. With blend_duration>0 the last N seconds of each clip cross-dissolve
-over the first N frames of the next clip (audio crossfaded too).
+Each clip keeps the frames from its in point to its out point. Its blend is a
+crossfade into the next clip. The last clip's blend fades to black, picture
+and audio together.
 
 Reuses the VACE Stitcher's video/audio loading helpers.
 """
@@ -17,7 +17,7 @@ import os
 import torch
 import av
 
-import folder_paths
+from comfy_api.latest import InputImpl
 
 from .vace_stitcher import (
     load_video_file,
@@ -40,27 +40,6 @@ def _probe_video(file_path: str):
         width = int(stream.codec_context.width or 0)
         height = int(stream.codec_context.height or 0)
         return fps, width, height
-
-
-def _extract_video_window(pixels: torch.Tensor, start_frame: int, end_frame: int) -> torch.Tensor:
-    """Extract frames [start_frame, end_frame), padding with black if out of bounds."""
-    t = pixels.shape[0]
-    start_frame = int(start_frame)
-    end_frame = int(end_frame)
-    if start_frame >= t:
-        return torch.zeros((end_frame - start_frame, *pixels.shape[1:]), dtype=pixels.dtype, device=pixels.device)
-    if end_frame <= 0:
-        return torch.zeros((end_frame - start_frame, *pixels.shape[1:]), dtype=pixels.dtype, device=pixels.device)
-    pre_pad = max(0, -start_frame)
-    post_pad = max(0, end_frame - t)
-    s = max(0, start_frame)
-    e = min(t, end_frame)
-    chunk = pixels[s:e]
-    if pre_pad > 0:
-        chunk = torch.cat([torch.zeros((pre_pad, *pixels.shape[1:]), dtype=pixels.dtype, device=pixels.device), chunk], dim=0)
-    if post_pad > 0:
-        chunk = torch.cat([chunk, torch.zeros((post_pad, *pixels.shape[1:]), dtype=pixels.dtype, device=pixels.device)], dim=0)
-    return chunk
 
 
 def _extract_audio_window(payload, start_frame: int, end_frame: int, samples_per_frame: float, seg_samples: int) -> torch.Tensor:
@@ -93,6 +72,46 @@ def _extract_audio_window(payload, start_frame: int, end_frame: int, samples_per
     return chunk
 
 
+def clip_span(entry, count):
+    """[start, end) frames this clip keeps. Trim off, or out_frame 0, runs to the end."""
+    if count <= 0:
+        return 0, 0
+    if not (isinstance(entry, dict) and entry.get("trim")):
+        return 0, count
+    first = max(0, int(entry.get("in_frame") or 0))
+    out = int(entry.get("out_frame") or 0)
+    last = count - 1
+    stop = last if out <= 0 else min(max(0, out), last)
+    return min(first, stop), stop + 1
+
+
+def blend_frames(entry, fps, fallback):
+    """This clip's blend in frames. A missing blend uses the old global value."""
+    raw = entry.get("blend") if isinstance(entry, dict) else None
+    seconds = float(fallback if raw is None else raw)
+    return max(0, int(round(max(0.0, seconds) * float(fps or 0.0))))
+
+
+def keeps_whole_file(entry):
+    """Trim off, or in and out both 0, plays the file as it is stored."""
+    if not isinstance(entry, dict) or entry.get("trim") is not True:
+        return True
+    return int(entry.get("in_frame") or 0) <= 0 and int(entry.get("out_frame") or 0) <= 0
+
+
+def can_pass_through(entries, fps, fallback):
+    """True when the stack is the source files joined, with nothing mixed or cut."""
+    return all(keeps_whole_file(entry) and blend_frames(entry, fps, fallback) == 0 for entry in entries)
+
+
+def direct_video(paths):
+    """A VIDEO Save Video+ can copy when Custom encoding is off."""
+    videos = [InputImpl.VideoFromFile(path) for path in paths]
+    if len(videos) == 1:
+        return videos[0]
+    return InputImpl.VideoFromList(videos)
+
+
 class ClipStitcher:
     """Merge video clips into one with optional cross-dissolve blending."""
 
@@ -108,19 +127,21 @@ class ClipStitcher:
                     "multiline": False,
                     "tooltip": "JSON list of clips (managed by the UI browser widget).",
                 }),
+                # Kept so a workflow saved with the old length row still loads.
+                # The stack editor stores each clip's trim and blend in clip_list.
                 "clip_duration": ("FLOAT", {
                     "default": 5.0,
                     "min": 0.0,
                     "max": 600.0,
                     "step": 0.05,
-                    "tooltip": "Fixed segment length per clip in seconds. 0 = use full clip length (legacy). When > 0, clip 0 starts at 0; clip i starts at i*clip_duration - blend, and ends at (i+1)*clip_duration.",
+                    "tooltip": "Unused. Each clip's in and out points set its length.",
                 }),
                 "blend_duration": ("FLOAT", {
-                    "default": 0.5,
+                    "default": 0.0,
                     "min": 0.0,
                     "max": 60.0,
                     "step": 0.05,
-                    "tooltip": "Seconds to cross-dissolve between clips. 0 = hard cut. In fixed-segment mode, each clip after the first spans clip_duration + blend so it overlaps the previous clip by blend.",
+                    "tooltip": "Blend used for a clip that has none of its own.",
                 }),
 
             },
@@ -132,8 +153,8 @@ class ClipStitcher:
     OUTPUT_NODE = True
     CATEGORY = "FBnodes/Video"
     DESCRIPTION = (
-        "Merge video clips into one. blend_duration=0 concatenates; >0 cross-dissolves. "
-        "Set clip_duration > 0 to force fixed segment lengths instead of using full clips."
+        "Stack clips into one video. Trim each clip, then crossfade it into the next. "
+        "The last clip's blend fades to black, picture and audio."
     )
 
     @classmethod
@@ -182,16 +203,13 @@ class ClipStitcher:
                 raise ValueError(f"Clip resolution mismatch: {os.path.basename(clip_files[0])} is {w0}x{h0} but {os.path.basename(f)} is {w}x{h}.")
 
         fps = float(fps0 or 16.0)
-        # blend_duration is in seconds; convert to frames using the clip fps.
-        blend = max(0, int(round(float(blend_duration) * fps)))
-        use_fixed_segments = float(clip_duration or 0.0) > 0.0
-        if use_fixed_segments:
-            seg_dur = max(float(blend_duration or 0.0) + 0.001, float(clip_duration))
-            seg_frames = max(1, int(round(seg_dur * fps)))
-            blend = min(blend, seg_frames - 1) if seg_frames > 1 else 0
-        else:
-            seg_frames = None
-        print(f"[Clip Stitcher] {len(clip_files)} clips @ {fps:.3f} fps, {w0}x{h0}, blend={blend} frames ({float(blend_duration):.2f}s){', fixed segment=' + str(seg_frames) + ' frames (' + f'{clip_duration:.2f}s)' if use_fixed_segments else ''}")
+        print(f"[Clip Stitcher] {len(clip_files)} clips @ {fps:.3f} fps, {w0}x{h0}")
+
+        # Nothing was cut or mixed, so the original files go out as the video.
+        # Save Video+ then copies them when Custom encoding is off.
+        if can_pass_through(enabled, fps, blend_duration):
+            print(f"[Clip Stitcher] Passing {len(clip_files)} clip(s) through without re-encoding")
+            return (direct_video(clip_files),)
 
         # ── Load clip pixels ──
         clip_pixels = [load_video_file(f) for f in clip_files]  # each (T, H, W, 3) float32
@@ -218,91 +236,53 @@ class ClipStitcher:
                 w = _resample_waveform_linear(w, sr, target_sr)
             clip_audio[i] = {"waveform": _to_stereo_waveform(w).contiguous(), "sample_rate": target_sr}
 
-        # ── Build fixed-length video segments (pad with black if source is too short) ──
-        # Each source clip is taken from its OWN start. Only the overlap with the
-        # previous output segment shifts; we never skip into the source.
-        # The LAST clip is not padded: it plays to its natural end (no trailing black).
-        if use_fixed_segments and len(clip_pixels) > 1:
-            segments = []
-            last_idx = len(clip_pixels) - 1
-            for i, px in enumerate(clip_pixels):
-                if i == last_idx:
-                    # Last clip: keep natural length, but still overlap previous by blend.
-                    seg_len = px.shape[0]
-                else:
-                    seg_len = seg_frames if i == 0 else seg_frames + blend
-                segments.append(_extract_video_window(px, 0, seg_len))
-        else:
-            segments = list(clip_pixels)
-
-        # ── Blend / concatenate video frames ──
-        if blend == 0 or len(segments) == 1:
-            images = torch.cat(segments, dim=0)
-        else:
-            out_segments = [segments[0]]
-            for i in range(1, len(segments)):
-                prev = out_segments[-1]
-                nxt = segments[i]
-                n = min(blend, prev.shape[0], nxt.shape[0])
-                if n <= 0:
-                    out_segments.append(nxt)
-                    continue
-                tail = prev[-n:]
-                head = nxt[:n]
-                alpha = torch.linspace(0.0, 1.0, n, dtype=prev.dtype, device=prev.device).view(n, 1, 1, 1)
-                blended = (1.0 - alpha) * tail + alpha * head
-                out_segments[-1] = prev[:-n]
-                out_segments.append(blended)
-                if nxt.shape[0] > n:
-                    out_segments.append(nxt[n:])
-            images = torch.cat(out_segments, dim=0)
-
-        # ── Build fixed-length audio segments (pad with silence if source is too short) ──
-        # The LAST clip's audio is not padded; it ends with the video.
+        # Each clip contributes its trimmed window. Its blend overlaps the next
+        # clip; the last blend fades that clip out to black.
         samples_per_frame = target_sr / fps
+        segments = []
         audio_segments = []
-        last_idx = len(clip_audio) - 1
-        for i, payload in enumerate(clip_audio):
-            if use_fixed_segments and len(clip_pixels) > 1:
-                if i == last_idx:
-                    seg_len = clip_pixels[i].shape[0]
-                else:
-                    seg_len = seg_frames if i == 0 else seg_frames + blend
-                seg_samples = max(1, int(round(seg_len * samples_per_frame)))
-                w = _extract_audio_window(payload, 0, seg_len, samples_per_frame, seg_samples)
-            else:
-                clip_len = clip_pixels[i].shape[0]
-                seg_samples = max(1, int(round(clip_len * samples_per_frame)))
-                if payload is None:
-                    w = torch.zeros((1, 2, seg_samples), dtype=torch.float32)
-                else:
-                    w = payload["waveform"]
-                    if w.shape[-1] > seg_samples:
-                        w = w[..., :seg_samples]
-                    elif w.shape[-1] < seg_samples:
-                        w = torch.nn.functional.pad(w, (0, seg_samples - w.shape[-1]))
-            audio_segments.append(w)
+        blends = []
+        for entry, pixels, payload in zip(enabled, clip_pixels, clip_audio):
+            start, end = clip_span(entry, int(pixels.shape[0]))
+            if end <= start:
+                raise ValueError(f"Clip has no frames: {entry.get('file')}")
+            segments.append(pixels[start:end])
+            seg_samples = max(1, int(round((end - start) * samples_per_frame)))
+            audio_segments.append(_extract_audio_window(payload, start, end, samples_per_frame, seg_samples))
+            blends.append(blend_frames(entry, fps, blend_duration))
 
-        # ── Blend / concatenate audio to match the video timeline ──
-        audio_out = None
-        if any(w is not None for w in audio_segments):
-            if blend == 0 or len(audio_segments) == 1:
-                audio_w = torch.cat(audio_segments, dim=-1)
-            else:
-                out = audio_segments[0]
-                overlap_samples = int(round(blend * samples_per_frame))
-                for i in range(1, len(audio_segments)):
-                    nxt = audio_segments[i]
-                    n = min(overlap_samples, out.shape[-1], nxt.shape[-1])
-                    if n <= 0:
-                        out = torch.cat([out, nxt], dim=-1)
-                        continue
-                    alpha = torch.linspace(0.0, 1.0, n, dtype=out.dtype, device=out.device).view(1, 1, n)
-                    blended = (1.0 - alpha) * out[..., -n:] + alpha * nxt[..., :n]
-                    out = torch.cat([out[..., :-n], blended, nxt[..., n:]], dim=-1)
-                audio_w = out
+        images = segments[0]
+        for i in range(1, len(segments)):
+            nxt = segments[i]
+            n = min(blends[i - 1], segments[i - 1].shape[0], nxt.shape[0], images.shape[0])
+            if n <= 0:
+                images = torch.cat([images, nxt], dim=0)
+                continue
+            alpha = torch.linspace(0.0, 1.0, n, dtype=images.dtype, device=images.device).view(n, 1, 1, 1)
+            mixed = (1.0 - alpha) * images[-n:] + alpha * nxt[:n]
+            images = torch.cat([images[:-n], mixed, nxt[n:]], dim=0)
 
-            audio_out = {"waveform": audio_w.contiguous(), "sample_rate": target_sr}
+        fade = min(blends[-1], segments[-1].shape[0], images.shape[0])
+        if fade > 0:
+            ramp = torch.zeros(fade, dtype=images.dtype, device=images.device) if fade == 1 else torch.linspace(1.0, 0.0, fade, dtype=images.dtype, device=images.device)
+            images = torch.cat([images[:-fade], images[-fade:] * ramp.view(fade, 1, 1, 1)], dim=0)
+
+        audio_w = audio_segments[0]
+        for i in range(1, len(audio_segments)):
+            nxt = audio_segments[i]
+            frames = min(blends[i - 1], segments[i - 1].shape[0], segments[i].shape[0])
+            n = min(int(round(frames * samples_per_frame)), audio_w.shape[-1], nxt.shape[-1])
+            if n <= 0:
+                audio_w = torch.cat([audio_w, nxt], dim=-1)
+                continue
+            alpha = torch.linspace(0.0, 1.0, n, dtype=audio_w.dtype, device=audio_w.device).view(1, 1, n)
+            mixed = (1.0 - alpha) * audio_w[..., -n:] + alpha * nxt[..., :n]
+            audio_w = torch.cat([audio_w[..., :-n], mixed, nxt[..., n:]], dim=-1)
+        fade_samples = min(int(round(fade * samples_per_frame)), audio_w.shape[-1])
+        if fade_samples > 0:
+            ramp = torch.zeros(fade_samples, dtype=audio_w.dtype, device=audio_w.device) if fade_samples == 1 else torch.linspace(1.0, 0.0, fade_samples, dtype=audio_w.dtype, device=audio_w.device)
+            audio_w = torch.cat([audio_w[..., :-fade_samples], audio_w[..., -fade_samples:] * ramp.view(1, 1, fade_samples)], dim=-1)
+        audio_out = {"waveform": audio_w.contiguous(), "sample_rate": target_sr}
 
         # ── Build the output VIDEO at 10-bit via ComfyUI's CreateVideo ──
         video = self._create_video(images, fps, audio_out)

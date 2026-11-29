@@ -49,6 +49,8 @@ async function answer(requestId, body) {
 // Opens the review for `detail`; done() hands the screen to the next one.
 // Returns the function that closes it.
 function showReview(detail, done) {
+    // The sampler preview keeps its own loop. Hold it while this player is up.
+    window.dispatchEvent(new CustomEvent("fbnodes-pause-latent-preview"));
     ensureVideoReviewCss();
     const requestId = String(detail.request_id);
     const timeout = Math.max(0, Number(detail.timeout) || 0);
@@ -140,6 +142,73 @@ function showReview(detail, done) {
 
 const reviews = reviewQueue(showReview);
 
+// ---------------------------------------------------------------- vae sockets
+
+const VAE_INPUTS = ["video_vae", "audio_vae"];
+
+function reviewPlaysPreview() {
+    return app.ui?.settings?.getSettingValue?.("FBnodes.ReviewUsePreview") === true;
+}
+
+// The canvas skips a socket that points at a widget, and drops it from the
+// node's height. The link stays on the slot, so turning the option off puts
+// the socket back where it was.
+function applyVaeSockets(node) {
+    if ((node?.comfyClass || node?.type) !== NODE_NAME) return;
+    const hide = reviewPlaysPreview();
+    let changed = false;
+    for (const name of VAE_INPUTS) {
+        const input = node.inputs?.find((slot) => slot?.name === name);
+        if (!input) continue;
+        const mark = `__fb_${name}`;
+        const hiddenNow = input.widget?.name === mark;
+        if (hide) {
+            if (!hiddenNow) {
+                input._fbWidget = input.widget;
+                input.widget = { name: mark };
+                changed = true;
+            }
+            if (!input._fbDraw) {
+                input._fbDraw = input.draw;
+                input.draw = () => {};
+                changed = true;
+            }
+            if (typeof input.drawCollapsed === "function" && !input._fbDrawCollapsed) {
+                input._fbDrawCollapsed = input.drawCollapsed;
+                input.drawCollapsed = () => {};
+                changed = true;
+            }
+        } else if (hiddenNow || input._fbDraw) {
+            if (input._fbWidget === undefined) delete input.widget;
+            else input.widget = input._fbWidget;
+            delete input._fbWidget;
+            if (input._fbDraw) input.draw = input._fbDraw;
+            delete input._fbDraw;
+            if (input._fbDrawCollapsed) input.drawCollapsed = input._fbDrawCollapsed;
+            delete input._fbDrawCollapsed;
+            changed = true;
+        }
+    }
+    if (!changed) return;
+    const size = node.computeSize?.();
+    if (Array.isArray(size) && node.size) node.setSize?.([Math.max(node.size[0], size[0]), size[1]]);
+    node.setDirtyCanvas?.(true, true);
+}
+
+function applyVaeSocketsAll() {
+    const seen = new Set();
+    const visit = (graph) => {
+        if (!graph || seen.has(graph)) return;
+        seen.add(graph);
+        for (const node of graph._nodes || graph.nodes || []) {
+            if (!node) continue;
+            applyVaeSockets(node);
+            if (node.subgraph) visit(node.subgraph);
+        }
+    };
+    visit(app.graph);
+}
+
 // ---------------------------------------------------------------- node
 
 app.registerExtension({
@@ -147,10 +216,12 @@ app.registerExtension({
 
     afterConfigureGraph() {
         rememberActiveWorkflowTab();
+        applyVaeSocketsAll();
     },
 
     setup() {
         installWorkflowTabMemory();
+        window.addEventListener("fbnodes-review-use-preview", applyVaeSocketsAll);
         api.addEventListener("fbnodes.ltx_review.request", (event) => {
             rememberActiveWorkflowTab();
             const detail = event.detail ?? {};
@@ -181,6 +252,7 @@ app.registerExtension({
                     { widget: "on_timeout", label: "Then", kind: "segment", labels: { proceed: "proceed", cancel: "cancel" }, title: "What happens when the timer runs out", when: onTimeout },
                 ],
             });
+            applyVaeSockets(this);
         });
     },
 });

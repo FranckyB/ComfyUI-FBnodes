@@ -43,13 +43,32 @@ export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = ()
     const sourceFolder = (node) => findWidget(node, "source_folder")?.value || "input";
     const current = (node) => stripAnnotation(findWidget(node, widget)?.value);
 
+    // The dropdown reads this list. It is not enumerable, so a workflow draft
+    // never stores the folder: the saved widget value is the one chosen file.
+    function publishValues(target, values) {
+        Object.defineProperty(target.options, "values", {
+            configurable: true,
+            enumerable: false,
+            writable: true,
+            value: values,
+        });
+    }
+
     function setOptions(node, files, preferred) {
         const target = findWidget(node, widget);
         const values = [...sentinels, ...files.filter((file) => isFile(file) && accepts(file))];
         const keep = stripAnnotation(preferred ?? target.value);
         if (keep && !values.includes(keep)) values.push(keep);
-        target.options.values = values;
+        publishValues(target, values);
         node._fb.card?.refresh();
+    }
+
+    // The node is created with every file from its definition. Drop that list
+    // out of the saved widget before the first draft.
+    function seal(node) {
+        const target = findWidget(node, widget);
+        const values = target?.options?.values;
+        if (target && Array.isArray(values)) publishValues(target, values);
     }
 
     async function refreshForBrowsePath(node, path, preferred = null) {
@@ -93,7 +112,7 @@ export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = ()
 
     function setFile(node, value) {
         const target = findWidget(node, widget);
-        if (!target.options.values.includes(value)) target.options.values = [...target.options.values, value];
+        if (!target.options.values.includes(value)) publishValues(target, [...target.options.values, value]);
         // The same name again (an upload that replaced the file) still reloads.
         if (stripAnnotation(target.value) === value) node._fb.reload(value);
         else node._fb.card.setWidget(widget, value);
@@ -216,5 +235,5 @@ export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = ()
         { text: "Browse", icon: ICONS.folder, soft: true, title: "Browse files anywhere on disk", onClick: (node) => openBrowser(node) },
     ];
 
-    return { isFile, sourceFolder, current, refreshOptions, setFile, openBrowser, step, upload, absolutePath, track, hoveredNode, sourceButtons, openPreview };
+    return { isFile, sourceFolder, current, refreshOptions, seal, setFile, openBrowser, step, upload, absolutePath, track, hoveredNode, sourceButtons, openPreview };
 }

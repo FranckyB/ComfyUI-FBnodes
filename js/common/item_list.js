@@ -6,8 +6,10 @@
  * footer holds the node's own buttons.
  *
  * itemList({ title, empty, label(entry), tooltip?(entry), preview?(entry),
- *            extra?(entry), menu?(entry, index), footer, onChange(entries) })
+ *            extra?(entry), detail?(entry, index), menu?(entry, index),
+ *            footer, onChange(entries) })
  *   -> { element, entries, set(entries), refresh(), changed(), status(kind, text) }
+ * detail, when it returns an element, sits under that row.
  * Entries are plain objects with `enabled`; onChange runs after any edit.
  * preview(entry) gives { url, video?, still? } for the picture shown while
  * the pointer rests on the name (`still`: an image for a video the browser
@@ -32,6 +34,7 @@ function ensureListCss() {
 .fbnodes-list .head .count{color:${T.faint};font-size:11px;font-variant-numeric:tabular-nums}
 .fbnodes-list .items{flex:1;min-height:0;overflow-y:auto;padding:4px;display:flex;flex-direction:column;gap:2px}
 .fbnodes-list .empty{margin:auto;padding:12px;color:${T.faint};font-size:11px;text-align:center}
+.fbnodes-list .block{display:flex;flex-direction:column;gap:2px;flex:none}
 .fbnodes-list .item{position:relative;display:flex;align-items:center;gap:4px;flex:none;height:${ROW_HEIGHT}px;padding:0 2px;border-radius:${RADIUS}px;background:${T.fill}}
 .fbnodes-list .item:hover{background:${T.fillHover}}
 .fbnodes-list .item.off .name{color:${T.faint}}
@@ -97,7 +100,7 @@ function showPreview({ url, video = false, still = "" }, anchor) {
 
 // ---------------------------------------------------------------- list
 
-export function itemList({ title, empty, label, tooltip = null, preview = null, extra = null, menu = null, footer = [], onChange }) {
+export function itemList({ title, empty, label, tooltip = null, preview = null, extra = null, detail = null, menu = null, footer = [], onChange }) {
     ensureListCss();
     const root = el("div", "fbnodes-list");
     const head = el("div", "head");
@@ -240,7 +243,15 @@ export function itemList({ title, empty, label, tooltip = null, preview = null, 
         all.hidden = total === 0;
         all.classList.toggle("on", total > 0 && on === total);
         all.classList.toggle("some", on > 0 && on < total);
-        items.replaceChildren(...(total ? list.entries.map(row) : [el("div", "empty", empty)]));
+        const blocks = list.entries.map((entry, index) => {
+            const line = row(entry, index);
+            const panel = detail?.(entry, index);
+            if (!panel) return line;
+            const wrap = el("div", "block");
+            wrap.append(line, panel);
+            return wrap;
+        });
+        items.replaceChildren(...(total ? blocks : [el("div", "empty", empty)]));
     }
 
     list.set = (entries) => {

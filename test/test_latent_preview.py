@@ -15,7 +15,9 @@ class LatentPreviewTests(unittest.TestCase):
     def setUp(self):
         tree = ast.parse(SOURCE.read_text())
         names = {'TAESD_INJECTIONS', '_FORMAT_TO_INJECTION',
-                 '_register_krea2_preview_format', 'WrappedPreviewer'}
+                 '_register_krea2_preview_format', 'WrappedPreviewer',
+                 'slice_audio_latent', 'review_wants_clip', '_preview_vae_path',
+                 'playback_rate'}
         selected = [node for node in tree.body if
                     isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
                     or isinstance(node, ast.Assign) and any(
@@ -85,6 +87,64 @@ class LatentPreviewTests(unittest.TestCase):
             self.cli_args.args.preview_method = method
             self.assertIsNone(self.previewer._load_override_decoder('Krea2PreviewFormat'))
         self.env['_load_custom_taesd'].assert_not_called()
+
+    def test_audio_latent_slice_keeps_the_leading_window(self):
+        class _Latent:
+            def __init__(self, shape):
+                self.shape = shape
+                self.ndim = len(shape)
+
+            def __getitem__(self, item):
+                return ("slice", item)
+
+        h3 = _Latent((1, 32, 2, 10))
+        self.assertEqual(self.env['slice_audio_latent'](h3, 0.5), ("slice", (Ellipsis, slice(None, 5))))
+        ltx = _Latent((1, 8, 20, 16))
+        self.assertEqual(
+            self.env['slice_audio_latent'](ltx, 0.5),
+            ("slice", (slice(None), slice(None), slice(None, 10))),
+        )
+        self.assertIs(self.env['slice_audio_latent'](h3, 1), h3)
+
+    def test_review_toggle_prefers_the_live_menu_value(self):
+        wants = self.env['review_wants_clip']
+        self.assertTrue(wants({"review_use_preview": True}, False))
+        self.assertFalse(wants({"review_use_preview": False}, True))
+        self.assertTrue(wants({}, True))
+        self.assertFalse(wants({}, False))
+
+    def test_playback_rate_matches_the_audio_duration(self):
+        from fractions import Fraction
+        rate = self.env['playback_rate'](24, 8, 32000, 160000)
+        self.assertEqual(rate, Fraction(24 * 32000, 160000).limit_denominator(10000))
+        self.assertAlmostEqual(24 / float(rate), 160000 / 32000, places=4)
+        silent = self.env['playback_rate'](30, 6, 0, 0)
+        self.assertAlmostEqual(float(silent), 6.0, places=4)
+
+    def test_preview_vae_path_checks_approx_then_vae(self):
+        files = {
+            'vae_approx': ['packed/taeh3.safetensors'],
+            'vae': ['Klein9/Turbo/other.safetensors', 'LTX/Turbo/taeltx2_3.safetensors'],
+        }
+
+        class Folders:
+            @staticmethod
+            def get_filename_list(folder):
+                return list(files[folder])
+
+            @staticmethod
+            def get_full_path(folder, name):
+                return f'{folder}/{name}'
+
+        folder_paths = ModuleType('folder_paths')
+        folder_paths.get_filename_list = Folders.get_filename_list
+        folder_paths.get_full_path = Folders.get_full_path
+        with patch.dict(sys.modules, {'folder_paths': folder_paths}):
+            resolve = self.env['_preview_vae_path']
+            self.assertEqual(resolve('taeh3'), 'vae_approx/packed/taeh3.safetensors')
+            self.assertEqual(resolve('Klein9/Turbo/other.safetensors'), 'vae/Klein9/Turbo/other.safetensors')
+            self.assertEqual(resolve('taeltx2_3'), 'vae/LTX/Turbo/taeltx2_3.safetensors')
+            self.assertIsNone(resolve('missing'))
 
     def test_missing_decoder_and_wan_do_not_use_krea2(self):
         self.assertIsNone(self.previewer._load_override_decoder('Wan21'))
