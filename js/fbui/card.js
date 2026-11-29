@@ -33,6 +33,16 @@ import { comboValues, commitWidgetValue, findWidget, hideWidget, widgetLinked, w
 
 export const CARD_WIDGET = "fbui_card";
 const WRAPPER_TOP = 10;
+// Widths the kit used to force on every card. A node still sitting on one of
+// them was not sized by hand, so it can shrink to the width it needs now.
+const OLD_WIDTH_FLOORS = new Set([260, 280]);
+
+function cardWidth(node, minWidth) {
+  const current = Math.round(Number(node.size?.[0]) || 0);
+  const needed = Math.round(Number(node.computeSize?.()?.[0]) || minWidth);
+  if (OLD_WIDTH_FLOORS.has(current) && needed > 0 && needed < current) return needed;
+  return Math.max(minWidth, current || minWidth);
+}
 
 function isFloatWidget(widget) {
   const precision = widget?.options?.precision;
@@ -395,7 +405,7 @@ export function mountCard(node, { rows, minWidth = 280, first = false } = {}) {
       const current = Number(node.size?.[1]) || 0;
       const target = card.byHand && !card.restoring ? current + change : current;
       const floor = Number(node.computeSize?.()?.[1]) || 0;
-      node.setSize?.([Math.max(minWidth, node.size?.[0] || minWidth), Math.max(floor, target)]);
+      node.setSize?.([cardWidth(node, minWidth), Math.max(floor, target)]);
       node.graph?.setDirtyCanvas?.(true, true);
     }
     node._widgetSlotsDirty = true;

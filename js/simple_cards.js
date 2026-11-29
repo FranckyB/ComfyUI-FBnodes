@@ -47,8 +47,17 @@ const CARDS = {
     ],
 };
 
-// Cards that only need room for a number, narrower than the default.
-const MIN_WIDTHS = { ApplyLoraPlus: 200, ApplyLTXLoraPlus: 200 };
+// A short control does not need the wide card. A path or a stack of pairs does.
+const MIN_WIDTHS = {
+    ApplyLoraPlus: 200,
+    ApplyLTXLoraPlus: 200,
+    SwitchAnyBool: 190,
+    OutpaintStitch: 190,
+    OutpaintH3Prepare: 200,
+    LoadLatentFile: 240,
+    LoadLTXLatentFile: 240,
+    VACEStitcher_Options: 260,
+};
 
 app.registerExtension({
     name: "FBnodes.SimpleCards",
@@ -57,7 +66,7 @@ app.registerExtension({
         if (!rows) return;
         hideInputsInDef(nodeData, rows.flatMap((row) => row.pair ?? (row.widget ? [row.widget] : [])));
         chainCallback(nodeType.prototype, "onNodeCreated", function () {
-            mountCard(this, { minWidth: MIN_WIDTHS[nodeData.name] ?? 260, rows });
+            mountCard(this, { minWidth: MIN_WIDTHS[nodeData.name] ?? 200, rows });
         });
     },
 });

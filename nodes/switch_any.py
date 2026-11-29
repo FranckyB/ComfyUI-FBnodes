@@ -128,8 +128,15 @@ class SwitchAny:
         return (None, 1)
 
 
+# Distinguishes "this socket was not passed" from a connected value that is None.
+_UNSET = object()
+
+
 class SwitchAnyBool:
-    """Boolean switch node — passes through the on_true or on_false input based on a toggle."""
+    """Boolean switch node — passes through the on_true or on_false input based on a toggle.
+
+    Either input may be left unconnected. The selected side then returns None.
+    """
 
     @classmethod
     def INPUT_TYPES(cls):
@@ -144,7 +151,7 @@ class SwitchAnyBool:
         }
 
     CATEGORY = "FBnodes/Utility"
-    DESCRIPTION = "Boolean switch with true/false inputs. Only the active branch is evaluated."
+    DESCRIPTION = "Boolean switch with true/false inputs. Only the active branch is evaluated. A disconnected branch returns None."
     RETURN_TYPES = ("*", "BOOLEAN")
     RETURN_NAMES = ("output", "bool")
     FUNCTION = "switch"
@@ -154,12 +161,16 @@ class SwitchAnyBool:
     def VALIDATE_INPUTS(cls, **kwargs):
         return True
 
-    def check_lazy_status(self, condition, on_true=None, on_false=None, **kwargs):
+    def check_lazy_status(self, condition, on_true=_UNSET, on_false=_UNSET, **kwargs):
         condition = _coerce_bool(condition)
-        if condition and on_true is None:
-            return ["on_true"]
-        if not condition and on_false is None:
-            return ["on_false"]
+        chosen = "on_true" if condition else "on_false"
+        value = on_true if condition else on_false
+        # Unconnected: do not ask Comfy to evaluate a socket that has no link.
+        if value is _UNSET:
+            return []
+        # Connected, but the lazy link has not been evaluated yet.
+        if value is None:
+            return [chosen]
         return []
 
     def switch(self, condition, on_true=None, on_false=None, **kwargs):
