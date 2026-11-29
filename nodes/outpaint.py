@@ -135,7 +135,7 @@ class OutpaintH3Prepare:
     RETURN_NAMES = ("image", "width", "height", "mask", "canvas")
     OUTPUT_TOOLTIPS = ("The picture without the pad: image_1 of MiniMax H3 Image Conditioning.", "The canvas's width at that pixel count, a multiple of 32.", "The canvas's height at that pixel count, a multiple of 32.", "The mask, on to the next outpaint node.", "The canvas, on to the next outpaint node.")
     FUNCTION = "source"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Image"
     DESCRIPTION = "Cuts the picture out of an outpaint canvas for MiniMax H3 Image Conditioning's image_1, and gives the canvas's width and height at a pixel count, for the conditioning's width and height."
 
     def source(self, mask, canvas, megapixels):
@@ -166,7 +166,7 @@ class OutpaintH3AnchorLatent:
     RETURN_NAMES = ("model", "positive", "latent", "mask", "canvas")
     OUTPUT_TOOLTIPS = ("The model, placing the reference (MiniMax H3), to KSampler.", "The conditioning with the placed reference, to KSampler.", "The masked canvas latent, to KSampler (denoise 1.0).", "The mask, on to Outpaint Stitch.", "The canvas, on to Outpaint Stitch.")
     FUNCTION = "encode"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Image"
     DESCRIPTION = "For MiniMax H3 Image: VAE-encodes a padded canvas at the conditioning latent's resolution (keeping the canvas's aspect) with a noise mask, so KSampler paints only the new area, and makes Picture 1's reference the picture alone, placed where it sits on the canvas, so the model continues it instead of copying the pad. Give the conditioning the unpadded picture (Outpaint H3 Prepare's image) as image_1."
 
     def encode(self, model, positive, vae, latent, mask, canvas):
@@ -205,7 +205,7 @@ class OutpaintStitch:
     RETURN_NAMES = ("image", "canvas")
     OUTPUT_TOOLTIPS = ("The outpainted picture.", "The canvas, for Save Image+'s Compare.")
     FUNCTION = "blend"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Image"
     DESCRIPTION = "Puts an outpainted result back on its canvas at the canvas's size with AusBoss's blend in seam: colour, tone and detail hand over from the result to your picture across its edge, and deeper in the picture is yours bit for bit."
 
     def blend(self, image, mask, canvas, tone_match):

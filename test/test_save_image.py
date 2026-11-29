@@ -35,6 +35,10 @@ class FakePngInfo:
         self.text[key] = value
 
 
+class InterruptProcessingException(Exception):
+    pass
+
+
 class SaveImageTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -67,7 +71,10 @@ class SaveImageTests(unittest.TestCase):
             ),
             "uuid": uuid, "threading": threading, "time": time, "shutil": shutil,
             "_REVIEW_LOCK": threading.Lock(), "_PENDING_REVIEWS": {},
-            "comfy": SimpleNamespace(model_management=SimpleNamespace(throw_exception_if_processing_interrupted=lambda: None)),
+            "comfy": SimpleNamespace(model_management=SimpleNamespace(
+                throw_exception_if_processing_interrupted=lambda: None,
+                InterruptProcessingException=InterruptProcessingException,
+            )),
             "server": SimpleNamespace(PromptServer=SimpleNamespace(instance=SimpleNamespace(send_sync=self.send_sync))),
         }
         # The review dialog's answer, given as soon as the review is announced.
@@ -85,7 +92,10 @@ class SaveImageTests(unittest.TestCase):
         self.events.append((event, data))
         if event == "fbnodes.save_image.review" and self.answer is not None:
             item = self.env["_PENDING_REVIEWS"][data["request_id"]]
-            item["selected"] = self.answer
+            if self.answer in ("cancel", "requeue"):
+                item["decision"] = self.answer
+            else:
+                item["selected"] = self.answer
             item["event"].set()
 
     def test_review_moves_only_picked_images_to_output(self):
@@ -108,6 +118,17 @@ class SaveImageTests(unittest.TestCase):
         self.assertEqual(list(self.output.iterdir()), [])
         # No ui: the node keeps showing its last images.
         self.assertEqual(result, {"result": ("",)})
+
+    def test_review_cancel_and_requeue_stop_the_run(self):
+        for action in ("cancel", "requeue"):
+            with self.subTest(action=action):
+                self.events.clear()
+                self.answer = action
+                with self.assertRaises(InterruptProcessingException):
+                    self.node.save_images(self.images[:1], "prefix", review=True, review_timeout=0, extra_pnginfo={"workflow": {"id": "wf-1"}})
+                self.assertEqual(list(self.output.iterdir()), [])
+                self.assertEqual(self.events[0][1]["graph_id"], "wf-1")
+                self.assertEqual(self.env["_PENDING_REVIEWS"], {})
 
     def test_review_timeout_saves_everything(self):
         result = self.node.save_images(self.images, "prefix", review=True, review_timeout=1)

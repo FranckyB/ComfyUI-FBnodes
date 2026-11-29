@@ -39,7 +39,7 @@ class ShowTextPlus:
     OUTPUT_NODE = True
     OUTPUT_IS_LIST = (True,)
 
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Utility"
     DESCRIPTION = "Show any input as text. Input values are converted to strings and persisted with the workflow."
 
     def notify(self, text, unique_id=None, extra_pnginfo=None):

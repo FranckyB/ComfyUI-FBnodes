@@ -155,7 +155,7 @@ class CropImagePlus:
     RETURN_NAMES = ("image", "mask")
     FUNCTION = "crop"
     OUTPUT_NODE = True
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Image"
     DESCRIPTION = "Interactive crop with draggable box and optional aspect-ratio lock."
 
     def crop(self, left_pct, right_pct, top_pct, bottom_pct, aspect_ratio, portrait, image=None, mask=None):

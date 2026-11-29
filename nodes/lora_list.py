@@ -19,7 +19,7 @@ class LoraListPlus:
             },
         }
 
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Model"
     DESCRIPTION = "Build an ordered LoRA list with enable/disable and output enabled paths as multiline text.\nFor use with Outputlist Combiner for LoRA testing"
     RETURN_TYPES = ("STRING", "STRING")
     RETURN_NAMES = ("loras", "names")

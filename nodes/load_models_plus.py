@@ -91,7 +91,7 @@ class LoadCheckpointPlus:
     RETURN_TYPES = ("MODEL", "CLIP", "VAE", "COMBO")
     RETURN_NAMES = ("MODEL", "CLIP", "VAE", "ckpt_name")
     FUNCTION = "load_checkpoint"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Model"
     DESCRIPTION = "Load checkpoint with grouped text filter"
 
     @classmethod
@@ -146,7 +146,7 @@ class LoadDiffusionModelPlus:
     RETURN_TYPES = ("MODEL", "COMBO")
     RETURN_NAMES = ("MODEL", "unet_name")
     FUNCTION = "load_unet"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Model"
     DESCRIPTION = "Load diffusion model with grouped text filter"
 
     @classmethod
@@ -208,7 +208,7 @@ class LoadLoraPlus:
     RETURN_TYPES = ("MODEL", "COMBO")
     RETURN_NAMES = ("model", "lora_name")
     FUNCTION = "load_lora"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Model"
     DESCRIPTION = "Load/apply LoRA to MODEL with grouped text filter; outputs selected lora_name for downstream Load LoRA nodes"
 
     @classmethod

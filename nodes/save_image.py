@@ -60,7 +60,7 @@ _PENDING_REVIEWS: dict[str, dict] = {}
 
 @server.PromptServer.instance.routes.post("/fbnodes/save-image/review")
 async def save_image_review(request):
-    """Answer a pending review: save (with indices), skip, or pause / resume the timer."""
+    """Answer a pending review: save (with indices), skip, cancel, requeue, or pause / resume the timer."""
     try:
         body = await request.json()
     except Exception:
@@ -85,6 +85,9 @@ async def save_image_review(request):
             item["event"].set()
         elif action == "skip":
             item["selected"] = []
+            item["event"].set()
+        elif action in {"cancel", "requeue"}:
+            item["decision"] = action
             item["event"].set()
         else:
             return web.json_response({"ok": False, "error": "Invalid action"}, status=400)
@@ -201,7 +204,7 @@ class SaveImagePlus:
     RETURN_NAMES = ("filename",)
     FUNCTION = "save_images"
     OUTPUT_NODE = True
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Image"
     DESCRIPTION = "Save PNG, EXR, or AVIF images with bit-depth, input color-space, and date-token filename support."
 
     def save_images(self, images, filename_prefix, save=True, Compare=None, prompt=None, extra_pnginfo=None,
@@ -332,7 +335,7 @@ class SaveImagePlus:
 
         if reviewing:
             ui_images, last_file = self._review(
-                ui_images, written_paths, filename_prefix, width, height, ext, review_timeout, unique_id
+                ui_images, written_paths, filename_prefix, width, height, ext, review_timeout, unique_id, extra_pnginfo
             )
             if not ui_images:
                 # Nothing kept: no ui, so the node keeps showing what it showed before.
@@ -361,14 +364,19 @@ class SaveImagePlus:
         }
         return {"ui": ui_payload, "result": (last_file,)}
 
-    def _review(self, ui_images, written_paths, filename_prefix, width, height, ext, review_timeout, unique_id):
+    def _review(self, ui_images, written_paths, filename_prefix, width, height, ext, review_timeout, unique_id, extra_pnginfo=None):
         """Show the temp images in the frontend and move the picked ones to the
-        output folder. Returns the node's ui images and the last saved name."""
+        output folder. Returns the node's ui images and the last saved name.
+        Cancel and Requeue stop the run instead."""
         request_id = str(uuid.uuid4())
         timeout = max(0, int(review_timeout or 0))
+        epi = extra_pnginfo[0] if isinstance(extra_pnginfo, list) and extra_pnginfo else extra_pnginfo
+        workflow = epi.get("workflow") if isinstance(epi, dict) else None
+        graph_id = str(workflow.get("id") or "").strip() if isinstance(workflow, dict) else ""
         item = {
             "event": threading.Event(),
             "selected": None,
+            "decision": None,
             "count": len(ui_images),
             "deadline": time.monotonic() + timeout if timeout > 0 else None,
         }
@@ -380,6 +388,7 @@ class SaveImagePlus:
             server.PromptServer.instance.send_sync("fbnodes.save_image.review", {
                 "request_id": request_id,
                 "node_id": str(unique_id or ""),
+                "graph_id": graph_id,
                 "timeout": timeout,
                 "images": ui_images,
             })
@@ -391,6 +400,11 @@ class SaveImagePlus:
                 "request_id": request_id,
                 "outcome": outcome,
             })
+
+        # Cancel and Requeue stop the run. The frontend has already queued
+        # the workflow again when the decision is requeue.
+        if outcome == "decided" and item.get("decision") in {"cancel", "requeue"}:
+            raise comfy.model_management.InterruptProcessingException()
 
         # Nobody answered in time: everything is saved.
         selected = (item["selected"] or []) if outcome == "decided" else list(range(len(ui_images)))

@@ -87,7 +87,7 @@ class LoadVideoPlus:
             },
         }
 
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Video"
     DESCRIPTION = "Video loader with file browser, preview, and input/output folder switching. Outputs VIDEO for Get Video Components+."
     RETURN_TYPES = ("VIDEO",)
     RETURN_NAMES = ("video",)

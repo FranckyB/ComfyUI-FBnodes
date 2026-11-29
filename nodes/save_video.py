@@ -489,7 +489,7 @@ class SaveVideoPlus:
     RETURN_NAMES = ("filename",)
     FUNCTION = "save_video"
     OUTPUT_NODE = True
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Video"
     DESCRIPTION = "Saves video with H.264 or H.265 codec and quality control. Includes audio and workflow metadata."
 
     @staticmethod
@@ -1067,7 +1067,7 @@ class LoadLatentFile:
 
     RETURN_TYPES = ("LATENT",)
     FUNCTION = "load"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Latent"
     DESCRIPTION = "Load a latent from a file. Use with Save Video+ to reload saved latents."
 
     def load(self, file_path):
@@ -1115,7 +1115,7 @@ class MonoToStereo:
 
     RETURN_TYPES = ("AUDIO",)
     FUNCTION = "convert"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Audio"
     DESCRIPTION = "Convert mono audio to stereo by duplicating the single channel to left and right."
 
     def convert(self, audio):
@@ -1164,7 +1164,7 @@ class GetVideoComponentsPlus:
     RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "STRING", "LATENT", "INT", "INT", "INT", "FLOAT")
     RETURN_NAMES = ("images", "audio", "fps", "filepath", "latent", "width", "height", "frame_count", "duration")
     FUNCTION = "get_components"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Video"
     DESCRIPTION = "Extract metadata and auto-decode images/audio only when those outputs are connected."
 
     @staticmethod

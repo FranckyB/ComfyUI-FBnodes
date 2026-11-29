@@ -314,7 +314,7 @@ class LTXReview:
         "The review clip (a quick H.264 copy, not for final saves); plug it into Save Video+ with Save off to show it. Nothing when enable is off.",
     )
     FUNCTION = "review"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Video"
     DESCRIPTION = "Pause to review a video pass. Decodes the video/audio latents with the VAEs into a review clip, then proceed or cancel while keeping the latents."
 
     def review(self, video_latent, audio_latent, video_vae, audio_vae, fps=24.0, timeout=120, on_timeout="proceed", enable=True, unique_id=None, extra_pnginfo=None):
@@ -488,7 +488,7 @@ class LTXReviewPreview:
     RETURN_NAMES = ()
     FUNCTION = "preview"
     OUTPUT_NODE = True
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Video"
     DESCRIPTION = "Display a video from review_path input. Use Save Video+ with Save off on Video Review's video output instead."
     DEPRECATED = True
 

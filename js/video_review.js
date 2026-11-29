@@ -15,11 +15,10 @@ import { toast } from "./fbui/comfy.js";
 import { button } from "./fbui/controls.js";
 import { chainCallback, el } from "./fbui/dom.js";
 import { hideInputsInDef, widgetLinked } from "./fbui/widgets.js";
-import { countdown, ding, ensureReviewCss, nodeTitle, reviewQueue } from "./common/review.js";
+import { countdown, ding, ensureReviewCss, installWorkflowTabMemory, nodeTitle, rememberActiveWorkflowTab, reviewQueue, tryRequeuePrompt } from "./common/review.js";
 
 const NODE_NAME = "LTXReview";
 const CSS_ID = "fbnodes-video-review-css-v1";
-const WORKFLOW_ID_TO_TAB = new Map();
 
 function ensureVideoReviewCss() {
     ensureReviewCss();
@@ -43,136 +42,6 @@ async function answer(requestId, body) {
     } catch {
         return false;
     }
-}
-
-// ---------------------------------------------------------------- requeue
-
-// Requeue queues the workflow the review came from, so its tab is brought
-// to the front first.
-function getActiveWorkflowId() {
-    try {
-        if (typeof app?.graph?.serialize === "function") {
-            const serialized = app.graph.serialize();
-            const workflowId = String(serialized?.id || "").trim();
-            if (workflowId) return workflowId;
-        }
-    } catch {
-        // Ignore and fall through to empty id.
-    }
-    return "";
-}
-
-function getActiveTabElement() {
-    const tab = document.getElementsByClassName("p-togglebutton-checked")[0];
-    return tab || null;
-}
-
-function rememberActiveWorkflowTab() {
-    const workflowId = getActiveWorkflowId();
-    if (!workflowId) return;
-    const tab = getActiveTabElement();
-    if (!tab) return;
-    WORKFLOW_ID_TO_TAB.set(workflowId, tab);
-}
-
-function getTabClickTarget(tab) {
-    if (!tab) return null;
-
-    const roleButton = tab.querySelector("[role='button']");
-    if (roleButton && typeof roleButton.click === "function") return roleButton;
-
-    const button = tab.querySelector("button");
-    if (button && typeof button.click === "function") return button;
-
-    if (typeof tab.click === "function") return tab;
-    return null;
-}
-
-function waitFrames(count = 1) {
-    return new Promise((resolve) => {
-        const step = (remaining) => {
-            if (remaining <= 0) {
-                resolve();
-                return;
-            }
-            requestAnimationFrame(() => step(remaining - 1));
-        };
-        step(count);
-    });
-}
-
-function dispatchSafeClick(target) {
-    if (!target) return false;
-    try {
-        target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
-        target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
-        target.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, button: 0 }));
-        target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-        return true;
-    } catch {
-        try {
-            target.click();
-            return true;
-        } catch {
-            return false;
-        }
-    }
-}
-
-async function tryActivateWorkflowTab(workflowId) {
-    const targetWorkflowId = String(workflowId || "").trim();
-    if (!targetWorkflowId) return true;
-
-    if (getActiveWorkflowId() === targetWorkflowId) {
-        return true;
-    }
-
-    const tab = WORKFLOW_ID_TO_TAB.get(targetWorkflowId);
-    if (!tab || !tab.isConnected) {
-        return false;
-    }
-
-    const clickTarget = getTabClickTarget(tab);
-    if (!clickTarget) {
-        return false;
-    }
-
-    const clicked = dispatchSafeClick(clickTarget);
-    if (!clicked) {
-        console.warn("[VideoReview] Failed to activate source workflow tab: click dispatch failed");
-        return false;
-    }
-
-    await waitFrames(4);
-
-    // Some tab systems attach handlers to parent wrappers instead of inner button.
-    if (getActiveWorkflowId() !== targetWorkflowId) {
-        dispatchSafeClick(tab);
-        await waitFrames(4);
-    }
-
-    return getActiveWorkflowId() === targetWorkflowId;
-}
-
-async function tryRequeuePrompt(originWorkflowId) {
-    const switched = await tryActivateWorkflowTab(originWorkflowId);
-    if (!switched) {
-        console.warn("[VideoReview] Requeue aborted: could not activate source workflow tab.", { originWorkflowId });
-        return false;
-    }
-
-    if (typeof app?.queuePrompt === "function") {
-        try {
-            await app.queuePrompt(0);
-            return true;
-        } catch (error) {
-            console.warn("[VideoReview] queuePrompt failed:", error);
-            return false;
-        }
-    }
-
-    console.warn("[VideoReview] Requeue requested but queuePrompt is unavailable on this frontend.");
-    return false;
 }
 
 // ---------------------------------------------------------------- screen
@@ -281,12 +150,7 @@ app.registerExtension({
     },
 
     setup() {
-        rememberActiveWorkflowTab();
-        // Keep the workflow -> tab map fresh as tabs change.
-        document.addEventListener("click", () => {
-            waitFrames(1).then(() => rememberActiveWorkflowTab());
-        }, true);
-
+        installWorkflowTabMemory();
         api.addEventListener("fbnodes.ltx_review.request", (event) => {
             rememberActiveWorkflowTab();
             const detail = event.detail ?? {};

@@ -6,6 +6,11 @@
  * wherever it goes (a promoted subgraph input, the API prompt); only what is
  * shown is short: the file name without its extension, under its folder
  * (getOptionLabel for ComfyUI's own combos, <optgroup>s on the card).
+ *
+ * The card stays put inside a subgraph too. A promoted input carries the source
+ * widget's visibility with it, which would leave one of our hidden widgets showing
+ * nothing on the subgraph node, so the exposed copy is un-hidden as it is handed
+ * over - and it then lists the same filtered paths the card is showing.
  */
 
 import { app } from "../../scripts/app.js";
@@ -15,6 +20,8 @@ import { findWidget, hideInputsInDef } from "./fbui/widgets.js";
 
 const MODEL_WIDGETS = { LoadCheckpointPlus: "ckpt_name", LoadDiffusionModelPlus: "unet_name", LoadLoraPlus: "lora_name" };
 const MODEL_LABELS = { ckpt_name: "Checkpoint", unet_name: "Model", lora_name: "LoRA" };
+// The inputs these nodes hide behind the card, promotion aside.
+const FINDABLE = new Set(["filter", "ckpt_name", "unet_name", "lora_name", "strength_model"]);
 const EXTENSION = /\.(safetensors|ckpt|pt|bin|pth|gguf|sft)$/i;
 // What earlier versions stored as the value: a display label.
 const OLD_HEADER = /^----(.*)----$/;
@@ -40,6 +47,8 @@ function setupNode(node, name) {
     const options = model.options;
     let all = [...(Array.isArray(options.values) ? options.values : [])];
     let shown = all;
+    // This combo's exposed copy on a subgraph node, once there is one.
+    let exposed = null;
 
     // A short name; the folder joins it where two files share one.
     options.getOptionLabel = (value) => {
@@ -76,7 +85,16 @@ function setupNode(node, name) {
         // A model the filter hides gives way to the first shown; a missing one
         // stays, so the run (or the remap tool) can name it.
         if (all.includes(model.value) && !shown.includes(model.value)) model.value = shown[0];
-        node._fb?.card.refresh();
+        node._fb?.card?.refresh?.();
+        // A subgraph input exposed from this combo shows the same list.
+        if (exposed) {
+            const box = exposed.options;
+            if (box) {
+                box.values = shown;
+                // Re-assigning the options is what re-derives its stored visibility.
+                exposed.options = box;
+            }
+        }
         node.setDirtyCanvas?.(true, true);
     }
 
@@ -92,13 +110,49 @@ function setupNode(node, name) {
         if (found) model.value = found;
     }
 
+    // A subgraph hands the input it exposes the source widget's visibility
+    // (only the "already connected" suppression is reset), so one of our hidden
+    // widgets promotes to an input that renders nothing on the subgraph node.
+    // The card stays on the node; the exposed copy is told it is visible.
+    function adoptExposed(detail) {
+        const widget = detail?.widget;
+        if (!widget || !FINDABLE.has(widget.name) || findWidget(node, widget.name) !== widget) return;
+        const host = detail?.subgraphNode;
+        if (!host) return;
+        const interior = host.subgraph;
+        const slot = host.inputs?.find((input) => {
+            const exposedSlot = input._subgraphSlot;
+            if (!exposedSlot) return false;
+            return (exposedSlot.linkIds ?? []).some((id) => {
+                const link = interior?.getLink?.(id);
+                const resolved = link?.resolve?.(interior);
+                return resolved?.inputNode === node && resolved?.input?.name === widget.name;
+            });
+        });
+        const promoted = slot?._widget ?? host.widgets?.find((item) => item.name === slot?.name);
+        const box = promoted?.options;
+        if (!box) return;
+        box.hidden = false;
+        // Writing the options object back is what re-derives its stored visibility.
+        promoted.options = box;
+        if (widget === model) exposed = promoted;
+    }
+
     chainCallback(filter, "callback", applyFilter);
     chainCallback(node, "onConfigure", () => {
         adoptOldValue();
         applyFilter();
     });
+    // The subgraph announces every input it hands over; by then the node knows
+    // its own graph, which is where that announcement is made.
+    chainCallback(node, "onAdded", () => {
+        const events = node.graph?.events;
+        if (!events || node._fb.listening) return;
+        node._fb.listening = true;
+        events.addEventListener("widget-promoted", (event) => adoptExposed(event.detail));
+    });
 
-    node._fb = {};
+    node._fb = { listening: false };
     const rows = [
         { widget: "filter", label: "Filter", kind: "text", title: "Show only models whose path holds every word (e.g. sdxl anime)" },
         {
@@ -108,7 +162,7 @@ function setupNode(node, name) {
         },
     ];
     if (name === "lora_name") rows.push({ widget: "strength_model", label: "Strength" });
-    node._fb.card = mountCard(node, { minWidth: 280, rows });
+    node._fb.card = mountCard(node, { minWidth: 200, rows });
     applyFilter();
 }
 

@@ -644,7 +644,7 @@ class LoadImagePlus:
             },
         }
 
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Image"
     DESCRIPTION = "Load an image or a video frame, then mask, crop, pad, rotate, flip and scale it on the node; image is the result."
     RETURN_TYPES = ("IMAGE", "MASK", "IMAGE")
     RETURN_NAMES = ("image", "mask", "original")

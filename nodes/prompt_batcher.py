@@ -38,7 +38,7 @@ class PromptBatcher:
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("prompt",)
     FUNCTION = "batch_prompts"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Utility"
     OUTPUT_IS_LIST = (True,)  # This makes it output as a batch
 
     def batch_prompts(self, prepend="", prompts="", append=""):

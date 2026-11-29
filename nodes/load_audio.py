@@ -208,7 +208,7 @@ class LoadAudioPlus:
             },
         }
 
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Audio"
     DESCRIPTION = "Audio loader with file browser, in/out trim points, and trimmed duration output."
     RETURN_TYPES = ("AUDIO", "FLOAT")
     RETURN_NAMES = ("audio", "duration")

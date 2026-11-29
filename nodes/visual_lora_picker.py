@@ -26,7 +26,7 @@ class VisualLoraPicker:
     """Pick a LoRA by selecting its thumbnail image in the LoRA folder."""
 
     NAME = "Visual LoRA Picker+"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Model"
 
     IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".webp"]
 

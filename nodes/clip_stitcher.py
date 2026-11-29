@@ -130,7 +130,7 @@ class ClipStitcher:
     RETURN_NAMES = ("video",)
     FUNCTION = "execute"
     OUTPUT_NODE = True
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Video"
     DESCRIPTION = (
         "Merge video clips into one. blend_duration=0 concatenates; >0 cross-dissolves. "
         "Set clip_duration > 0 to force fixed segment lengths instead of using full clips."

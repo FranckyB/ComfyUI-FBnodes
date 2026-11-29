@@ -1,8 +1,9 @@
 /**
  * Save Image+ review: when the node's `review` is on, the run pauses and the
  * images waiting in temp fill the screen. Click the ones to keep, then Send:
- * the picked ones move to the output folder (none picked sends none). Skip
- * (or Esc) keeps none. When the node's timer runs out, every image is saved.
+ * the picked ones move to the output folder (none picked sends none). A single
+ * image starts picked. Cancel (or Esc) stops the run; Requeue stops it and
+ * queues the workflow again. When the node's timer runs out, every image is saved.
  *
  * Space shows one image at the full size of the screen (←/→ step through,
  * a click picks it, Space or Esc go back to all of them). Enter sends.
@@ -16,7 +17,7 @@ import { button, ICONS } from "./fbui/controls.js";
 import { el } from "./fbui/dom.js";
 import { FONT, RADIUS, T } from "./fbui/theme.js";
 import { bestGrid } from "./common/grid_math.js";
-import { countdown, ding, ensureReviewCss, MARGIN, nodeTitle, PANEL_WIDTH, reviewQueue } from "./common/review.js";
+import { countdown, ding, ensureReviewCss, installWorkflowTabMemory, MARGIN, nodeTitle, PANEL_WIDTH, rememberActiveWorkflowTab, reviewQueue, tryRequeuePrompt } from "./common/review.js";
 
 const CSS_ID = "fbnodes-review-css-v4";
 const GAP = 10;
@@ -72,7 +73,8 @@ function showReview(detail, done) {
     const requestId = String(detail.request_id);
     const images = Array.isArray(detail.images) ? detail.images : [];
     const timeout = Math.max(0, Number(detail.timeout) || 0);
-    const picked = new Set();
+    // One image is already the one to keep. A batch starts with nothing picked.
+    const picked = new Set(images.length === 1 ? [0] : []);
     let single = -1; // the image shown alone, or -1 for all of them
     let hovered = 0;
     let finished = false;
@@ -91,15 +93,17 @@ function showReview(detail, done) {
         onPause: () => answer(requestId, { action: "pause" }),
         onResume: (seconds) => answer(requestId, { action: "resume", seconds }),
     });
-    const skip = button("Skip", { grow: true, title: "Keep none of them (Esc)", onClick: () => finish({ action: "skip" }) });
-    const send = button("Send", { grow: true, primary: true, title: "Save the picked images (Enter)", onClick: () => finish({ action: "save", indices: [...picked].sort((a, b) => a - b) }) });
-    // Send (2/3, big) before Skip (1/3).
-    send.classList.add("major", "accept");
+    // Requeue (2/3) and Cancel (1/3) on one line, Send big beneath them.
+    const requeue = button("Requeue", { grow: true, title: "Stop the run and queue the workflow again", onClick: requeueRun });
+    requeue.classList.add("major");
+    const cancel = button("Cancel", { grow: true, title: "Stop the run here (Esc)", onClick: () => finish({ action: "cancel" }) });
     const actions = el("div", "actions");
-    actions.append(send, skip);
+    actions.append(requeue, cancel);
+    const send = button("Send", { primary: true, title: "Save the picked images (Enter)", onClick: () => finish({ action: "save", indices: [...picked].sort((a, b) => a - b) }) });
+    send.classList.add("accept");
     const hint = el("div", "hint");
-    hint.innerHTML = "Click to pick · <kbd>Space</kbd> one at a time · <kbd>←</kbd><kbd>→</kbd> step · <kbd>Enter</kbd> send · <kbd>Esc</kbd> skip";
-    panel.append(title, count, timer.pill, timer.bar, actions, hint);
+    hint.innerHTML = "Click to pick · <kbd>Space</kbd> one at a time · <kbd>←</kbd><kbd>→</kbd> step · <kbd>Enter</kbd> send · <kbd>Esc</kbd> cancel";
+    panel.append(title, count, timer.pill, timer.bar, actions, send, hint);
 
     // ---- the pictures
     const pics = images.map((info, index) => {
@@ -191,9 +195,19 @@ function showReview(detail, done) {
     async function finish(body) {
         if (finished) return;
         finished = true;
-        skip.disabled = send.disabled = true;
+        requeue.disabled = cancel.disabled = send.disabled = true;
         if (!(await answer(requestId, body))) toast("This review had already ended.", { severity: "warn" });
         close();
+    }
+
+    async function requeueRun() {
+        if (finished) return;
+        timer.pause();
+        if (!(await tryRequeuePrompt(String(detail.graph_id || "").trim()))) {
+            toast("Could not switch to the workflow this review came from: open its tab, then press Requeue again.", { severity: "warn" });
+            return;
+        }
+        finish({ action: "requeue" });
     }
 
     // ---- keys
@@ -206,7 +220,7 @@ function showReview(detail, done) {
             else showSingle(hovered);
         } else if (key === "Escape") {
             if (single >= 0) showAll();
-            else skip.click();
+            else cancel.click();
         }
         else if (key === "ArrowLeft" || key === "ArrowRight") showSingle((single >= 0 ? single : hovered) + (key === "ArrowRight" ? 1 : -1));
         else if (key === "Enter") send.click();
@@ -228,8 +242,13 @@ const reviews = reviewQueue(showReview);
 
 app.registerExtension({
     name: "FBnodes.SaveImageReview",
+    afterConfigureGraph() {
+        rememberActiveWorkflowTab();
+    },
     setup() {
+        installWorkflowTabMemory();
         api.addEventListener("fbnodes.save_image.review", (event) => {
+            rememberActiveWorkflowTab();
             const detail = event.detail ?? {};
             if (detail.request_id) reviews.show(detail);
         });

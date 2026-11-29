@@ -59,10 +59,15 @@ export function chip(node, card, name, { text, icon, title, active = () => true 
 }
 
 // A row of THIRDS; its chips drop their words while it is narrow.
+// The field is a grid, so a select's flex-grow never runs. Its width:0 (a long
+// option list must not widen the node) would leave only the chevron: stretch
+// it to the cell so the chosen text shows.
 export function chipRow(...items) {
     const field = el("div", "fbui-field");
     field.style.cssText = THIRDS;
-    field.append(...items.map((item) => item.element ?? item));
+    const nodes = items.map((item) => item.element ?? item);
+    for (const node of nodes) if (node.tagName === "SELECT") node.style.width = "100%";
+    field.append(...nodes);
     const chips = items.filter((item) => item.element?.classList.contains("fbui-btn"));
     new ResizeObserver(() => {
         for (const { element } of chips) element.querySelector("span").hidden = field.clientWidth < CHIP_LABELS_MIN;

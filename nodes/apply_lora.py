@@ -39,7 +39,7 @@ class ApplyLoraPlus:
     RETURN_TYPES = ("MODEL",)
     RETURN_NAMES = ("model",)
     FUNCTION = "apply_stack"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Model"
     DESCRIPTION = "Apply LoRAs to MODEL from LORA_STACK, MULTI_LORA_STACK, or newline-separated STRING input, with a global strength multiplier."
 
     @staticmethod
@@ -156,7 +156,7 @@ class ApplyLTXLoraPlus:
     RETURN_TYPES = ("MODEL",)
     RETURN_NAMES = ("model",)
     FUNCTION = "apply_stack_ltx"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Model"
     DESCRIPTION = "Apply LoRAs to LTX MODEL from LORA_STACK, MULTI_LORA_STACK, or newline-separated STRING with separate video/audio/other strength multipliers."
 
     @staticmethod

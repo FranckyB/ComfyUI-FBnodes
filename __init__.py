@@ -83,7 +83,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "ApplyLoraPlus": "Apply LoRA+",
     "ApplyLTXLoraPlus": "Apply LTX LoRA+",
     "ClipStitcher": "Clip Stitcher",
-    "CropAudioPlus": "Crop Audio+ (legacy)",
+    "CropAudioPlus": "Crop Audio+",
     "LoadAudioPlus": "Load Audio+",
     "AudioMonoToStereo": "Audio Mono to Stereo",
     "GetVideoComponentsPlus": "Get Video Components+",

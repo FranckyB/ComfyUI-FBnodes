@@ -134,7 +134,7 @@ Merge multiple video clips into one with optional cross-dissolve transitions. Pu
 - **Blend duration**: Seconds of cross-dissolve between clips (0 = hard cut). Audio is crossfaded to match
 - **Output**: 10-bit VIDEO via ComfyUI's CreateVideo
 
-### Crop Audio+ (legacy)
+### Crop Audio+
 Trim an incoming AUDIO connection between in/out points. Kept for older workflows: use the core **Trim Audio Duration** node, or the Trim switch on Load Audio+ / Load Video+ for files.
 
 - **Inputs**: `audio`, `in_point`, `out_point` (seconds; 0 = full length)
@@ -332,7 +332,7 @@ GPL-3.0
 - **Video Review** (was LTX Review): full-screen review with a pausable timer; outputs the review clip as `video` (review_path removed)
 - **Outpainting**: Pad in Load Image+, and Outpaint H3 Prepare / H3 Anchor Latent / Stitch for MiniMax H3 Image (Stitch also with Qwen Image 2.1)
 - **If/Else Switch+** (was Switch Any Bool); **Replace with …+** on the right-click menu of core Load / Save Image and Video nodes
-- **Legacy**: Crop Audio+ (use Trim Audio Duration), Load LTX Latent File (use Load Latent File), LTX Review Preview (use Save Video+)
+- **Legacy**: Load LTX Latent File (use Load Latent File), LTX Review Preview (use Save Video+)
 - **Fixes**: Get Video Components+ follows a trimmed video and re-runs when an output is linked
 
 ### version 1.4.0
