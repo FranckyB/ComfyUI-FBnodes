@@ -198,6 +198,38 @@ function fitHeight(node) {
 
 // Audio-only has no picture to measure. Keep the frame the node already has,
 // or open a portrait one, so the speaker has a box to sit in.
+// The live picture is the video element. Parking its current frame on the
+// canvas keeps that shape on screen while the next clip has nothing to show.
+function parkFrame(widget) {
+    const canvas = widget._fb.canvas;
+    const video = widget._fb.video;
+    const ctx = canvas.getContext("2d");
+    widget.ctx = ctx;
+    const vw = video.videoWidth;
+    const vh = video.videoHeight;
+    if (vw > 0 && vh > 0 && video.style.display !== "none") {
+        widget.aspectRatio = vw / vh;
+        canvas.width = vw;
+        canvas.height = vh;
+        try {
+            ctx.drawImage(video, 0, 0, vw, vh);
+        } catch (err) {
+            ctx.fillStyle = "#000";
+            ctx.fillRect(0, 0, vw, vh);
+        }
+        return;
+    }
+    const ratio = widget.aspectRatio;
+    if (!(ratio > 0)) return;
+    if (canvas.width > 1 && canvas.height > 1 && Math.abs(canvas.width / canvas.height - ratio) < 0.02) return;
+    const w = 512;
+    const h = Math.max(1, Math.round(w / ratio));
+    canvas.width = w;
+    canvas.height = h;
+    ctx.fillStyle = "#000";
+    ctx.fillRect(0, 0, w, h);
+}
+
 function showAudioFrame(node, widget) {
     if (!(widget.aspectRatio > 0)) {
         const own = widget.computeSize;
@@ -442,6 +474,9 @@ function getLatentPreviewCtx(id, width, height) {
     const video = widget._fb.video;
     if (video.style.display !== "none") {
         video.pause();
+        video.onloadedmetadata = null;
+        video.ondurationchange = null;
+        video.onplay = null;
         video.removeAttribute("src");
         video.dataset.src = "";
         video.style.display = "none";
@@ -469,9 +504,22 @@ function showPreviewClip(id, url, picture = true) {
     wrap.classList.add("sound");
     wrap.classList.toggle("audio-only", !picture);
     if (!picture) showAudioFrame(node, widget);
+    if (widget.aspectRatio > 0) video.style.aspectRatio = String(widget.aspectRatio);
     placeMute(widget._fb, false);
-    canvas.style.display = "none";
-    video.style.display = "block";
+    // A video with no decoded frame is 300 by 150. Leave the parked picture up
+    // until this file reports its own size.
+    const reveal = () => {
+        if (!picture || !(video.videoWidth > 0)) return;
+        canvas.style.display = "none";
+        video.style.display = "block";
+    };
+    if (picture && !(video.videoWidth > 0)) {
+        canvas.style.display = "block";
+        video.style.display = "none";
+    } else {
+        canvas.style.display = "none";
+        video.style.display = "block";
+    }
     const keepSound = () => applyVideoSound(video, previewMuted || String(id) !== String(soundId()));
     video.onplay = () => {
         keepSound();
@@ -489,7 +537,9 @@ function showPreviewClip(id, url, picture = true) {
         armLoop();
         if (picture && video.videoWidth > 0 && video.videoHeight > 0) {
             widget.aspectRatio = video.videoWidth / video.videoHeight;
+            video.style.aspectRatio = String(widget.aspectRatio);
             fitHeight(node);
+            reveal();
         }
         const play = () => {
             video.dataset.holding = "";
@@ -536,9 +586,13 @@ function clearLatentPreview(id) {
     const box = widget?._fb;
     if (!box) return;
     const canvasEl = box.canvas;
-    canvasEl.getContext("2d")?.clearRect(0, 0, canvasEl.width, canvasEl.height);
+    const { video, audio } = previewChannels();
+    if (video) parkFrame(widget);
     box.video.pause();
     box.video.muted = true;
+    box.video.onloadedmetadata = null;
+    box.video.ondurationchange = null;
+    box.video.onplay = null;
     box.video.removeAttribute("src");
     box.video.src = "";
     box.video.load();
@@ -546,7 +600,6 @@ function clearLatentPreview(id) {
     box.video.style.display = "none";
     box.wrap.classList.remove("still", "sound", "audio-only");
     placeMute(box, false);
-    const { video, audio } = previewChannels();
     if (!video && audio) {
         box.wrap.classList.add("audio-only", "sound");
         showAudioFrame(node, widget);
