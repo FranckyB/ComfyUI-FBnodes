@@ -538,7 +538,10 @@ function clearLatentPreview(id) {
     const canvasEl = box.canvas;
     canvasEl.getContext("2d")?.clearRect(0, 0, canvasEl.width, canvasEl.height);
     box.video.pause();
+    box.video.muted = true;
     box.video.removeAttribute("src");
+    box.video.src = "";
+    box.video.load();
     box.video.dataset.src = "";
     box.video.style.display = "none";
     box.wrap.classList.remove("still", "sound", "audio-only");
@@ -610,6 +613,7 @@ function resetLatentPreviews() {
     }
     stillPreviews.clear();
     for (const id of Object.keys(playIndex)) delete playIndex[id];
+    for (const id of latentPreviewNodes) clearLatentPreview(id);
     paintTransport();
     for (const id of Object.keys(animateIntervals)) {
         clearInterval(animateIntervals[id]);
@@ -620,9 +624,6 @@ function resetLatentPreviews() {
         for (const frame of frames) frame?.close?.();
     }
     previewImagesDict = {};
-    for (const id of latentPreviewNodes) {
-        clearLatentPreview(id);
-    }
 }
 
 /**
