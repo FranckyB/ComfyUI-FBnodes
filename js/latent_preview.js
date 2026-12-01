@@ -289,10 +289,16 @@ function paintTransport() {
         }
         box.wrap.classList.toggle("paused", playbackPaused);
         if (audible) applyVideoSound(box.video, previewMuted || String(id) !== String(hear));
+        const icon = previewMuted ? MUTED_ICON : SOUND_ICON;
+        const label = previewMuted ? "Unmute" : "Mute";
         box.mute.dataset.muted = previewMuted ? "1" : "0";
-        box.mute.title = previewMuted ? "Unmute" : "Mute";
+        box.mute.title = label;
         box.mute.classList.remove("as-pause");
-        box.mute.innerHTML = previewMuted ? MUTED_ICON : SOUND_ICON;
+        box.mute.innerHTML = icon;
+        if (box.ear) {
+            box.ear.innerHTML = icon;
+            box.ear.title = label;
+        }
         if (box.video.style.display !== "none") {
             if (playbackPaused) box.video.pause();
             else if (box.video.src && box.video.dataset.holding !== "1") box.video.play().catch(() => {});
@@ -330,13 +336,15 @@ function ensurePreviewStyles() {
 .fb-latent-pause svg{width:72px;height:72px;opacity:.55;filter:drop-shadow(0 2px 8px rgba(0,0,0,.45))}
 .fb-latent-mute{position:absolute;right:8px;bottom:8px;z-index:2;width:56px;height:56px;padding:0;display:none;align-items:center;justify-content:center;border:none;border-radius:8px;background:transparent;color:#fff;cursor:pointer;pointer-events:auto;opacity:.2}
 .fb-latent-preview.sound .fb-latent-mute{display:flex}
+.fb-latent-preview.audio-only .fb-latent-mute{display:none}
 .fb-latent-mute:hover,.fb-latent-mute:focus-visible{opacity:1}
 .fb-latent-mute svg{width:44px;height:44px;display:block;filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
-.fb-latent-ear{display:none;position:absolute;inset:0;align-items:center;justify-content:center;pointer-events:none;color:#fff}
+.fb-latent-ear{display:none;position:absolute;inset:0;z-index:3;align-items:center;justify-content:center;pointer-events:none;color:#fff}
 .fb-latent-preview.audio-only{background:#000;height:100%}
-.fb-latent-preview.audio-only .fb-latent-ear{display:flex}
+.fb-latent-preview.audio-only .fb-latent-ear{display:flex;pointer-events:auto;cursor:pointer}
 .fb-latent-preview.audio-only video{opacity:0}
-.fb-latent-ear svg{width:72px;height:72px;display:block}
+.fb-latent-ear svg{width:96px;height:96px;display:block;opacity:.7}
+.fb-latent-ear:hover svg{opacity:1}
 `;
     document.head.append(style);
 }
@@ -370,7 +378,14 @@ function ensurePreviewBox(node) {
     pause.innerHTML = PAUSE_ICON;
     const ear = document.createElement("div");
     ear.className = "fb-latent-ear";
-    ear.innerHTML = SOUND_ICON;
+    ear.title = "Unmute";
+    ear.innerHTML = MUTED_ICON;
+    ear.addEventListener("pointerdown", (event) => event.stopPropagation());
+    ear.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        mute.click();
+    });
     const mute = document.createElement("button");
     mute.type = "button";
     mute.className = "fb-latent-mute";
@@ -386,11 +401,11 @@ function ensurePreviewBox(node) {
         if (!previewMuted) widget._fb.video.play()?.catch(() => {});
     });
     wrap.addEventListener("pointerdown", (event) => {
-        if (event.target.closest(".fb-latent-mute")) return;
+        if (event.target.closest(".fb-latent-mute, .fb-latent-ear")) return;
         event.stopPropagation();
     });
     wrap.addEventListener("click", (event) => {
-        if (event.target.closest(".fb-latent-mute")) return;
+        if (event.target.closest(".fb-latent-mute, .fb-latent-ear")) return;
         if (wrap.classList.contains("still") || wrap.classList.contains("audio-only")) return;
         event.stopPropagation();
         setPlaybackPaused(!playbackPaused);
