@@ -20,11 +20,17 @@ let animateIntervals = {};
 // while its own player is up. A new run starts playing, and muted.
 let playbackPaused = false;
 let previewMuted = true;
+// Which preview node is allowed to make sound. The outermost one until a mute button is clicked.
+let audibleId = null;
 // Frame the canvas loop was on, so a new step continues instead of jumping to 0.
 const playIndex = {};
 // The node currently being sampled. Leaving it, or the run ending, pauses playback.
 // A different sampler, including one inside a subgraph, starts playback again.
 let samplingId = null;
+// Still models (Krea 2 and other image latents). The current step's batch
+// keeps cycling until the next step replaces it. Not the video frame rate.
+const stillPreviews = new Set();
+const STILL_FRAME_MS = 250;
 
 function sameSampler(a, b) {
     const left = String(a);
@@ -41,7 +47,6 @@ function noteSampling(id) {
 const PAUSE_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="5" height="18" rx="1.2" fill="#fff"/><rect x="14" y="3" width="5" height="18" rx="1.2" fill="#fff"/></svg>`;
 const MUTED_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 9h3.2L11 5.4v13.2L7.2 15H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
 const SOUND_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 9h3.2L11 5.4v13.2L7.2 15H4z"/><path d="M15 9.2a3.4 3.4 0 0 1 0 5.6M17.4 7a6.2 6.2 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
-
 // Avoid log spam if lookup throws in a hot path.
 let nodeLookupWarned = false;
 
@@ -185,12 +190,37 @@ function getNodeById(id) {
     return null;
 }
 
-/**
- * Fit the node height to accommodate the preview widget
- */
 function fitHeight(node) {
-    node.setSize([node.size[0], node.computeSize()[1]]);
+    const next = node.computeSize()[1];
+    if (next > node.size[1] + 1) node.setSize([node.size[0], next]);
     node.graph?.setDirtyCanvas(true, true);
+}
+
+// Audio-only has no picture to measure. Keep the frame the node already has,
+// or open a portrait one, so the speaker has a box to sit in.
+function showAudioFrame(node, widget) {
+    if (!(widget.aspectRatio > 0)) {
+        const own = widget.computeSize;
+        widget.computeSize = (width) => [width, -4];
+        let base = node.size[1];
+        try {
+            base = node.computeSize()[1];
+        } finally {
+            widget.computeSize = own;
+        }
+        const spare = node.size[1] - base;
+        const inner = Math.max(1, node.size[0] - 20);
+        widget.aspectRatio = spare > 48 ? inner / spare : 2 / 3;
+    }
+    fitHeight(node);
+}
+
+function previewChannels() {
+    const get = (id) => app.ui?.settings?.getSettingValue?.(id);
+    return {
+        video: get("FBnodes.PreviewVideo") !== false,
+        audio: get("FBnodes.PreviewAudio") !== false,
+    };
 }
 
 function postPreviewSettings() {
@@ -206,7 +236,8 @@ function postPreviewSettings() {
                 fps: get("FBnodes.PreviewFps"),
                 audio_vae: get("FBnodes.PreviewAudioVae") || "",
                 ltx_audio_vae: get("FBnodes.PreviewLtxAudioVae") || "",
-                review_use_preview: get("FBnodes.ReviewUsePreview"),
+                preview_video: get("FBnodes.PreviewVideo") !== false,
+                preview_audio: get("FBnodes.PreviewAudio") !== false,
             }),
         }).catch(() => {});
     } catch (err) {
@@ -231,15 +262,36 @@ function outerPreviewId() {
     return best;
 }
 
+function soundId() {
+    return audibleId || outerPreviewId();
+}
+
+function applyVideoSound(video, muted) {
+    video.defaultMuted = muted;
+    video.muted = muted;
+    if (muted) {
+        video.setAttribute("muted", "");
+        return;
+    }
+    video.removeAttribute("muted");
+    video.volume = 1;
+}
+
 function paintTransport() {
-    const outer = outerPreviewId();
+    const hear = soundId();
     for (const id of latentPreviewNodes) {
         const box = previewBox(id);
         if (!box) continue;
+        const audible = box.wrap.classList.contains("sound");
+        if (box.wrap.classList.contains("still")) {
+            box.wrap.classList.remove("paused");
+            continue;
+        }
         box.wrap.classList.toggle("paused", playbackPaused);
-        box.video.muted = previewMuted || String(id) !== String(outer);
+        if (audible) applyVideoSound(box.video, previewMuted || String(id) !== String(hear));
         box.mute.dataset.muted = previewMuted ? "1" : "0";
         box.mute.title = previewMuted ? "Unmute" : "Mute";
+        box.mute.classList.remove("as-pause");
         box.mute.innerHTML = previewMuted ? MUTED_ICON : SOUND_ICON;
         if (box.video.style.display !== "none") {
             if (playbackPaused) box.video.pause();
@@ -258,26 +310,40 @@ function setPreviewMuted(muted) {
     paintTransport();
 }
 
+function placeMute(box, onIcon) {
+    const parent = onIcon ? box.ear : box.wrap;
+    if (box.mute.parentElement !== parent) parent.append(box.mute);
+}
+
 function ensurePreviewStyles() {
     if (document.getElementById("fbnodes-latent-preview-css")) return;
     const style = document.createElement("style");
     style.id = "fbnodes-latent-preview-css";
     style.textContent = `
-.fb-latent-preview{position:relative;width:100%;line-height:0;pointer-events:auto;cursor:pointer}
+.fb-latent-preview{position:relative;width:100%;line-height:0;pointer-events:auto;cursor:pointer;overflow:hidden}
+.fb-latent-preview.still,.fb-latent-preview.audio-only{cursor:default}
+.fb-latent-preview.still .fb-latent-pause{display:none}
 .fb-latent-preview canvas,.fb-latent-preview video{width:100%;display:block;pointer-events:none;background:#000}
 .fb-latent-pause{position:absolute;inset:0;display:none;align-items:center;justify-content:center;pointer-events:none;background:transparent}
 .fb-latent-preview.paused .fb-latent-pause{display:flex}
+.fb-latent-preview.audio-only .fb-latent-pause{display:none}
 .fb-latent-pause svg{width:72px;height:72px;opacity:.55;filter:drop-shadow(0 2px 8px rgba(0,0,0,.45))}
-.fb-latent-mute{position:absolute;right:8px;bottom:8px;z-index:2;width:56px;height:56px;padding:0;display:flex;align-items:center;justify-content:center;border:none;border-radius:8px;background:transparent;color:#fff;cursor:pointer;pointer-events:auto;opacity:.2}
+.fb-latent-mute{position:absolute;right:8px;bottom:8px;z-index:2;width:56px;height:56px;padding:0;display:none;align-items:center;justify-content:center;border:none;border-radius:8px;background:transparent;color:#fff;cursor:pointer;pointer-events:auto;opacity:.2}
+.fb-latent-preview.sound .fb-latent-mute{display:flex}
 .fb-latent-mute:hover,.fb-latent-mute:focus-visible{opacity:1}
 .fb-latent-mute svg{width:44px;height:44px;display:block;filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
+.fb-latent-ear{display:none;position:absolute;inset:0;align-items:center;justify-content:center;pointer-events:none;color:#fff}
+.fb-latent-preview.audio-only{background:#000;height:100%}
+.fb-latent-preview.audio-only .fb-latent-ear{display:flex}
+.fb-latent-preview.audio-only video{opacity:0}
+.fb-latent-ear svg{width:72px;height:72px;display:block}
 `;
     document.head.append(style);
 }
 
 /**
  * Click the picture to pause or play. A pause mark covers it while it is held.
- * The mute button sits in the bottom right and starts muted on every run.
+ * The mute button stays hidden until a preview actually has sound.
  */
 function ensurePreviewBox(node) {
     let widget = node.widgets?.find((w) => w.name === "pmlatentpreview");
@@ -295,13 +361,16 @@ function ensurePreviewBox(node) {
     if (playbackPaused) wrap.classList.add("paused");
     const canvasEl = document.createElement("canvas");
     const video = document.createElement("video");
-    video.loop = true;
+    video.loop = false;
     video.playsInline = true;
     video.muted = true;
     video.style.display = "none";
     const pause = document.createElement("div");
     pause.className = "fb-latent-pause";
     pause.innerHTML = PAUSE_ICON;
+    const ear = document.createElement("div");
+    ear.className = "fb-latent-ear";
+    ear.innerHTML = SOUND_ICON;
     const mute = document.createElement("button");
     mute.type = "button";
     mute.className = "fb-latent-mute";
@@ -309,8 +378,12 @@ function ensurePreviewBox(node) {
     mute.innerHTML = MUTED_ICON;
     mute.addEventListener("pointerdown", (event) => event.stopPropagation());
     mute.addEventListener("click", (event) => {
+        event.preventDefault();
         event.stopPropagation();
+        audibleId = widget._fb.previewId || String(node.id);
         setPreviewMuted(!previewMuted);
+        applyVideoSound(widget._fb.video, previewMuted);
+        if (!previewMuted) widget._fb.video.play()?.catch(() => {});
     });
     wrap.addEventListener("pointerdown", (event) => {
         if (event.target.closest(".fb-latent-mute")) return;
@@ -318,17 +391,18 @@ function ensurePreviewBox(node) {
     });
     wrap.addEventListener("click", (event) => {
         if (event.target.closest(".fb-latent-mute")) return;
+        if (wrap.classList.contains("still") || wrap.classList.contains("audio-only")) return;
         event.stopPropagation();
         setPlaybackPaused(!playbackPaused);
     });
-    wrap.append(canvasEl, video, pause, mute);
+    wrap.append(canvasEl, video, ear, pause, mute);
 
     widget = node.addDOMWidget("pmlatentpreview", "pmcanvas", wrap, {
         serialize: false,
         hideOnZoom: false,
     });
     widget.serialize = false;
-    widget._fb = { wrap, canvas: canvasEl, video, mute };
+    widget._fb = { wrap, canvas: canvasEl, video, mute, ear };
     widget.computeSize = function (width) {
         if (this.aspectRatio) {
             let height = (node.size[0] - 20) / this.aspectRatio + 10;
@@ -356,10 +430,12 @@ function getLatentPreviewCtx(id, width, height) {
         video.removeAttribute("src");
         video.dataset.src = "";
         video.style.display = "none";
-        canvasEl.style.display = "block";
     }
+    widget._fb.wrap.classList.remove("sound", "audio-only");
+    placeMute(widget._fb, false);
+    canvasEl.style.display = "block";
     if (!widget.ctx || canvasEl.width !== width || canvasEl.height !== height) {
-        widget.aspectRatio = width / height;
+        if (width > 0 && height > 0) widget.aspectRatio = width / height;
         canvasEl.width = width;
         canvasEl.height = height;
         fitHeight(node);
@@ -368,23 +444,35 @@ function getLatentPreviewCtx(id, width, height) {
     return widget.ctx;
 }
 
-function showPreviewClip(id, url) {
+function showPreviewClip(id, url, picture = true) {
     const node = getNodeById(id);
     if (!node) return;
     latentPreviewNodes.add(id);
     const widget = ensurePreviewBox(node);
-    const { canvas, video } = widget._fb;
+    const { wrap, canvas, video, mute } = widget._fb;
+    widget._fb.previewId = String(id);
+    wrap.classList.add("sound");
+    wrap.classList.toggle("audio-only", !picture);
+    if (!picture) showAudioFrame(node, widget);
+    placeMute(widget._fb, false);
     canvas.style.display = "none";
     video.style.display = "block";
+    const keepSound = () => applyVideoSound(video, previewMuted || String(id) !== String(soundId()));
     video.onplay = () => {
+        keepSound();
         if (playbackPaused) video.pause();
     };
     const swapping = video.dataset.src !== url;
     // Keep the playhead. A new step replaces the file but the same moment stays on screen.
     const resumeAt = swapping ? (video.currentTime || 0) : 0;
     video.dataset.holding = swapping && resumeAt > 0.05 ? "1" : "";
+    const armLoop = () => {
+        if (Number.isFinite(video.duration) && video.duration > 0) video.loop = true;
+    };
     video.onloadedmetadata = () => {
-        if (video.videoWidth > 0 && video.videoHeight > 0) {
+        keepSound();
+        armLoop();
+        if (picture && video.videoWidth > 0 && video.videoHeight > 0) {
             widget.aspectRatio = video.videoWidth / video.videoHeight;
             fitHeight(node);
         }
@@ -415,6 +503,7 @@ function showPreviewClip(id, url) {
             play();
         }
     };
+    video.ondurationchange = armLoop;
     if (swapping) {
         video.dataset.src = url;
         video.src = url;
@@ -427,25 +516,93 @@ function showPreviewClip(id, url) {
 }
 
 function clearLatentPreview(id) {
-    const box = getNodeById(id)?.widgets?.find((w) => w.name === "pmlatentpreview")?._fb;
-    const canvasEl = box?.canvas;
-    canvasEl?.getContext("2d")?.clearRect(0, 0, canvasEl.width, canvasEl.height);
-    if (box?.video) {
-        box.video.pause();
-        box.video.removeAttribute("src");
-        box.video.dataset.src = "";
+    const node = getNodeById(id);
+    const widget = node?.widgets?.find((w) => w.name === "pmlatentpreview");
+    const box = widget?._fb;
+    if (!box) return;
+    const canvasEl = box.canvas;
+    canvasEl.getContext("2d")?.clearRect(0, 0, canvasEl.width, canvasEl.height);
+    box.video.pause();
+    box.video.removeAttribute("src");
+    box.video.dataset.src = "";
+    box.video.style.display = "none";
+    box.wrap.classList.remove("still", "sound", "audio-only");
+    placeMute(box, false);
+    const { video, audio } = previewChannels();
+    if (!video && audio) {
+        box.wrap.classList.add("audio-only", "sound");
+        showAudioFrame(node, widget);
     }
+    canvasEl.style.display = video ? "block" : "none";
+}
+
+function beginStillPreview(id, frames) {
+    latentPreviewNodes.add(id);
+    stillPreviews.add(id);
+    if (animateIntervals[id]) clearInterval(animateIntervals[id]);
+    const node = getNodeById(id);
+    if (node) {
+        node.progress = 0;
+        const widget = ensurePreviewBox(node);
+        widget._fb.wrap.classList.add("still");
+        widget._fb.wrap.classList.remove("sound", "audio-only");
+        placeMute(widget._fb, false);
+    }
+    let index = 0;
+    animateIntervals[id] = setInterval(() => {
+        const currentNode = getNodeById(id);
+        if (!currentNode) {
+            clearInterval(animateIntervals[id]);
+            delete animateIntervals[id];
+            return;
+        }
+        if (app.canvas.graph.rootGraph !== currentNode.graph?.rootGraph) {
+            clearInterval(animateIntervals[id]);
+            delete animateIntervals[id];
+            return;
+        }
+        // The sampler finishing, or handing off, sets this. The last frame stays up.
+        if (playbackPaused) return;
+        const count = frames.length;
+        if (!count) return;
+        let frame = frames[index];
+        if (!frame) {
+            for (let step = 1; step < count; step++) {
+                const candidate = frames[(index + step) % count];
+                if (!candidate) continue;
+                frame = candidate;
+                index = (index + step) % count;
+                break;
+            }
+        }
+        if (frame) {
+            const ctx = getLatentPreviewCtx(id, frame.width, frame.height);
+            ctx?.drawImage?.(frame, 0, 0);
+        }
+        index = (index + 1) % count;
+    }, STILL_FRAME_MS);
 }
 
 function resetLatentPreviews() {
     playbackPaused = false;
     previewMuted = true;
     samplingId = null;
+    audibleId = null;
+    for (const id of latentPreviewNodes) {
+        const box = previewBox(id);
+        box?.wrap.classList.remove("still", "sound", "audio-only");
+        if (box) placeMute(box, false);
+    }
+    stillPreviews.clear();
     for (const id of Object.keys(playIndex)) delete playIndex[id];
     paintTransport();
     for (const id of Object.keys(animateIntervals)) {
         clearInterval(animateIntervals[id]);
         delete animateIntervals[id];
+    }
+    for (const frames of Object.values(previewImagesDict)) {
+        if (!frames) continue;
+        for (const frame of frames) frame?.close?.();
     }
     previewImagesDict = {};
     for (const id of latentPreviewNodes) {
@@ -612,16 +769,6 @@ app.registerExtension({
             defaultValue: true,
         },
         {
-            id: "FBnodes.ReviewUsePreview",
-            name: "Video Review plays the latent preview",
-            type: "hidden",
-            defaultValue: false,
-            onChange() {
-                postPreviewSettings();
-                window.dispatchEvent(new CustomEvent("fbnodes-review-use-preview"));
-            },
-        },
-        {
             id: "FBnodes.PreviewAudioVae",
             name: "MiniMax audio VAE",
             type: "hidden",
@@ -649,39 +796,51 @@ app.registerExtension({
             defaultValue: 5,
             onChange() { postPreviewSettings(); },
         },
+        {
+            id: "FBnodes.PreviewVideo",
+            name: "Preview the picture",
+            type: "hidden",
+            defaultValue: true,
+            onChange() { postPreviewSettings(); },
+        },
+        {
+            id: "FBnodes.PreviewAudio",
+            name: "Preview the sound",
+            type: "hidden",
+            defaultValue: true,
+            onChange() { postPreviewSettings(); },
+        },
     ],
     
     async setup() {
         // Hook into graphToPrompt to pass our settings to the backend
         const originalGraphToPrompt = app.graphToPrompt;
 
-        // An unconnected Video Review socket plays the preview file, so the
-        // sampler has to write one even when the menu option is off.
-        const reviewNeedsClip = () => {
-            let needs = false;
+        // A Video Review node set to play the preview needs the sampler to
+        // write the clip. The preference off means that switch is frozen off.
+        const reviewWantsPreview = () => {
+            if (app.ui.settings.getSettingValue("FBnodes.LatentPreview") === false) return false;
+            let wants = false;
             const seen = new Set();
-            const linked = (node, name) => {
-                const inputs = node.inputs || [];
-                const index = inputs.findIndex((input) => input?.name === name);
-                if (index < 0) return false;
-                try {
-                    if (node.getInputLink?.(index)) return true;
-                } catch { /* slot link is the fallback */ }
-                const slot = inputs[index];
-                return slot?.link != null && slot.link !== -1;
-            };
             const visit = (graph) => {
                 if (!graph || seen.has(graph)) return;
                 seen.add(graph);
                 for (const node of graph._nodes || graph.nodes || []) {
                     if (!node) continue;
                     const type = node.comfyClass || node.type || "";
-                    if (type === "LTXReview" && (!linked(node, "video_vae") || !linked(node, "audio_vae"))) needs = true;
+                    if (type === "LTXReview") {
+                        const widgets = node.widgets || [];
+                        const enabled = widgets.find((item) => item?.name === "enable");
+                        const linked = (node.inputs || []).some((input) => input?.widget?.name === "enable" && input.link != null);
+                        const reviewing = !enabled || enabled.value !== false || linked;
+                        const widget = widgets.find((item) => item?.name === "use_preview");
+                        if (reviewing && (!widget || widget.value !== false)) wants = true;
+                    }
                     if (node.subgraph) visit(node.subgraph);
                 }
             };
             try { visit(app.graph); } catch { /* a missing graph just writes no clip */ }
-            return needs;
+            return wants;
         };
         
         app.graphToPrompt = async function() {
@@ -705,8 +864,10 @@ app.registerExtension({
                 res.workflow.extra['FB_preview_fps'] = app.ui.settings.getSettingValue("FBnodes.PreviewFps");
                 res.workflow.extra['FB_preview_audio_vae'] = app.ui.settings.getSettingValue("FBnodes.PreviewAudioVae") || "";
                 res.workflow.extra['FB_preview_ltx_audio_vae'] = app.ui.settings.getSettingValue("FBnodes.PreviewLtxAudioVae") || "";
-                res.workflow.extra['FB_review_use_preview'] = app.ui.settings.getSettingValue("FBnodes.ReviewUsePreview");
-                res.workflow.extra['FB_review_needs_clip'] = reviewNeedsClip();
+                res.workflow.extra['FB_preview_video'] = app.ui.settings.getSettingValue("FBnodes.PreviewVideo") !== false;
+                res.workflow.extra['FB_preview_audio'] = app.ui.settings.getSettingValue("FBnodes.PreviewAudio") !== false;
+                res.workflow.extra['FB_review_use_preview'] = reviewWantsPreview();
+                res.workflow.extra['FB_review_needs_clip'] = reviewWantsPreview();
             }
             
             return res;
@@ -748,6 +909,13 @@ app.registerExtension({
             }
             
             noteSampling(detail.id);
+            if (detail.video === false) {
+                const frames = previewImagesDict[detail.id] = [];
+                frames.length = detail.length;
+                const idParts = String(detail.id).split(":");
+                for (let i = 1; i <= idParts.length; i++) beginStillPreview(idParts.slice(0, i).join(":"), frames);
+                return;
+            }
             const previewImages = previewImagesDict[detail.id] = [];
             previewImages.length = detail.length;
 
@@ -765,12 +933,14 @@ app.registerExtension({
 
         api.addEventListener('PM_latentpreview_clip', ({ detail }) => {
             if (!detail?.id || !detail.url || isVHSLatentPreviewActive()) return;
+            // The full Video Review file is a different clip. It stays off this widget.
+            if (String(detail.url).includes("fb_latent_review")) return;
             noteSampling(detail.id);
             const idParts = String(detail.id).split(':');
             for (let i = 1; i <= idParts.length; i++) {
                 const id = idParts.slice(0, i).join(':');
                 // One soundtrack: the node you see from outside the subgraph.
-                showPreviewClip(id, detail.url);
+                showPreviewClip(id, detail.url, detail.picture !== false);
             }
         });
 
@@ -780,8 +950,8 @@ app.registerExtension({
         
         // Listen for binary preview images
         api.addEventListener('b_preview', async (e) => {
-            // Only handle if we have active animations and VHS isn't handling it
-            if (Object.keys(animateIntervals).length === 0 || isVHSLatentPreviewActive()) {
+            // Only handle if a preview is running and VHS isn't handling it.
+            if ((Object.keys(animateIntervals).length === 0 && stillPreviews.size === 0) || isVHSLatentPreviewActive()) {
                 return;
             }
             
@@ -794,9 +964,13 @@ app.registerExtension({
             const idlen = dv.getUint8(8);
             const id = textDecoder.decode(dv.buffer.slice(9, 9 + idlen));
             
-            // Only process if this is our preview (PM_ prefix in the workflow extra)
-            if (previewImagesDict[id]) {
-                previewImagesDict[id][index] = await window.createImageBitmap(e.detail.slice(24));
+            const bitmap = await window.createImageBitmap(e.detail.slice(24));
+            const slot = previewImagesDict[id];
+            if (slot) {
+                slot[index]?.close?.();
+                slot[index] = bitmap;
+            } else {
+                bitmap.close?.();
             }
             
             return false;

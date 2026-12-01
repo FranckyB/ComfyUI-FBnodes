@@ -174,6 +174,7 @@ function stagePanel(node) {
     // A large preview in the browser; the system player for a video the
     // browser cannot play (shown as its first frame).
     const large = button("", { icon: ICONS.open, small: true, onClick: () => (fb.unplayable ? openInPlayer(node) : files.openPreview(node)) });
+    large.classList.add("open-preview");
     tools.append(large);
     const notice = el("div", "fbui-stage-empty");
     notice.style.cssText = "inset:auto 0 0 0;padding:8px;background:rgba(10,12,15,.78);pointer-events:auto;gap:6px";

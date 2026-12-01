@@ -14,9 +14,10 @@ function setup(values = {}, vhsActive = false) {
             return values[id] ?? extension.settings.find(setting => setting.id === id)?.defaultValue;
         } } },
     };
-    const context = vm.createContext({ app, TextDecoder, console: { log() {} } });
+    const context = vm.createContext({ app, TextDecoder, URL, console: { log() {} } });
     const source = fs.readFileSync(new URL("../js/latent_preview.js", import.meta.url), "utf8")
-        .replace(/^import .*;\r?\n/gm, "");
+        .replace(/^import .*;\r?\n/gm, "")
+        .replaceAll("import.meta.url", "\"http://localhost/latent_preview.js\"");
     vm.runInContext(source, context);
     return { app, extension };
 }
@@ -32,6 +33,8 @@ test("Krea2 settings enable injection and pass the default filename choice", asy
     assert.equal(workflow.extra.FB_preview_fps, 8);
     assert.equal(workflow.extra.FB_preview_audio_vae, "");
     assert.equal(workflow.extra.FB_preview_ltx_audio_vae, "");
+    assert.equal(workflow.extra.FB_preview_video, true);
+    assert.equal(workflow.extra.FB_preview_audio, true);
     assert.equal(workflow.extra.FB_review_use_preview, false);
     assert.equal(workflow.extra.FB_review_needs_clip, false);
     for (const id of [
@@ -40,7 +43,8 @@ test("Krea2 settings enable injection and pass the default filename choice", asy
         "FBnodes.PreviewFps",
         "FBnodes.PreviewAudioVae",
         "FBnodes.PreviewLtxAudioVae",
-        "FBnodes.ReviewUsePreview",
+        "FBnodes.PreviewVideo",
+        "FBnodes.PreviewAudio",
         "FBnodes.InjectMinimax",
         "FBnodes.InjectMinimaxFile",
         "FBnodes.InjectLtx",
@@ -68,40 +72,60 @@ test("preview menu values are sent with the prompt", async () => {
         "FBnodes.PreviewFps": 4,
         "FBnodes.PreviewAudioVae": "h3_audio.safetensors",
         "FBnodes.PreviewLtxAudioVae": "ltx_audio.safetensors",
-        "FBnodes.ReviewUsePreview": true,
+        "FBnodes.PreviewVideo": false,
+        "FBnodes.PreviewAudio": true,
     });
     await extension.setup();
     const { workflow } = await app.graphToPrompt();
     assert.equal(workflow.extra.FB_preview_fps, 4);
     assert.equal(workflow.extra.FB_preview_audio_vae, "h3_audio.safetensors");
     assert.equal(workflow.extra.FB_preview_ltx_audio_vae, "ltx_audio.safetensors");
-    assert.equal(workflow.extra.FB_review_use_preview, true);
+    assert.equal(workflow.extra.FB_preview_video, false);
+    assert.equal(workflow.extra.FB_preview_audio, true);
+    assert.equal(workflow.extra.FB_review_use_preview, false);
 });
 
-test("an open Video Review VAE asks the sampler to write the preview clip", async () => {
+test("a Video Review node playing the preview asks the sampler to write the clip", async () => {
     const { app, extension } = setup();
     await extension.setup();
     app.graph = {
         nodes: [
             {
                 comfyClass: "LTXReview",
-                inputs: [
-                    { name: "video_vae", link: 1 },
-                    { name: "audio_vae", link: 2 },
-                ],
+                widgets: [{ name: "use_preview", value: false }],
                 subgraph: {
                     nodes: [
-                        { type: "LTXReview", inputs: [{ name: "video_vae", link: null }, { name: "audio_vae", link: 3 }] },
+                        { type: "LTXReview", widgets: [{ name: "use_preview", value: true }] },
                     ],
                 },
             },
         ],
     };
     let { workflow } = await app.graphToPrompt();
+    assert.equal(workflow.extra.FB_review_use_preview, true);
     assert.equal(workflow.extra.FB_review_needs_clip, true);
 
-    app.graph.nodes[0].subgraph.nodes[0].inputs[0].link = 8;
+    app.graph.nodes[0].subgraph.nodes[0].widgets[0].value = false;
     ({ workflow } = await app.graphToPrompt());
+    assert.equal(workflow.extra.FB_review_use_preview, false);
+    assert.equal(workflow.extra.FB_review_needs_clip, false);
+});
+
+test("Video Review switched off does not ask the sampler for a clip", async () => {
+    const { app, extension } = setup();
+    await extension.setup();
+    app.graph = { nodes: [{ type: "LTXReview", widgets: [{ name: "enable", value: false }, { name: "use_preview", value: true }] }] };
+    const { workflow } = await app.graphToPrompt();
+    assert.equal(workflow.extra.FB_review_use_preview, false);
+    assert.equal(workflow.extra.FB_review_needs_clip, false);
+});
+
+test("latent preview off keeps Video Review from asking for a clip", async () => {
+    const { app, extension } = setup({ "FBnodes.LatentPreview": false });
+    await extension.setup();
+    app.graph = { nodes: [{ type: "LTXReview", widgets: [{ name: "use_preview", value: true }] }] };
+    const { workflow } = await app.graphToPrompt();
+    assert.equal(workflow.extra.FB_review_use_preview, false);
     assert.equal(workflow.extra.FB_review_needs_clip, false);
 });
 

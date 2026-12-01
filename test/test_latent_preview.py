@@ -14,10 +14,11 @@ SOURCE = Path(__file__).resolve().parents[1] / 'py' / 'latent_preview.py'
 class LatentPreviewTests(unittest.TestCase):
     def setUp(self):
         tree = ast.parse(SOURCE.read_text())
-        names = {'TAESD_INJECTIONS', '_FORMAT_TO_INJECTION',
+        names = {'TAESD_INJECTIONS', '_FORMAT_TO_INJECTION', '_VIDEO_RATE', 'RATES_TABLE',
                  '_register_krea2_preview_format', 'WrappedPreviewer',
                  'slice_audio_latent', 'review_wants_clip', '_preview_vae_path',
-                 'playback_rate'}
+                 'playback_rate', 'preview_is_video', 'channel_on', 'review_clip_due', '_LIVE_KEYS',
+                 'preview_rates', 'round_preview_fps', 'frame_picks', '_even_picks'}
         selected = [node for node in tree.body if
                     isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
                     or isinstance(node, ast.Assign) and any(
@@ -113,6 +114,31 @@ class LatentPreviewTests(unittest.TestCase):
         self.assertTrue(wants({}, True))
         self.assertFalse(wants({}, False))
 
+    def test_preview_rate_rounds_to_what_the_model_can_play(self):
+        rates = self.env['preview_rates']
+        nearest = self.env['round_preview_fps']
+        self.assertEqual(rates('MiniMaxH3AV'), [6, 12, 24])
+        self.assertEqual(rates('Wan21'), [4, 8, 16])
+        self.assertEqual(rates('LTXV'), [3, 6, 12, 24])
+        self.assertEqual(nearest('MiniMaxH3AV', 8), 6)
+        self.assertEqual(nearest('MiniMaxH3AV', 10), 12)
+        self.assertEqual(nearest('MiniMaxH3AV', 18), 12)
+        self.assertEqual(nearest('MiniMaxH3AV', 30), 24)
+        self.assertEqual(nearest('Wan22', 12), 8)
+        self.assertEqual(nearest('Wan22', 24), 16)
+        picks, fps = self.env['frame_picks'](120, 5, 'MiniMaxH3AV', 24)
+        self.assertEqual(fps, 24)
+        self.assertEqual(len(picks), 120)
+        picks, fps = self.env['frame_picks'](120, 5, 'MiniMaxH3AV', 10)
+        self.assertEqual(fps, 12)
+        self.assertEqual(len(picks), 60)
+        picks, fps = self.env['frame_picks'](30, 5, 'MiniMaxH3AV', 24)
+        self.assertEqual(fps, 6)
+        self.assertEqual(len(picks), 30)
+        picks, fps = self.env['frame_picks'](90, 5, 'MiniMaxH3AV', 24)
+        self.assertEqual(fps, 24)
+        self.assertEqual(len(picks), 90)
+
     def test_playback_rate_matches_the_audio_duration(self):
         from fractions import Fraction
         rate = self.env['playback_rate'](24, 8, 32000, 160000)
@@ -145,6 +171,32 @@ class LatentPreviewTests(unittest.TestCase):
             self.assertEqual(resolve('Klein9/Turbo/other.safetensors'), 'vae/Klein9/Turbo/other.safetensors')
             self.assertEqual(resolve('taeltx2_3'), 'vae/LTX/Turbo/taeltx2_3.safetensors')
             self.assertIsNone(resolve('missing'))
+
+    def test_picture_and_sound_switches_default_on(self):
+        on = self.env['channel_on']
+        self.assertTrue(on(None))
+        self.assertTrue(on(True))
+        self.assertFalse(on(False))
+        self.assertFalse(on(0))
+        keys = self.env['_LIVE_KEYS']
+        self.assertIn('preview_video', keys)
+        self.assertIn('preview_audio', keys)
+
+    def test_review_clip_is_written_on_the_last_step(self):
+        due = self.env['review_clip_due']
+        self.assertFalse(due(False, 9, 10))
+        self.assertFalse(due(True, 0, 10))
+        self.assertFalse(due(True, None, 10))
+        self.assertTrue(due(True, 9, 10))
+        self.assertTrue(due(True, 0, 1))
+
+    def test_still_models_are_not_played_as_video(self):
+        is_video = self.env['preview_is_video']
+        self.assertFalse(is_video('Krea2PreviewFormat'))
+        self.assertFalse(is_video('SDXL'))
+        self.assertTrue(is_video('LTXV'))
+        self.assertTrue(is_video('MiniMaxH3Video'))
+        self.assertTrue(is_video('Wan21'))
 
     def test_missing_decoder_and_wan_do_not_use_krea2(self):
         self.assertIsNone(self.previewer._load_override_decoder('Wan21'))

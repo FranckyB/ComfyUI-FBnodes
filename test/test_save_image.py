@@ -186,6 +186,11 @@ class SaveImageTests(unittest.TestCase):
         self.assertEqual(info["preview"]["type"], "temp")
         self.assertTrue((self.preview / info["preview"]["filename"]).exists())
 
+    def test_acescg_is_saved_as_linear_acescg(self):
+        self.node.save_images(self.images[:1], "prefix", format="exr", bit_depth="16-bit float", input_color_space="ACEScg")
+        self.env["_encode_image"].assert_called_once_with(self.images[0], "exr", "16-bit float", "linear ACEScg")
+        self.env["inject_exr_metadata"].assert_called_once_with(b"encoded", None, None, "linear ACEScg")
+
     def test_avif_hdr_crf_metadata_and_temp_counter(self):
         for _ in range(2):
             result = self.node.save_images(self.images, "folder/prefix", save=False, format="avif", bit_depth="auto",

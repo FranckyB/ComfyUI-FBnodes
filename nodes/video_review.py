@@ -279,8 +279,8 @@ class LTXReview:
             # These stay in this order so existing links keep their sockets.
             # Leave either VAE unconnected to play the latent preview.
             "optional": {
-                "video_vae": ("VAE", {"tooltip": "Leave unconnected to play the latent preview. Connect this and Audio VAE for a full-resolution decode."}),
-                "audio_vae": ("VAE", {"tooltip": "Leave unconnected to play the latent preview. Connect this and Video VAE for a full-resolution decode."}),
+                "video_vae": ("VAE", {"tooltip": "Used when Latent preview on this node is off. Connect this and Audio VAE for a full-resolution decode."}),
+                "audio_vae": ("VAE", {"tooltip": "Used when Latent preview on this node is off. Connect this and Video VAE for a full-resolution decode."}),
                 "fps": ("FLOAT", {
                     "default": 24.0,
                     "min": 1.0,
@@ -303,6 +303,10 @@ class LTXReview:
                     "default": True,
                     "tooltip": "When ON, run review flow and decode latents for preview. When OFF, pass through latents immediately and skip decoding."
                 }),
+                "use_preview": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "Uses Latent Preview's VAE"
+                }),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
@@ -319,9 +323,9 @@ class LTXReview:
     )
     FUNCTION = "review"
     CATEGORY = "FBnodes/Video"
-    DESCRIPTION = "Pause to review a video pass. Plays the latent preview when a VAE is unconnected, or when the latent preview menu says so. Connect both VAEs for a full-resolution decode."
+    DESCRIPTION = "Pause to review a video pass. Latent preview on this node plays the sampler preview. Turn it off to decode with both VAEs."
 
-    def review(self, video_latent, audio_latent, video_vae=None, audio_vae=None, fps=24.0, timeout=120, on_timeout="proceed", enable=True, unique_id=None, extra_pnginfo=None):
+    def review(self, video_latent, audio_latent, video_vae=None, audio_vae=None, fps=24.0, timeout=120, on_timeout="proceed", enable=True, use_preview=True, unique_id=None, extra_pnginfo=None):
         review_metadata = _build_review_metadata(extra_pnginfo)
 
         origin_graph_id = ""
@@ -342,23 +346,19 @@ class LTXReview:
         review_clip_path = None
         missing_vae = video_vae is None or audio_vae is None
         try:
-            from ..py.latent_preview import latest_preview_clip, review_preview_clip
-            clip = latest_preview_clip() if missing_vae else review_preview_clip(extra_pnginfo)
+            from ..py.latent_preview import latest_preview_clip, latent_preview_enabled
+            wants_preview = bool(use_preview) and latent_preview_enabled(extra_pnginfo)
+            clip = latest_preview_clip() if wants_preview else None
         except Exception:
+            wants_preview = False
             clip = None
         if clip is not None:
             review_clip_path = clip["path"]
-            fps = clip.get("fps") or fps
         elif missing_vae:
             raise RuntimeError(
-                "Video Review needs a latent preview clip, or both a Video VAE and an Audio VAE."
+                "Video Review needs the latent preview, or both a Video VAE and an Audio VAE."
             )
         else:
-            try:
-                from ..py.latent_preview import review_preview_requested
-                wants_preview = review_preview_requested(extra_pnginfo)
-            except Exception:
-                wants_preview = False
             if wants_preview:
                 print("[FBnodes] Video Review is set to play the latent preview, but this run has no preview clip. Decoding the full clip.")
             try:

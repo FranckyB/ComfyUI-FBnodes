@@ -155,6 +155,7 @@ function stagePanel(node) {
     const empty = el("div", "fbui-stage-empty");
     const tools = el("div", "fbui-stage-tools");
     const player = button("", { icon: ICONS.open, small: true, title: "Open in the system player", onClick: () => openInPlayer(node) });
+    player.classList.add("open-preview");
     tools.append(player);
     const notice = el("div", "fbui-stage-empty");
     notice.style.cssText = "inset:auto 0 0 0;padding:8px;background:rgba(10,12,15,.78);pointer-events:auto;gap:6px";

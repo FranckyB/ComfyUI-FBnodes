@@ -14,7 +14,7 @@ import { mountCard } from "./fbui/card.js";
 import { toast } from "./fbui/comfy.js";
 import { button } from "./fbui/controls.js";
 import { chainCallback, el } from "./fbui/dom.js";
-import { hideInputsInDef, widgetLinked } from "./fbui/widgets.js";
+import { findWidget, hideInputsInDef, widgetLinked } from "./fbui/widgets.js";
 import { countdown, ding, ensureReviewCss, installWorkflowTabMemory, nodeTitle, rememberActiveWorkflowTab, reviewQueue, tryRequeuePrompt } from "./common/review.js";
 
 const NODE_NAME = "LTXReview";
@@ -146,53 +146,67 @@ const reviews = reviewQueue(showReview);
 
 const VAE_INPUTS = ["video_vae", "audio_vae"];
 
-function reviewPlaysPreview() {
-    return app.ui?.settings?.getSettingValue?.("FBnodes.ReviewUsePreview") === true;
+function previewAvailable() {
+    return app.ui?.settings?.getSettingValue?.("FBnodes.LatentPreview") !== false;
+}
+
+function nodeUsesPreview(node) {
+    if (!previewAvailable()) return false;
+    const widget = findWidget(node, "use_preview");
+    return widget ? widget.value !== false : true;
 }
 
 // The canvas skips a socket that points at a widget, and drops it from the
-// node's height. The link stays on the slot, so turning the option off puts
-// the socket back where it was.
-function applyVaeSockets(node) {
-    if ((node?.comfyClass || node?.type) !== NODE_NAME) return;
-    const hide = reviewPlaysPreview();
-    let changed = false;
-    for (const name of VAE_INPUTS) {
-        const input = node.inputs?.find((slot) => slot?.name === name);
-        if (!input) continue;
-        const mark = `__fb_${name}`;
-        const hiddenNow = input.widget?.name === mark;
-        if (hide) {
-            if (!hiddenNow) {
-                input._fbWidget = input.widget;
-                input.widget = { name: mark };
-                changed = true;
-            }
-            if (!input._fbDraw) {
-                input._fbDraw = input.draw;
-                input.draw = () => {};
-                changed = true;
-            }
-            if (typeof input.drawCollapsed === "function" && !input._fbDrawCollapsed) {
-                input._fbDrawCollapsed = input.drawCollapsed;
-                input.drawCollapsed = () => {};
-                changed = true;
-            }
-        } else if (hiddenNow || input._fbDraw) {
-            if (input._fbWidget === undefined) delete input.widget;
-            else input.widget = input._fbWidget;
-            delete input._fbWidget;
-            if (input._fbDraw) input.draw = input._fbDraw;
-            delete input._fbDraw;
-            if (input._fbDrawCollapsed) input.drawCollapsed = input._fbDrawCollapsed;
-            delete input._fbDrawCollapsed;
-            changed = true;
-        }
+// node's height. The link stays on the slot. Showing the socket clears that
+// binding outright: putting an old widget back leaves Video VAE hidden until
+// the node is rebuilt.
+function hideSocket(input, mark) {
+    if (input.widget?.name !== mark) input.widget = { name: mark };
+    input.pos = undefined;
+    if (!input._fbDraw) {
+        input._fbDraw = input.draw;
+        input.draw = () => {};
     }
-    if (!changed) return;
+    if (typeof input.drawCollapsed === "function" && !input._fbDrawCollapsed) {
+        input._fbDrawCollapsed = input.drawCollapsed;
+        input.drawCollapsed = () => {};
+    }
+}
+
+function showSocket(input) {
+    input.widget = undefined;
+    input.widgetId = undefined;
+    input._widget = undefined;
+    input.pos = undefined;
+    delete input._fbWidget;
+    if (input._fbDraw) input.draw = input._fbDraw;
+    delete input._fbDraw;
+    if (input._fbDrawCollapsed) input.drawCollapsed = input._fbDrawCollapsed;
+    delete input._fbDrawCollapsed;
+}
+
+function relayoutSockets(node) {
+    node._widgetSlotsDirty = true;
+    try { node._setConcreteSlots?.(); } catch { /* arranged on the next draw */ }
+    try { node.arrange?.(); } catch { /* arranged on the next draw */ }
     const size = node.computeSize?.();
     if (Array.isArray(size) && node.size) node.setSize?.([Math.max(node.size[0], size[0]), size[1]]);
     node.setDirtyCanvas?.(true, true);
+    node.graph?.setDirtyCanvas?.(true, true);
+}
+
+function applyVaeSockets(node) {
+    if ((node?.comfyClass || node?.type) !== NODE_NAME) return;
+    const hide = nodeUsesPreview(node);
+    for (const name of VAE_INPUTS) {
+        const input = node.inputs?.find((slot) => slot?.name === name);
+        if (!input) continue;
+        if (hide) hideSocket(input, `__fb_${name}`);
+        else showSocket(input);
+    }
+    relayoutSockets(node);
+    // Vue measures slot rows after the bindings change. One more pass places both.
+    requestAnimationFrame(() => relayoutSockets(node));
 }
 
 function applyVaeSocketsAll() {
@@ -221,7 +235,21 @@ app.registerExtension({
 
     setup() {
         installWorkflowTabMemory();
-        window.addEventListener("fbnodes-review-use-preview", applyVaeSocketsAll);
+        window.addEventListener("fbnodes-latent-preview-enabled", () => {
+            const seen = new Set();
+            const visit = (graph) => {
+                if (!graph || seen.has(graph)) return;
+                seen.add(graph);
+                for (const node of graph._nodes || graph.nodes || []) {
+                    if (!node) continue;
+                    const preview = (node.comfyClass || node.type) === NODE_NAME ? findWidget(node, "use_preview") : null;
+                    preview?.callback?.(preview.value);
+                    if (node.subgraph) visit(node.subgraph);
+                }
+            };
+            visit(app.graph);
+            applyVaeSocketsAll();
+        });
         api.addEventListener("fbnodes.ltx_review.request", (event) => {
             rememberActiveWorkflowTab();
             const detail = event.detail ?? {};
@@ -238,7 +266,7 @@ app.registerExtension({
 
     beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== NODE_NAME) return;
-        hideInputsInDef(nodeData, ["fps", "timeout", "on_timeout", "enable"]);
+        hideInputsInDef(nodeData, ["fps", "timeout", "on_timeout", "enable", "use_preview"]);
         // A linked Review is only known at run time: its settings stay shown.
         const reviewing = (values, node) => values.enable !== false || widgetLinked(node, "enable");
         const onTimeout = (values, node) => reviewing(values, node) && (Number(values.timeout) > 0 || widgetLinked(node, "timeout"));
@@ -247,11 +275,14 @@ app.registerExtension({
                 minWidth: 260,
                 rows: [
                     { widget: "enable", label: "Review" },
+                    { widget: "use_preview", label: "Use Preview VAE", title: "Uses Latent Preview's VAE", when: reviewing, frozen: () => !previewAvailable() },
                     { widget: "fps", label: "FPS", when: reviewing },
                     { widget: "timeout", label: "Timeout", suffix: "s", title: "Seconds to wait for your decision (0 = until you decide)", when: reviewing },
                     { widget: "on_timeout", label: "Then", kind: "segment", labels: { proceed: "proceed", cancel: "cancel" }, title: "What happens when the timer runs out", when: onTimeout },
                 ],
             });
+            const preview = findWidget(this, "use_preview");
+            if (preview) chainCallback(preview, "callback", () => applyVaeSockets(this));
             applyVaeSockets(this);
         });
     },

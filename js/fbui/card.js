@@ -117,9 +117,17 @@ export function mountCard(node, { rows, minWidth = 280, first = false } = {}) {
     },
     switch(name, row, into) {
       const words = row.offText || row.onText ? [row.offText ?? "off", row.onText ?? "on"] : null;
-      const control = toggleSwitch({ words, title: row.title ?? widgetTooltip(node, name), onPick: (value) => setWidget(name, value) });
+      const control = toggleSwitch({
+        words,
+        title: row.title ?? widgetTooltip(node, name),
+        onPick: (value) => { if (!control.root.disabled) setWidget(name, value); },
+      });
       into.append(control.root);
-      return (vals) => control.set(Boolean(vals[name]));
+      return (vals) => {
+        const frozen = row.frozen?.(vals, node) === true;
+        control.root.disabled = frozen;
+        control.set(!frozen && Boolean(vals[name]));
+      };
     },
     select(name, row, into) {
       const widget = findWidget(node, name);

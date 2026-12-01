@@ -583,6 +583,7 @@ function stagePanel(node) {
     fb.stage = stage;
     const tools = el("div", "fbui-stage-tools");
     const open = button("", { icon: ICONS.open, small: true, title: "Open a large preview", onClick: () => files.openPreview(node) });
+    open.classList.add("open-preview");
     // Rotate's quarter turns on the picture itself; dragging turns it freely.
     const quarter = (delta) => () => {
         setRotate(node, fb.rotate.degrees + delta);

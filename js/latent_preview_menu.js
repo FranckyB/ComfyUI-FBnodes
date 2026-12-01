@@ -21,7 +21,8 @@ const SETTINGS = {
     seconds: "FBnodes.LatentPreviewSeconds",
     maxRes: "FBnodes.PreviewMaxRes",
     fps: "FBnodes.PreviewFps",
-    review: "FBnodes.ReviewUsePreview",
+    video: "FBnodes.PreviewVideo",
+    audio: "FBnodes.PreviewAudio",
 };
 
 // Same families as TAESD_INJECTIONS. Video default is the built-in filename;
@@ -32,8 +33,14 @@ const MODELS = [
     { label: "Krea2", enable: "FBnodes.InjectKrea2", file: "FBnodes.InjectKrea2File", fallback: "TAE_Krea2_AcademiaSD.safetensors" },
 ];
 
-const ICON_URL = new URL("./preview.png", import.meta.url).href + "?v=2";
-const ICON = `<img src="${ICON_URL}" alt="" aria-hidden="true" style="display:block;width:100%;height:100%;object-fit:cover;border-radius:2px;"/>`;
+const iconUrl = (file) => new URL(file, import.meta.url).href + "?v=1";
+const mark = (file) => `<img src="${iconUrl(file)}" alt="" aria-hidden="true" style="display:block;width:100%;height:100%;object-fit:cover;border-radius:2px;"/>`;
+const ICON = mark("./preview.png");
+const EYE = mark("./preview-eye.png");
+const EAR = mark("./preview-ear.png");
+const OFF_ICON = mark("./preview-off.png");
+const CHIP_EYE = `<img src="${iconUrl("./preview-eye.png")}" alt="" aria-hidden="true"/>`;
+const CHIP_EAR = `<img src="${iconUrl("./preview-ear.png")}" alt="" aria-hidden="true"/>`;
 
 const pathParts = (path) => String(path).split(/[\\/]/);
 const fileStem = (path) => pathParts(path).pop().replace(EXTENSION, "");
@@ -68,7 +75,8 @@ function post() {
             fps: read(SETTINGS.fps),
             audio_vae: read("FBnodes.PreviewAudioVae") || "",
             ltx_audio_vae: read("FBnodes.PreviewLtxAudioVae") || "",
-            review_use_preview: read(SETTINGS.review),
+            preview_video: read(SETTINGS.video) !== false,
+            preview_audio: read(SETTINGS.audio) !== false,
         }),
     }).catch(() => {});
 }
@@ -140,15 +148,24 @@ function ensureStyles() {
     const style = document.createElement("style");
     style.id = "fbnodes-preview-menu-css";
     style.textContent = `
-.fb-preview-panel{position:fixed;z-index:${Z_MENU};width:300px;padding:10px;border-radius:8px;background:${T.panel};box-shadow:0 8px 28px rgba(0,0,0,.55);color:${T.inkSoft};font:12px ${FONT}}
-.fb-preview-panel h3{margin:0 0 8px;font:600 12px ${FONT};color:${T.ink}}
-.fb-preview-panel h3.section{margin-top:12px}
-.fb-preview-panel .row{display:flex;align-items:center;gap:8px;margin:6px 0}
+.fb-preview-panel{position:fixed;z-index:${Z_MENU};width:320px;padding:16px 16px 18px;border-radius:10px;background:${T.panel};box-shadow:0 8px 28px rgba(0,0,0,.55);color:${T.inkSoft};font:12px ${FONT}}
+.fb-preview-panel h3{margin:0 0 14px;font:600 13px ${FONT};color:${T.ink}}
+.fb-preview-panel h3.section{margin:0 0 14px}
+.fb-preview-panel .rule{height:1px;margin:16px 0;background:${T.rule}}
+.fb-preview-panel .row{display:flex;align-items:center;gap:12px;margin:10px 0}
 .fb-preview-panel .row span{flex:1;min-width:0}
+.fb-preview-panel .info{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;margin-left:6px;padding:0;border:1px solid ${T.label};border-radius:50%;background:transparent;color:${T.label};font:600 9px/1 ${FONT};cursor:pointer;vertical-align:middle}
+.fb-preview-panel .info:hover{color:${T.ink};border-color:${T.ink}}
+.fb-preview-panel .note{margin:-2px 0 8px;color:${T.label};font:11px/1.45 ${FONT}}
 .fb-preview-panel .model .row span{flex:none;width:52px}
-.fb-preview-panel input[type="number"],.fb-preview-panel select{width:108px;box-sizing:border-box;border:none;border-radius:4px;background:${T.fill};color:${T.ink};font:inherit;padding:4px 6px}
+.fb-preview-panel input[type="number"],.fb-preview-panel select{width:112px;box-sizing:border-box;border:none;border-radius:6px;background:${T.fill};color:${T.ink};font:inherit;padding:6px 8px}
 .fb-preview-panel .model .row select{width:auto;flex:1;min-width:0}
-.fb-preview-panel .model-name{margin:8px 0 0;font:600 11px ${FONT};color:${T.ink}}
+.fb-preview-panel .model-name{margin:0 0 6px;font:600 12px ${FONT};color:${T.ink}}
+.fb-preview-panel .toggles{display:flex;gap:8px}
+.fb-preview-panel .toggle{flex:1;display:flex;align-items:center;justify-content:center;gap:8px;height:36px;padding:0;border:1px solid transparent;border-radius:6px;background:${T.fill};color:${T.label};font:600 12px ${FONT};cursor:pointer}
+.fb-preview-panel .toggle img{width:18px;height:18px;display:block;flex:none;border-radius:4px}
+.fb-preview-panel .toggle.on{background:${T.lit};box-shadow:inset 0 0 0 1px ${T.brand};color:${T.litInk}}
+.fb-preview-panel .toggle:hover{color:${T.inkHover}}
 `;
     document.head.append(style);
 }
@@ -213,17 +230,68 @@ function styleButton(button) {
     button.style.overflow = "hidden";
 }
 
-function checkRow(label, settingId) {
-    const row = el("label", "row");
-    const box = el("input");
-    box.type = "checkbox";
-    box.checked = Boolean(read(settingId));
-    box.addEventListener("change", () => write(settingId, box.checked));
-    row.append(box, el("span", "", label));
+function channels() {
+    return {
+        video: read(SETTINGS.video) !== false,
+        audio: read(SETTINGS.audio) !== false,
+    };
+}
+
+function paintMenuButton(button) {
+    const target = button || document.getElementById(BUTTON_ID);
+    if (!target) return;
+    const { video, audio } = channels();
+    const mode = video && audio ? "both" : video ? "video" : audio ? "audio" : "off";
+    target.title = mode === "off" ? "Latent preview is off"
+        : mode === "video" ? "Latent preview, picture only"
+        : mode === "audio" ? "Latent preview, sound only"
+        : "Latent preview";
+    if (target.dataset.mode === mode) return;
+    target.dataset.mode = mode;
+    target.innerHTML = mode === "video" ? EYE : mode === "audio" ? EAR : mode === "off" ? OFF_ICON : ICON;
+}
+
+function channelButton(label, glyph, on, settingId) {
+    const button = el("button", on ? "toggle on" : "toggle");
+    button.type = "button";
+    button.title = on ? `${label} preview is on` : `${label} preview is off`;
+    button.innerHTML = glyph;
+    button.append(el("span", "", label));
+    button.addEventListener("click", () => {
+        const next = !button.classList.contains("on");
+        button.classList.toggle("on", next);
+        button.title = next ? `${label} preview is on` : `${label} preview is off`;
+        write(settingId, next).then(() => paintMenuButton());
+    });
+    return button;
+}
+
+function channelToggles() {
+    const row = el("div", "toggles");
+    const { video, audio } = channels();
+    row.append(channelButton("Video", CHIP_EYE, video, SETTINGS.video), channelButton("Audio", CHIP_EAR, audio, SETTINGS.audio));
     return row;
 }
 
-function numberRow(label, settingId, min, max, step) {
+const FRAME_RATE_HINT = "Rounded to the closest rate that model can play. MiniMax uses 6, 12, or 24. Wan uses 4, 8, or 16.";
+
+function infoButton(text) {
+    const button = el("button", "info", "i");
+    button.type = "button";
+    button.title = text;
+    button.setAttribute("aria-label", text);
+    const note = el("p", "note", text);
+    note.hidden = true;
+    button.addEventListener("pointerdown", (event) => event.preventDefault());
+    button.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        note.hidden = !note.hidden;
+    });
+    return { button, note };
+}
+
+function numberRow(label, settingId, min, max, step, hint) {
     const row = el("label", "row");
     const input = el("input");
     input.type = "number";
@@ -231,13 +299,22 @@ function numberRow(label, settingId, min, max, step) {
     input.max = String(max);
     input.step = String(step);
     input.value = String(read(settingId) ?? min);
-    input.addEventListener("change", () => {
-        const value = Math.min(max, Math.max(min, Number(input.value) || min));
+    const commit = () => {
+        const typed = Number(input.value);
+        const value = Math.min(max, Math.max(min, Number.isFinite(typed) ? typed : min));
         input.value = String(value);
         write(settingId, value);
-    });
-    row.append(el("span", "", label), input);
-    return row;
+    };
+    input.commit = commit;
+    input.addEventListener("change", commit);
+    const name = el("span", "", label);
+    row.append(name, input);
+    if (!hint) return row;
+    const { button, note } = infoButton(hint);
+    name.append(button);
+    const field = el("div");
+    field.append(row, note);
+    return field;
 }
 
 function groupedSelect(current, files, leading) {
@@ -326,18 +403,24 @@ async function openPanel(anchor) {
     const lists = await vaeLists();
     const panel = el("div", "fb-preview-panel");
     panel.append(el("h3", "", "Latent preview"));
+    panel.append(channelToggles());
+    panel.append(el("div", "rule"));
     panel.append(numberRow("Seconds", SETTINGS.seconds, 1, 30, 1));
     panel.append(numberRow("Resolution", SETTINGS.maxRes, 128, 1024, 16));
-    panel.append(numberRow("Frame rate", SETTINGS.fps, 1, 30, 1));
-    panel.append(checkRow("Video Review plays this preview", SETTINGS.review));
+    panel.append(numberRow("Frame rate", SETTINGS.fps, 1, 30, 1, FRAME_RATE_HINT));
+    panel.append(el("div", "rule"));
     panel.append(el("h3", "section", "Preview VAE"));
-    for (const model of MODELS) panel.append(modelBlock(model, lists));
+    MODELS.forEach((model, index) => {
+        if (index) panel.append(el("div", "rule"));
+        panel.append(modelBlock(model, lists));
+    });
     document.body.append(panel);
     const rect = anchor.getBoundingClientRect();
     panel.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - panel.offsetHeight - 8)}px`;
     panel.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - panel.offsetWidth - 8))}px`;
 
     const close = () => {
+        panel.querySelectorAll("input[type=number]").forEach((input) => input.commit?.());
         panel.remove();
         document.removeEventListener("pointerdown", outside, true);
         document.removeEventListener("keydown", onKey, true);
@@ -373,8 +456,6 @@ function ensureButton() {
             button.id = BUTTON_ID;
             button.dataset.fbnodesPreviewBtn = "1";
             button.type = "button";
-            button.title = "Latent preview";
-            button.innerHTML = ICON;
             button.addEventListener("click", () => openPanel(button));
         }
     }
@@ -382,6 +463,7 @@ function ensureButton() {
     globalThis[BUTTON_KEY] = button;
     if (!placeButton(button)) return;
     styleButton(button);
+    paintMenuButton(button);
     for (const extra of previewButtons()) {
         if (extra !== button) extra.remove();
     }

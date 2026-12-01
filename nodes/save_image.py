@@ -32,7 +32,7 @@ except ImportError:
 
 IMAGE_FORMAT_OPTIONS = {
     "png": {"bit_depth": ["8-bit", "16-bit"], "input_color_space": ["sRGB"]},
-    "exr": {"bit_depth": ["16-bit float", "32-bit float"], "input_color_space": ["sRGB", "HDR", "linear"]},
+    "exr": {"bit_depth": ["16-bit float", "32-bit float"], "input_color_space": ["sRGB", "HDR", "linear", "ACEScg"]},
     "avif": {"bit_depth": ["auto", "8-bit YUV420", "10-bit YUV420"], "input_color_space": ["sRGB", "HDR", "HDR PQ"]},
 }
 
@@ -173,8 +173,8 @@ class SaveImagePlus:
                     {"default": "8-bit"},
                 ),
                 "input_color_space": (
-                    ["sRGB", "HDR", "linear", "HDR PQ"],
-                    {"default": "sRGB", "tooltip": "Input tensor color space. EXR is stored scene-linear; AVIF HDR uses BT.2020."},
+                    ["sRGB", "HDR", "linear", "ACEScg", "HDR PQ"],
+                    {"default": "sRGB", "tooltip": "Input tensor color space. EXR is stored scene-linear. ACEScg is scene-linear AP1 and is written unchanged. AVIF HDR uses BT.2020."},
                 ),
                 "crf": ("INT", {"default": 18, "min": 1, "max": 63, "tooltip": "AVIF quality. Lower values give higher quality and larger files."}),
                 "review": (
@@ -216,6 +216,8 @@ class SaveImagePlus:
         options = IMAGE_FORMAT_OPTIONS.get(format)
         if options is None or bit_depth not in options["bit_depth"] or input_color_space not in options["input_color_space"]:
             raise ValueError(f"Unsupported image settings: {format}, {bit_depth}, {input_color_space}")
+        # The menu says ACEScg. Save Image (Advanced) knows that space as linear ACEScg.
+        colorspace = "linear ACEScg" if input_color_space == "ACEScg" else input_color_space
         if (format != "png" or bit_depth != "8-bit") and _encode_image is None:
             raise RuntimeError("Advanced image saving requires a ComfyUI version with Save Image (Advanced).")
 
@@ -306,14 +308,14 @@ class SaveImagePlus:
                     metadata = dict(extra_pnginfo or {})
                     if prompt is not None:
                         metadata["prompt"] = prompt
-                _save_avif(image.unsqueeze(0), file_path, bit_depth, input_color_space, crf, metadata=metadata)
+                _save_avif(image.unsqueeze(0), file_path, bit_depth, colorspace, crf, metadata=metadata)
             else:
-                encoded = _encode_image(image, format, bit_depth, input_color_space)
+                encoded = _encode_image(image, format, bit_depth, colorspace)
                 if not args.disable_metadata:
                     if format == "png":
                         encoded = inject_png_metadata(encoded, prompt, extra_pnginfo)
                     else:
-                        encoded = inject_exr_metadata(encoded, prompt, extra_pnginfo, input_color_space)
+                        encoded = inject_exr_metadata(encoded, prompt, extra_pnginfo, colorspace)
                 with open(file_path, "wb") as output:
                     output.write(encoded)
 

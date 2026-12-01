@@ -44,7 +44,7 @@ const FILENAME_HELP = [
 // What each format can store; the Depth and Color pills follow the format.
 const FORMAT_OPTIONS = {
     png: { bit_depth: ["8-bit", "16-bit"], input_color_space: ["sRGB"] },
-    exr: { bit_depth: ["16-bit float", "32-bit float"], input_color_space: ["sRGB", "HDR", "linear"] },
+    exr: { bit_depth: ["16-bit float", "32-bit float"], input_color_space: ["sRGB", "HDR", "linear", "ACEScg"] },
     avif: { bit_depth: ["auto", "8-bit YUV420", "10-bit YUV420"], input_color_space: ["sRGB", "HDR", "HDR PQ"] },
 };
 
@@ -288,8 +288,14 @@ function pickerControl(which) {
 // batch, a compare image is shown on its own.
 function showLarge(node, info) {
     const fb = node._fb;
-    const items = fb.saved.includes(info) ? fb.saved : [info];
-    openViewer(items.map((item) => ({ url: imageUrl(item), title: item.filename })), Math.max(0, items.indexOf(info)));
+    const items = fb.saved.length ? fb.saved : (info ? [info] : []);
+    if (!items.length) return;
+    const start = Math.max(0, items.indexOf(info));
+    openViewer(items.map((item, index) => ({
+        url: imageUrl(item),
+        title: item.filename,
+        where: items.length > 1 ? `${index + 1} / ${items.length}` : "",
+    })), start < 0 ? clampIndex(fb.at, items.length) : start);
 }
 
 async function copyImage(info) {
@@ -317,7 +323,8 @@ function stagePanel(node) {
     const grid = el("div", "grid");
     const empty = el("div", "fbui-stage-empty");
     const tools = el("div", "fbui-stage-tools");
-    const large = button("", { icon: ICONS.open, small: true, title: "Open a large preview", onClick: () => fb.saved[fb.at] && showLarge(node, fb.saved[fb.at]) });
+    const large = button("", { icon: ICONS.open, small: true, title: "Open a large preview", onClick: () => showLarge(node, fb.saved[fb.at]) });
+    large.classList.add("open-preview");
     tools.append(large);
     stage.append(single, grid, empty, tools);
 
@@ -406,7 +413,7 @@ function stagePanel(node) {
 
     function sync() {
         const has = fb.saved.length > 0;
-        large.hidden = !has || fb.grid;
+        large.hidden = !has || (!fb.grid && mainLost);
         single.hidden = !has || fb.grid;
         grid.hidden = !has || !fb.grid;
         if (!has) {
