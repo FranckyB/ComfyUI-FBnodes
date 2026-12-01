@@ -29,7 +29,7 @@ import { cardHeight, choiceLabel, isGroupHeader, rowHeight, rowKind, rowTops, so
 import { ensureNodeMinHeight, fillNodeHeight, pinHeight, WIDGET_FRAME } from "./layout.js";
 import { makeScrub, scrubSteps } from "./scrub.js";
 import { ensureKitCss, FONT, GROUP_HEIGHT, ROW_HEIGHT, UNIT_SLOT_WIDTH } from "./theme.js";
-import { comboValues, commitWidgetValue, findWidget, hideWidget, widgetLinked, widgetSlot, widgetTooltip } from "./widgets.js";
+import { comboValues, commitWidgetValue, findWidget, hideWidgetFace, watchPromotedWidgets, widgetLinked, widgetSlot, widgetTooltip } from "./widgets.js";
 
 export const CARD_WIDGET = "fbui_card";
 const WRAPPER_TOP = 10;
@@ -219,7 +219,7 @@ export function mountCard(node, { rows, minWidth = 280, first = false } = {}) {
       for (const name of names) {
         const widget = findWidget(node, name);
         if (widget) {
-          hideWidget(widget);
+          hideWidgetFace(widget);
           managed.add(name);
         }
       }
@@ -258,7 +258,7 @@ export function mountCard(node, { rows, minWidth = 280, first = false } = {}) {
     for (const name of names) {
       const widget = findWidget(node, name);
       if (widget) {
-        hideWidget(widget);
+        hideWidgetFace(widget);
         managed.add(name);
       }
     }
@@ -434,11 +434,13 @@ export function mountCard(node, { rows, minWidth = 280, first = false } = {}) {
     const target = findWidget(node, name);
     if (target) chainCallback(target, "callback", () => refresh());
   }
+  watchPromotedWidgets(node);
+  chainCallback(node, "onAdded", () => watchPromotedWidgets(node));
   chainCallback(node, "onConfigure", () => {
     card.restoring = true;
     queueMicrotask(() => {
       try {
-        for (const name of managed) hideWidget(findWidget(node, name));
+        for (const name of managed) hideWidgetFace(findWidget(node, name));
         refresh();
       } finally {
         card.restoring = false;

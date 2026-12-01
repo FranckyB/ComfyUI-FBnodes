@@ -15,7 +15,7 @@ AUDIO_EXTENSIONS = [".wav", ".flac", ".mp3", ".mp4", ".m4a"]
 
 
 def _list_audio_files(base_dir: str) -> list[str]:
-    files = ["(none)"]
+    files = ["(none)", "(blank)"]
     if not os.path.exists(base_dir):
         return files
 
@@ -28,9 +28,9 @@ def _list_audio_files(base_dir: str) -> list[str]:
                 rel_path = rel_path.replace("\\", "/")
                 files.append(rel_path)
 
-    files_to_sort = files[1:]
+    files_to_sort = files[2:]
     files_to_sort.sort()
-    return ["(none)"] + files_to_sort
+    return ["(none)", "(blank)"] + files_to_sort
 
 
 def _parse_annotated_path(path: str) -> tuple[str, str | None]:
@@ -161,8 +161,8 @@ def _trim_waveform(
 
 
 def _empty_audio_payload(sample_rate: int = 44100) -> dict:
-    # Use a 1-sample silent tensor so downstream audio nodes still receive a
-    # valid AUDIO structure while semantic duration remains 0.
+    # (blank): one silent sample, so downstream audio nodes still receive a
+    # valid AUDIO structure while the duration stays 0.
     return {
         "waveform": torch.zeros((1, 2, 1), dtype=torch.float32),
         "sample_rate": int(sample_rate),
@@ -220,6 +220,9 @@ class LoadAudioPlus:
 
     def load(self, audio="", source_folder="input", in_point=0.0, out_point=0.0, trim=None, unique_id=None):
         if not audio or audio == "(none)":
+            return (None, None)
+
+        if audio == "(blank)":
             return (_empty_audio_payload(), 0.0)
 
         file_path, annotated_type = _parse_annotated_path(audio)
@@ -241,7 +244,9 @@ class LoadAudioPlus:
     @classmethod
     def IS_CHANGED(cls, audio="", source_folder="input", in_point=0.0, out_point=0.0, **kwargs):
         if not audio or audio == "(none)":
-            return ("", source_folder, in_point, out_point)
+            return ("none",)
+        if audio == "(blank)":
+            return ("blank",)
 
         file_path, annotated_type = _parse_annotated_path(audio)
         if annotated_type:

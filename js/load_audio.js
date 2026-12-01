@@ -17,7 +17,7 @@ import { button, ICONS } from "./fbui/controls.js";
 import { chainCallback, el } from "./fbui/dom.js";
 import { commitWidgetValue, findWidget, hideInputsInDef, hideWidget } from "./fbui/widgets.js";
 import { CAPTION_HEIGHT, FONT, RADIUS, RADIUS_CARD, T } from "./fbui/theme.js";
-import { loadPlus, NONE, sourceLabel } from "./common/load_plus.js";
+import { BLANK, loadPlus, NONE, sourceLabel } from "./common/load_plus.js";
 
 const NODE_NAME = "LoadAudioPlus";
 const MIN_WIDTH = 300;
@@ -31,7 +31,7 @@ const HANDLE_GRAB = 8;
 
 const files = loadPlus({
     widget: "audio", navKind: "audiovideo", allowedTypes: ["audio", "video"],
-    accepts: (value) => AUDIO_FILE.test(stripAnnotation(value)), sentinels: [NONE],
+    accepts: (value) => AUDIO_FILE.test(stripAnnotation(value)), sentinels: [NONE, BLANK],
 });
 
 const CSS_ID = "fbnodes-audio-css-v1";

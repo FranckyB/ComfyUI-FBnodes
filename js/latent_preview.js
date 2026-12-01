@@ -316,7 +316,7 @@ function paintTransport() {
         if (!box) continue;
         const audible = box.wrap.classList.contains("sound");
         if (box.wrap.classList.contains("still")) {
-            box.wrap.classList.remove("paused");
+            box.wrap.classList.remove("paused", "sound", "audio-only");
             continue;
         }
         box.wrap.classList.toggle("paused", playbackPaused);
@@ -360,15 +360,16 @@ function ensurePreviewStyles() {
     style.textContent = `
 .fb-latent-preview{position:relative;width:100%;line-height:0;pointer-events:auto;cursor:pointer;overflow:hidden}
 .fb-latent-preview.still,.fb-latent-preview.audio-only{cursor:default}
-.fb-latent-preview.still .fb-latent-pause{display:none}
 .fb-latent-preview canvas,.fb-latent-preview video{width:100%;display:block;pointer-events:none;background:#000}
 .fb-latent-pause{position:absolute;inset:0;display:none;align-items:center;justify-content:center;pointer-events:none;background:transparent}
 .fb-latent-preview.paused .fb-latent-pause{display:flex}
 .fb-latent-preview.audio-only .fb-latent-pause{display:none}
+.fb-latent-preview.still .fb-latent-pause{display:none}
 .fb-latent-pause svg{width:72px;height:72px;opacity:.55;filter:drop-shadow(0 2px 8px rgba(0,0,0,.45))}
 .fb-latent-mute{position:absolute;right:8px;bottom:8px;z-index:2;width:56px;height:56px;padding:0;display:none;align-items:center;justify-content:center;border:none;border-radius:8px;background:transparent;color:#fff;cursor:pointer;pointer-events:auto;opacity:.2}
 .fb-latent-preview.sound .fb-latent-mute{display:flex}
 .fb-latent-preview.audio-only .fb-latent-mute{display:none}
+.fb-latent-preview.still .fb-latent-mute,.fb-latent-preview.still .fb-latent-ear{display:none}
 .fb-latent-mute:hover,.fb-latent-mute:focus-visible{opacity:1}
 .fb-latent-mute svg{width:44px;height:44px;display:block;filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
 .fb-latent-ear{display:none;position:absolute;inset:0;z-index:3;align-items:center;justify-content:center;pointer-events:none;color:#fff}
@@ -616,7 +617,7 @@ function beginStillPreview(id, frames) {
         node.progress = 0;
         const widget = ensurePreviewBox(node);
         widget._fb.wrap.classList.add("still");
-        widget._fb.wrap.classList.remove("sound", "audio-only");
+        widget._fb.wrap.classList.remove("paused", "sound", "audio-only");
         placeMute(widget._fb, false);
     }
     let index = 0;
