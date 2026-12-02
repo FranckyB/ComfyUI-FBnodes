@@ -1163,11 +1163,11 @@ class GetVideoComponentsPlus:
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "STRING", "LATENT", "INT", "INT", "INT", "FLOAT")
-    RETURN_NAMES = ("images", "audio", "fps", "filepath", "latent", "width", "height", "frame_count", "duration")
+    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "STRING", "LATENT", "INT", "INT", "INT", "FLOAT", "VHS_VIDEOINFO")
+    RETURN_NAMES = ("images", "audio", "fps", "filepath", "latent", "width", "height", "frame_count", "duration", "video_info")
     FUNCTION = "get_components"
     CATEGORY = "FBnodes/Video"
-    DESCRIPTION = "Extract metadata and auto-decode images/audio only when those outputs are connected."
+    DESCRIPTION = "Extract metadata and auto-decode images/audio only when those outputs are connected. video_info is the source file and the loaded clip."
 
     @staticmethod
     def _empty_image():
@@ -1211,7 +1211,57 @@ class GetVideoComponentsPlus:
         return latent
 
     @staticmethod
-    def _probe_video_metadata(video, video_path: str, trim_in: float = 0.0, trim_out: float = 0.0):
+    def _empty_video_info():
+        return {
+            "source_fps": 0.0,
+            "source_frame_count": 0,
+            "source_duration": 0.0,
+            "source_width": 0,
+            "source_height": 0,
+            "loaded_fps": 0.0,
+            "loaded_frame_count": 0,
+            "loaded_duration": 0.0,
+            "loaded_width": 0,
+            "loaded_height": 0,
+        }
+
+    @staticmethod
+    def _video_info(source_fps, source_frame_count, source_duration, source_width, source_height,
+                    loaded_fps, loaded_frame_count, loaded_duration, loaded_width, loaded_height):
+        return {
+            "source_fps": float(source_fps),
+            "source_frame_count": int(source_frame_count),
+            "source_duration": float(source_duration),
+            "source_width": int(source_width),
+            "source_height": int(source_height),
+            "loaded_fps": float(loaded_fps),
+            "loaded_frame_count": int(loaded_frame_count),
+            "loaded_duration": float(loaded_duration),
+            "loaded_width": int(loaded_width),
+            "loaded_height": int(loaded_height),
+        }
+
+    @staticmethod
+    def _loaded_size(video, width, height, images, images_decoded):
+        if images_decoded:
+            return int(images.shape[2]), int(images.shape[1])
+        if video is None:
+            return int(width), int(height)
+        try:
+            rect = video.get_active_crop_rect()
+        except Exception:
+            rect = None
+        if rect:
+            return int(rect[2]), int(rect[3])
+        return int(width), int(height)
+
+    def _components_result(self, images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded):
+        loaded_width, loaded_height = self._loaded_size(video, width, height, images, images_decoded)
+        info = self._video_info(*source, fps, frame_count, duration, loaded_width, loaded_height)
+        return (images, audio, fps, video_path, latent, width, height, frame_count, duration, info)
+
+    @staticmethod
+    def _probe_video_metadata(video, video_path: str):
         fps = 0.0
         width = 0
         height = 0
@@ -1238,12 +1288,6 @@ class GetVideoComponentsPlus:
                             frame_count = int(round(duration * fps))
             except Exception as e:
                 print(f"[GetVideoComponentsPlus] Metadata probe failed: {e}")
-
-        # A trimmed video (Load Video+ trim): the clip's own length.
-        if video is not None and (trim_in > 0.0 or trim_out > 0.0):
-            duration = float(video.get_duration())
-            if fps > 0.0:
-                frame_count = int(round(duration * fps))
 
         if (width <= 0 or height <= 0) and video is not None:
             try:
@@ -1413,12 +1457,19 @@ class GetVideoComponentsPlus:
 
     def get_components(self, video, outputs_used="", unique_id=None, prompt=None):
         if video is None:
-            return (self._empty_image(), None, 0.0, "", None, 0, 0, 0, 0.0)
+            return (self._empty_image(), None, 0.0, "", None, 0, 0, 0, 0.0, self._empty_video_info())
 
         video_path = self._get_video_path(video)
         trim_in, trim_out = self._get_trim_points(video)
 
-        fps, width, height, frame_count, duration = self._probe_video_metadata(video, video_path, trim_in=trim_in, trim_out=trim_out)
+        fps, width, height, frame_count, duration = self._probe_video_metadata(video, video_path)
+        source = (fps, frame_count, duration, width, height)
+
+        # A trimmed video (Load Video+ trim): the clip's own length.
+        if trim_in > 0.0 or trim_out > 0.0:
+            duration = float(video.get_duration())
+            if fps > 0.0:
+                frame_count = int(round(duration * fps))
 
         if outputs_used:
             used = outputs_used.split(",")
@@ -1433,10 +1484,13 @@ class GetVideoComponentsPlus:
 
         images = self._empty_image()
         audio = None
+        images_decoded = False
 
         # Fast path: metadata only, no expensive decode.
         if not decode_images and not decode_audio:
-            return (images, audio, fps, video_path, latent, width, height, frame_count, duration)
+            return self._components_result(
+                images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded,
+            )
 
         # Prefer Comfy's VIDEO API first for reliability/compatibility.
         decoded_with_comfy = False
@@ -1447,6 +1501,7 @@ class GetVideoComponentsPlus:
             if decode_images:
                 images = components.images
                 frame_count = int(images.shape[0])
+                images_decoded = True
 
             if decode_audio:
                 audio = components.audio
@@ -1468,6 +1523,7 @@ class GetVideoComponentsPlus:
                         trim_out=trim_out,
                     )
                     frame_count = decoded_count or frame_count
+                    images_decoded = decoded_count > 0
                     if duration <= 0.0 and fps > 0.0 and decoded_count > 0:
                         duration = float(decoded_count) / float(fps)
 
@@ -1479,4 +1535,6 @@ class GetVideoComponentsPlus:
             except Exception as e:
                 raise RuntimeError(f"Could not extract video components (Comfy + PyAV fallback failed): {e}") from e
 
-        return (images, audio, fps, video_path, latent, width, height, frame_count, duration)
+        return self._components_result(
+            images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded,
+        )

@@ -406,7 +406,7 @@ async function openPanel(anchor) {
     panel.append(channelToggles());
     panel.append(el("div", "rule"));
     panel.append(numberRow("Seconds", SETTINGS.seconds, 1, 30, 1));
-    panel.append(numberRow("Resolution", SETTINGS.maxRes, 128, 1024, 16));
+    panel.append(numberRow("Resolution", SETTINGS.maxRes, 128, 2048, 16));
     panel.append(numberRow("Frame rate", SETTINGS.fps, 1, 30, 1, FRAME_RATE_HINT));
     panel.append(el("div", "rule"));
     panel.append(el("h3", "section", "Preview VAE"));

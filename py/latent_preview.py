@@ -341,7 +341,7 @@ def _nested_audio(x0):
 
 
 def _shrink_spatial(latent, ratio, max_res):
-    """Downscale a latent so the decoded long side lands on max_res."""
+    """Downscale a latent so the decoded long side lands on max_res. Never scales up."""
     if not isinstance(ratio, (int, float)) or ratio <= 1 or max_res <= 0:
         return latent
     height, width = int(latent.shape[-2]), int(latent.shape[-1])
@@ -513,8 +513,8 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         self._injection_file = injection_file
         # Whether TAESD injection is enabled for this model (per-model toggle).
         self._inject_enabled = inject_enabled
-        # Max preview resolution (longest side). The tiny VAE is scaled to this
-        # before it decodes; Latent2RGB is resized after.
+        # Longest side of the picture shown in the node. The decoder runs at the
+        # latent's own size, then the image is scaled down to this.
         self.max_res = int(max_res) if max_res else 512
         # How many SECONDS of video to show in the preview. The same leading slice
         # is re-decoded each step so you watch it progressively denoise. Converted
@@ -737,12 +737,12 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             self.first_preview = False
             self._announce_clip(wrote, fps, picture=False)
 
-    def _decode_frames(self, latent, full=False):
+    def _decode_frames(self, latent, full=False, limit=True):
         with torch.no_grad():
             latent = latent.detach().clone()
             if hasattr(self, "latent_rgb_factors"):
-                return self._process_latent2rgb_batch(latent)
-            return self._process_taesd_batch(latent, full=full)
+                return self._process_latent2rgb_batch(latent, limit=limit)
+            return self._process_taesd_batch(latent, full=full, limit=limit)
 
     def _save_full_review(self, whole, total_frames):
         """Every decoded frame, picture and audio, through the preview VAE. No size cap.
@@ -751,12 +751,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             return
         if whole is None or total_frames <= 0:
             return
-        saved = self.max_res
-        self.max_res = 0
-        try:
-            frames = self._decode_frames(whole, full=True)
-        finally:
-            self.max_res = saved
+        frames = self._decode_frames(whole, full=True, limit=False)
         if not frames:
             return
         audio = self._decode_preview_audio(1.0)
@@ -872,15 +867,17 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         for ind, image in enumerate(frames):
             self._send_preview_frame(image, ind, total)
 
-    def _process_taesd_batch(self, latent_frames, full=False, window_seconds=None):
+    def _process_taesd_batch(self, latent_frames, full=False, window_seconds=None, limit=True):
         """Decode the preview window to PIL frames.
 
         latent_frames: (N, C, H, W), already cloned out of inference mode.
         window_seconds keeps a temporal decode and returns (frames, playback fps)
         at the closest rate this model can play for that window.
+        limit scales the latent down to the preview resolution. The review clip leaves it off.
         """
-        ratio = getattr(self.taesd, "upscale_ratio", None) if hasattr(self, "taesd") else None
-        latent_frames = _shrink_spatial(latent_frames, ratio, self.max_res)
+        if limit:
+            ratio = getattr(self.taesd, "upscale_ratio", None) if hasattr(self, "taesd") else None
+            latent_frames = _shrink_spatial(latent_frames, ratio, self.max_res)
         images = []
         playback = None
         with torch.no_grad():
@@ -900,7 +897,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                             frames = frames[picks] if picks else frames[:0]
                         for i in range(frames.shape[0]):
                             preview_image = self._tensor_to_image(frames[i], do_scale=False)
-                            images.append(self._resize_preview(preview_image))
+                            images.append(self._resize_preview(preview_image) if limit else preview_image)
                         return (images, playback) if window_seconds is not None else images
                 except Exception as e:
                     print(f"[FBnodes] decode_video preview failed, falling back to per-frame: {e}")
@@ -911,7 +908,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                 preview_image = self.decode_single_frame(frame_latent)
                 if preview_image is None:
                     continue
-                images.append(self._resize_preview(preview_image))
+                images.append(self._resize_preview(preview_image) if limit else preview_image)
             if window_seconds is not None:
                 asked = _num(self._opt("fps", 8), 8, 1, 60)
                 picks, playback = frame_picks(len(images), window_seconds, self.model_name, asked)
@@ -949,7 +946,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             self.server.client_id
         )
 
-    def _process_latent2rgb_batch(self, x0):
+    def _process_latent2rgb_batch(self, x0, limit=True):
         """Latent2RGB previews, one PIL image per frame."""
         if self.latent_rgb_factors_reshape is not None:
             x0 = self.latent_rgb_factors_reshape(x0)
@@ -963,7 +960,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                                 bias=self.latent_rgb_factors_bias)
 
         # Resize if needed
-        cap = self.max_res
+        cap = self.max_res if limit else 0
         if cap > 0 and (image_tensor.size(1) > cap or image_tensor.size(2) > cap):
             image_tensor = image_tensor.movedim(-1, 0)
             if image_tensor.size(2) < image_tensor.size(3):
@@ -1156,7 +1153,7 @@ class _TAEHVDecoder:
         self.first_stage_model = self.model
         self.is_h3 = latent_channels == 24 and patch_size == 2
         # spatial upscale factor (patch embed * decoder upsamples) - lets the
-        # previewer downscale the latent before decoding to the 512px display cap
+        # previewer downscale the latent to the resolution set in the menu
         import torch.nn as nn
         self.upscale_ratio = patch_size * 2 ** sum(
             isinstance(m, nn.Upsample) for m in self.model.decoder)
@@ -1298,21 +1295,44 @@ def inject_taesd_overrides():
         return False
 
 
-def is_vhs_installed():
-    """Check if VideoHelperSuite is installed and has latent preview enabled."""
-    try:
-        # Check if VHS module is loaded
-        import sys
-        for module_name in sys.modules:
-            if 'videohelpersuite' in module_name.lower():
-                # VHS is installed, check if it has hooked the previewer
-                func = getattr(_latent_preview_module, 'get_previewer', None)
-                if func and hasattr(func, '__wrapped__'):
-                    # VHS has already hooked the previewer
-                    return True
-        return False
-    except:
-        return False
+def _as_preview_nchw(image):
+    """VAE.decode returns (B, T, H, W, C). VHS resizes (B, C, H, W)."""
+    if image.ndim == 5 and image.shape[-1] in (1, 3, 4):
+        image = image[:, 0]
+    if image.ndim == 4 and image.shape[-1] in (1, 3, 4) and image.shape[1] > 4:
+        return image.movedim(-1, 1)
+    if image.ndim == 5:
+        return image[:, :, 0]
+    return image
+
+
+class _FrameTaesd:
+    """One image per frame. A video VAE reads a batch of frames as time."""
+
+    def __init__(self, taesd):
+        self._taesd = taesd
+
+    def decode(self, x):
+        if x.ndim == 4 and x.shape[0] > 1:
+            return torch.cat([_as_preview_nchw(self._taesd.decode(x[i:i + 1])) for i in range(x.shape[0])], 0)
+        return _as_preview_nchw(self._taesd.decode(x))
+
+
+def _vhs_safe_previewer(previewer):
+    """VHS calls taesd.decode itself and interpolates the result as a still."""
+    taesd = getattr(previewer, "taesd", None)
+    if getattr(taesd, "latent_dim", None) != 3:
+        return previewer
+    shim = _FrameTaesd(taesd)
+    if hasattr(previewer, "process_previews"):
+        previewer.taesd = shim
+        return previewer
+    shell = type("_Preview", (), {})()
+    shell.taesd = shim
+    decode = getattr(previewer, "decode_latent_to_preview", None)
+    if decode is not None:
+        shell.decode_latent_to_preview = decode
+    return shell
 
 
 def _register_krea2_preview_format():
@@ -1430,10 +1450,6 @@ def install_latent_preview_hook():
         print("[FBnodes] Latent preview hook already installed")
         return True
 
-    if is_vhs_installed():
-        print("[FBnodes] VideoHelperSuite detected with latent preview - skipping to avoid conflict")
-        return False
-
     try:
         import server
         serv = server.PromptServer.instance
@@ -1456,6 +1472,12 @@ def install_latent_preview_hook():
                 # For safety since there's lots of keys, any of which can fail
                 prev_setting = False
                 extra_info = {}
+
+            # VHS previews by calling taesd.decode and resizing a still. A video
+            # VAE hands it a time axis and that resize raises.
+            if extra_info.get("VHS_latentpreview", False):
+                _active_previewer = None
+                return _vhs_safe_previewer(previewer)
 
             if not prev_setting or not hasattr(previewer, "decode_latent_to_preview"):
                 _active_previewer = None
