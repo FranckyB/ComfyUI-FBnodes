@@ -18,7 +18,8 @@ class LatentPreviewTests(unittest.TestCase):
                  '_register_krea2_preview_format', 'WrappedPreviewer',
                  'slice_audio_latent', 'review_wants_clip', '_preview_vae_path',
                  'playback_rate', 'preview_is_video', 'channel_on', 'review_clip_due', '_LIVE_KEYS',
-                 'preview_rates', 'round_preview_fps', 'frame_picks', '_even_picks'}
+                 'preview_rates', 'round_preview_fps', 'frame_picks', '_even_picks',
+                 '_vhs_safe_previewer', '_FrameTaesd', '_FrameTaesdPreviewer'}
         selected = [node for node in tree.body if
                     isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
                     or isinstance(node, ast.Assign) and any(
@@ -204,6 +205,19 @@ class LatentPreviewTests(unittest.TestCase):
         self.env['_load_custom_taesd'].return_value = None
         self.assertIsNone(self.previewer._load_override_decoder('Krea2PreviewFormat'))
 
+
+    def test_vhs_video_previewer_keeps_core_methods(self):
+        # Core's sampler callback calls decode_latent_to_preview_image on whatever
+        # get_previewer returned; the VHS stand-in must still answer it.
+        previewer = SimpleNamespace(
+            taesd=SimpleNamespace(latent_dim=3),
+            decode_latent_to_preview_image=lambda fmt, x0: ("image", fmt),
+            decode_latent_to_preview=lambda x0: "picture",
+        )
+        safe = self.env['_vhs_safe_previewer'](previewer)
+        self.assertEqual(safe.decode_latent_to_preview_image("JPEG", None), ("image", "JPEG"))
+        self.assertEqual(safe.decode_latent_to_preview(None), "picture")
+        self.assertIsInstance(safe.taesd, self.env['_FrameTaesd'])
 
 if __name__ == '__main__':
     unittest.main()

@@ -155,9 +155,9 @@ class VisualLoraPicker:
         if not found:
             raise FileNotFoundError(f"Matching LoRA not found for image: {image}")
 
-        lora_path = self._relative_lora_path(lora_path)
-
+        # The picture sits beside the file: look before the path becomes loras-relative.
         preview_path = self._find_preview_image(lora_path)
+        lora_path = self._relative_lora_path(lora_path)
         image_tensor = (
             self._load_image_tensor(preview_path)
             if preview_path

@@ -491,6 +491,7 @@ def hook(obj, attr):
 
 # Import latent_preview at module level for proper inheritance
 import latent_preview as _latent_preview_module
+import nodes
 
 
 class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
@@ -1318,6 +1319,10 @@ class _FrameTaesd:
         return _as_preview_nchw(self._taesd.decode(x))
 
 
+def _vhs_installed():
+    return "VHS_VideoCombine" in nodes.NODE_CLASS_MAPPINGS
+
+
 def _vhs_safe_previewer(previewer):
     """VHS calls taesd.decode itself and interpolates the result as a still."""
     taesd = getattr(previewer, "taesd", None)
@@ -1327,12 +1332,20 @@ def _vhs_safe_previewer(previewer):
     if hasattr(previewer, "process_previews"):
         previewer.taesd = shim
         return previewer
-    shell = type("_Preview", (), {})()
-    shell.taesd = shim
-    decode = getattr(previewer, "decode_latent_to_preview", None)
-    if decode is not None:
-        shell.decode_latent_to_preview = decode
-    return shell
+    return _FrameTaesdPreviewer(previewer, shim)
+
+
+class _FrameTaesdPreviewer:
+    """The previewer with its taesd swapped for the per-frame one; everything
+    else (decode_latent_to_preview_image, which core's callback calls) is the
+    original's."""
+
+    def __init__(self, previewer, taesd):
+        self._previewer = previewer
+        self.taesd = taesd
+
+    def __getattr__(self, name):
+        return getattr(self._previewer, name)
 
 
 def _register_krea2_preview_format():
@@ -1473,14 +1486,13 @@ def install_latent_preview_hook():
                 prev_setting = False
                 extra_info = {}
 
-            # VHS previews by calling taesd.decode and resizing a still. A video
-            # VAE hands it a time axis and that resize raises.
-            if extra_info.get("VHS_latentpreview", False):
-                _active_previewer = None
-                return _vhs_safe_previewer(previewer)
-
             if not prev_setting or not hasattr(previewer, "decode_latent_to_preview"):
                 _active_previewer = None
+                # VHS previews by calling taesd.decode and resizing a still; a video
+                # VAE hands it a time axis and that resize raises. Only when ours is
+                # off, and VHS is installed: workflows keep the flag after removing it.
+                if extra_info.get("VHS_latentpreview", False) and _vhs_installed():
+                    return _vhs_safe_previewer(previewer)
                 return previewer
 
             model_name = latent_format.__class__.__name__

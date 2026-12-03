@@ -7,11 +7,25 @@
 import { app } from "../../scripts/app.js";
 import { mountCard } from "./fbui/card.js";
 import { chainCallback } from "./fbui/dom.js";
-import { hideInputsInDef } from "./fbui/widgets.js";
+import { findWidget, hideInputsInDef, hideWidget } from "./fbui/widgets.js";
+import { textPanel } from "./common/text_panel.js";
+
+// Widgets a text panel writes: hidden by hand, as the card only hides row widgets.
+const PANEL_WIDGETS = { PromptBatcher: ["prompts"] };
 
 const LATENT_FILE = [{ widget: "file_path", label: "File", kind: "text" }];
 
 const CARDS = {
+    CropAudioPlus: [
+        { widget: "in_point", label: "In", suffix: "s" },
+        { widget: "out_point", label: "Out", suffix: "s", title: "Seconds to stop at; 0 keeps the audio to its end" },
+    ],
+    PromptBatcher: [
+        { widget: "prepend", label: "Prepend", kind: "text", placeholder: "Text before each prompt" },
+        { section: "Prompts" },
+        { panel: textPanel("prompts", "One prompt per line"), grow: true, height: 120 },
+        { widget: "append", label: "Append", kind: "text", placeholder: "Text after each prompt" },
+    ],
     ApplyLoraPlus: [
         { widget: "strength", label: "Strength" },
         { widget: "h3_adaln_fix", label: "H3 AdaLN", offText: "off", onText: "fix" },
@@ -64,8 +78,10 @@ app.registerExtension({
     beforeRegisterNodeDef(nodeType, nodeData) {
         const rows = CARDS[nodeData.name];
         if (!rows) return;
-        hideInputsInDef(nodeData, rows.flatMap((row) => row.pair ?? (row.widget ? [row.widget] : [])));
+        const panelWidgets = PANEL_WIDGETS[nodeData.name] ?? [];
+        hideInputsInDef(nodeData, rows.flatMap((row) => row.pair ?? (row.widget ? [row.widget] : [])).concat(panelWidgets));
         chainCallback(nodeType.prototype, "onNodeCreated", function () {
+            for (const name of panelWidgets) hideWidget(findWidget(this, name));
             mountCard(this, { minWidth: MIN_WIDTHS[nodeData.name] ?? 200, rows });
         });
     },
