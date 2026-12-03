@@ -96,7 +96,8 @@ function browserCanPlay(url) {
             resolve(ok);
         };
         const timer = setTimeout(() => done(false), 2000);
-        probe.onloadedmetadata = () => done(true);
+        // Sound alone (the picture's codec unsupported) does not count.
+        probe.onloadedmetadata = () => done(probe.videoWidth > 0);
         probe.onerror = () => done(false);
         probe.src = url;
     });

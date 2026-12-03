@@ -205,27 +205,42 @@ function stagePanel(node) {
         empty.hidden = Boolean(result);
         if (result) {
             const url = viewUrl(result);
-            if (result.needsExternal || !url) showStill(result);
+            if (!url) showStill(result);
             else {
-                media = el("video");
-                Object.assign(media, { controls: true, loop: true, playsInline: true, preload: "metadata", src: url });
-                media.addEventListener("loadedmetadata", () => {
-                    fb.size = [media.videoWidth, media.videoHeight];
-                    fb.duration = media.duration;
+                // The backend flags clips Chrome cannot play (H.265, 4:2:2, 4:4:4)
+                // without a preview copy; others, as Firefox, may: the browser
+                // tries, and the still with the notice comes only if it fails
+                // (an error, no picture, or nothing loaded within 3 s).
+                const video = el("video");
+                media = video;
+                Object.assign(video, { controls: true, loop: true, playsInline: true, preload: "metadata", src: url });
+                const fail = () => {
+                    if (media === video) showStill(result);
+                };
+                const timer = result.needsExternal ? setTimeout(fail, 3000) : 0;
+                video.addEventListener("loadedmetadata", () => {
+                    clearTimeout(timer);
+                    // Audio decoded but not the picture.
+                    if (!video.videoWidth) return fail();
+                    fb.size = [video.videoWidth, video.videoHeight];
+                    fb.duration = video.duration;
                     fb.card.refresh();
                 });
-                media.addEventListener("error", () => showStill(result));
+                video.addEventListener("error", () => {
+                    clearTimeout(timer);
+                    fail();
+                });
                 // A new result plays by itself when Autoplay is on; muted if the
                 // browser refuses sound without a click.
                 if (fresh && findWidget(node, "auto_play")?.value !== false) {
-                    media.addEventListener("loadeddata", () => {
-                        media.play().catch(() => {
-                            media.muted = true;
-                            media.play().catch(() => {});
+                    video.addEventListener("loadeddata", () => {
+                        video.play().catch(() => {
+                            video.muted = true;
+                            video.play().catch(() => {});
                         });
                     }, { once: true });
                 }
-                stage.prepend(media);
+                stage.prepend(video);
             }
         }
         fb.card.refresh();
@@ -295,10 +310,20 @@ function setupNode(node) {
     chainCallback(node, "onConfigure", () => {
         // A workflow saved with the canvas face's Controls open opens Options.
         if (node.properties._saveVideoControlsExpanded && node.properties.fbui_open_options === undefined) node.properties.fbui_open_options = true;
+        const encoding = findWidget(node, "custom_encoding");
+        // The frontend's widgets_values migration (for socket-only inputs:
+        // metadata) drops exec_start's saved value when the counts happen to
+        // match, shifting the rest left: exec_start, always a string, gets
+        // Encoding's boolean and Encoding gets the last result. Shift back.
+        const execStart = findWidget(node, "exec_start");
+        if (encoding && typeof execStart?.value === "boolean") {
+            if (typeof encoding.value === "string") findWidget(node, LAST_RESULT_WIDGET).value = encoding.value;
+            encoding.value = execStart.value;
+            execStart.value = "";
+        }
         // Saved before Encoding existed: values restore by position, so the
         // last result landed in Encoding. Those workflows chose their own
         // codec, so they stay custom.
-        const encoding = findWidget(node, "custom_encoding");
         if (encoding && typeof encoding.value !== "boolean") {
             findWidget(node, LAST_RESULT_WIDGET).value = typeof encoding.value === "string" ? encoding.value : "";
             encoding.value = true;

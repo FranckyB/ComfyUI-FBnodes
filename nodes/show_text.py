@@ -60,6 +60,8 @@ class ShowTextPlus:
                     None,
                 )
                 if node:
-                    node["widgets_values"] = [text_out]
+                    # Kept in properties: a saved widget value would be dropped
+                    # by the frontend's migration for socket-only inputs (text).
+                    node.setdefault("properties", {})["preview_text"] = text_out
 
         return {"ui": {"text": text_out}, "result": (text_out,)}
