@@ -7,11 +7,11 @@
 import { app } from "../../scripts/app.js";
 import { mountCard } from "./fbui/card.js";
 import { chainCallback } from "./fbui/dom.js";
-import { findWidget, hideInputsInDef, hideWidget } from "./fbui/widgets.js";
+import { findWidget, hideInputsInDef } from "./fbui/widgets.js";
 import { textPanel } from "./common/text_panel.js";
 
-// Widgets a text panel writes: hidden by hand, as the card only hides row widgets.
-const PANEL_WIDGETS = { PromptBatcher: ["prompts"] };
+// Prompt Batcher's prompts come from its text input: the typed ones are ghosted.
+const fromInput = (values, node) => values.use_prompt_input === true && node.inputs?.find((input) => input.name === "text")?.link != null;
 
 const LATENT_FILE = [{ widget: "file_path", label: "File", kind: "text" }];
 
@@ -22,8 +22,9 @@ const CARDS = {
     ],
     PromptBatcher: [
         { widget: "prepend", label: "Prepend", kind: "text", placeholder: "Text before each prompt" },
+        { widget: "use_prompt_input", label: "Prompt input", title: "Use the connected prompts instead of the typed ones" },
         { section: "Prompts" },
-        { panel: textPanel("prompts", "One prompt per line"), grow: true, height: 120 },
+        { panel: textPanel("prompts", "One prompt per line", { locked: fromInput, lockedPlaceholder: "Waiting for the connected prompts" }), grow: true, height: 120, widgets: ["prompts"] },
         { widget: "append", label: "Append", kind: "text", placeholder: "Text after each prompt" },
     ],
     ApplyLoraPlus: [
@@ -78,11 +79,15 @@ app.registerExtension({
     beforeRegisterNodeDef(nodeType, nodeData) {
         const rows = CARDS[nodeData.name];
         if (!rows) return;
-        const panelWidgets = PANEL_WIDGETS[nodeData.name] ?? [];
-        hideInputsInDef(nodeData, rows.flatMap((row) => row.pair ?? (row.widget ? [row.widget] : [])).concat(panelWidgets));
+        hideInputsInDef(nodeData, rows.flatMap((row) => row.pair ?? row.widgets ?? (row.widget ? [row.widget] : [])));
         chainCallback(nodeType.prototype, "onNodeCreated", function () {
-            for (const name of panelWidgets) hideWidget(findWidget(this, name));
-            mountCard(this, { minWidth: MIN_WIDTHS[nodeData.name] ?? 200, rows });
+            const card = mountCard(this, { minWidth: MIN_WIDTHS[nodeData.name] ?? 200, rows });
+            // The received prompts become the typed ones, so they stay to reuse
+            // or edit once Prompt input is off.
+            if (nodeData.name === "PromptBatcher") chainCallback(this, "onExecuted", (output) => {
+                const received = output?.prompt_input?.[0];
+                if (typeof received === "string" && received && findWidget(this, "use_prompt_input")?.value === true) card.setWidget("prompts", received);
+            });
         });
     },
 });

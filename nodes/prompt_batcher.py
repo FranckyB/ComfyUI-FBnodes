@@ -32,6 +32,14 @@ class PromptBatcher:
                     "placeholder": "Text to append to all prompts",
                     "tooltip": "Text appended to every prompt."
                 }),
+                "use_prompt_input": ("BOOLEAN", {"default": False, "tooltip": "Use the connected prompts instead of the typed ones."}),
+            },
+            "optional": {
+                "text": ("STRING", {
+                    "forceInput": True,
+                    "lazy": True,
+                    "tooltip": "Prompts from another node (e.g. Prompt Generator), one per line. Used instead of the typed ones while Prompt input is on."
+                }),
             }
         }
 
@@ -41,18 +49,26 @@ class PromptBatcher:
     CATEGORY = "FBnodes/Utility"
     OUTPUT_IS_LIST = (True,)  # This makes it output as a batch
 
-    def batch_prompts(self, prepend="", prompts="", append=""):
+    def check_lazy_status(self, use_prompt_input=False, text=None, **kwargs):
+        return ["text"] if use_prompt_input else []
+
+    def batch_prompts(self, prepend="", prompts="", append="", use_prompt_input=False, text=None):
         """
-        Split prompts by newline and return as batch
+        Split prompts by newline and return as batch: the connected text's
+        lines while Prompt input is on, else the typed ones.
         Format: [prepend] + prompt + [append]
         """
 
+        # The node shows the received prompts (they become its typed ones).
+        received = text if use_prompt_input and text else None
+        ui = {"prompt_input": [received]} if received else {}
+
         # Split by newline and remove empty lines / trim spaces
-        prompt_list = [line.strip() for line in prompts.split('\n') if line.strip()]
+        prompt_list = [line.strip() for line in (received or prompts).split('\n') if line.strip()]
 
         if not prompt_list:
             print("[Prompt Batcher] No prompts provided, returning empty prompt")
-            return ([""],)
+            return {"ui": ui, "result": ([""],)}
 
         prompt_list = [
             f"{prepend}{', ' if prepend else ''}{p}{', ' if append else ''}{append}"
@@ -65,5 +81,4 @@ class PromptBatcher:
             preview = prompt[:60] + "..." if len(prompt) > 60 else prompt
             print(f"[Prompt Batcher]   {i}. {preview}")
 
-        # Return as tuple containing the list (required by ComfyUI)
-        return (prompt_list,)
+        return {"ui": ui, "result": (prompt_list,)}

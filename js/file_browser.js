@@ -17,6 +17,8 @@
  *     filterTypeOptions, defaultFilter the Type filter's choices and its default
  *     showListKindSelector             the Type filter offers All / Audio / Video
  *     multiSelect, onMultiSelect([{ value, meta }])
+ *                                      Shift-click adds a visible range; drag paints
+ *                                      selection (or deselection from a picked file)
  *     places                           quick folders instead of Input / Output:
  *                                      [{ label, title, path() }] (path may be async)
  *     custom                           the Custom folder: { get(), set(path), message };
@@ -410,6 +412,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         cursor: null,
         cameFrom: "",
         picked: new Map(), // multiSelect: path -> meta
+        anchor: null,
         down: [], // folders left by going up, newest last (Forward side button)
         firstLoad: true,
         request: 0,
@@ -543,6 +546,19 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
     );
 
     const items = el("div", "fbnodes-browser-items");
+    let painting = null;
+    let suppressClick = false;
+    if (multi) {
+        items.style.userSelect = "none";
+        items.addEventListener("pointerdown", () => { suppressClick = false; }, true);
+        items.addEventListener("click", (event) => {
+            if (!suppressClick || event.detail === 0) return;
+            suppressClick = false;
+            event.preventDefault();
+            event.stopPropagation();
+        }, true);
+        items.addEventListener("dragstart", (event) => event.preventDefault());
+    }
 
     // ---- footer (multiSelect)
     let footer = null;
@@ -561,6 +577,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         width: "min(1304px, 95vw)",
         height: "min(1185px, 92vh)",
         onClose: () => {
+            stopPainting();
             stopAudio();
             document.removeEventListener("keydown", onKey, true);
             for (const type of sideButtonEvents) window.removeEventListener(type, onSideButton, true);
@@ -621,14 +638,79 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         return multi ? state.picked.has(path) : samePath(path, current);
     }
 
+    function setPicked(item, selected) {
+        const path = item.entry.path;
+        if (selected) {
+            if (!state.picked.has(path)) state.picked.set(path, metaFor(path));
+        } else state.picked.delete(path);
+        item.element.classList.toggle("selected", selected);
+    }
+
+    function selectRange(item) {
+        const visible = state.items.filter((other) => other.kind === "file" && !other.element.hidden);
+        let start = visible.findIndex((other) => other.entry.path === state.anchor);
+        const end = visible.indexOf(item);
+        if (start < 0) {
+            start = end;
+            state.anchor = item.entry.path;
+        }
+        for (const other of visible.slice(Math.min(start, end), Math.max(start, end) + 1)) setPicked(other, true);
+        updateCount();
+    }
+
+    function stopPainting(event) {
+        if (!painting || (event?.pointerId != null && event.pointerId !== painting.pointerId)) return;
+        painting = null;
+        document.removeEventListener("pointermove", paintOver, true);
+        document.removeEventListener("pointerup", stopPainting, true);
+        document.removeEventListener("pointercancel", stopPainting, true);
+        window.removeEventListener("blur", stopPainting);
+    }
+
+    function paintItem(event, item) {
+        if (!painting || event.pointerId !== painting.pointerId) return;
+        if (!(event.buttons & 1) || !modal.isTop()) return stopPainting();
+        if (item.kind !== "file" || item.element.hidden) return;
+        setPicked(item, painting.selected);
+        setCursor(item);
+        updateCount();
+    }
+
+    function paintOver(event) {
+        if (!painting || event.pointerId !== painting.pointerId) return;
+        if (!(event.buttons & 1) || !modal.isTop()) return stopPainting();
+        const target = document.elementFromPoint(event.clientX, event.clientY);
+        const item = state.items.find((other) => other.element.contains(target));
+        if (item) paintItem(event, item);
+    }
+
+    function startPainting(event, item) {
+        if (event.button !== 0 || event.isPrimary === false || !modal.isTop()) return;
+        stopPainting();
+        event.preventDefault();
+        suppressClick = true;
+        setCursor(item);
+        const selected = event.shiftKey || !state.picked.has(item.entry.path);
+        if (event.shiftKey) selectRange(item);
+        else {
+            state.anchor = item.entry.path;
+            setPicked(item, selected);
+            updateCount();
+        }
+        painting = { pointerId: event.pointerId, selected };
+        document.addEventListener("pointermove", paintOver, true);
+        document.addEventListener("pointerup", stopPainting, true);
+        document.addEventListener("pointercancel", stopPainting, true);
+        window.addEventListener("blur", stopPainting);
+    }
+
     function openItem(item) {
         if (item.kind === "dir") return go(item.entry.path);
         if (item.kind === "up") return goUp();
         const path = item.entry.path;
         if (multi) {
-            if (state.picked.has(path)) state.picked.delete(path);
-            else state.picked.set(path, metaFor(path));
-            item.element.classList.toggle("selected", state.picked.has(path));
+            state.anchor = path;
+            setPicked(item, !state.picked.has(path));
             updateCount();
             return;
         }
@@ -772,6 +854,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
     }
 
     function render() {
+        stopPainting();
         stopAudio();
         const list = state.view === "list";
         items.className = `fbnodes-browser-items ${state.view}`;
@@ -798,8 +881,13 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
             return;
         }
         element.classList.toggle("selected", isPicked(item.entry.path));
-        element.addEventListener("click", () => {
+        if (multi) {
+            element.addEventListener("pointerdown", (event) => startPainting(event, item));
+            element.addEventListener("pointerenter", (event) => paintItem(event, item));
+        }
+        element.addEventListener("click", (event) => {
             setCursor(item);
+            if (multi && event.shiftKey) return selectRange(item);
             if (item.entry.type === "audio" && !multi) toggleAudio(item);
             else openItem(item);
         });
@@ -818,6 +906,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
     }
 
     function applyFilter() {
+        stopPainting();
         clearSearch.hidden = !state.search;
         const needle = state.search.toLowerCase();
         let shown = 0;
@@ -847,6 +936,9 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
 
     // ---- loading a folder
     async function load() {
+        stopPainting();
+        state.anchor = null;
+        state.items = [];
         const request = ++state.request;
         items.className = `fbnodes-browser-items ${state.view}`;
         items.replaceChildren(el("div", "fbnodes-browser-empty", "Loading…"));

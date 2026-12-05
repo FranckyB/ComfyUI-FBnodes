@@ -96,13 +96,13 @@ function showReview(detail, done) {
     // Requeue (2/3) and Cancel (1/3) on one line, Send big beneath them.
     const requeue = button("Requeue", { grow: true, title: "Stop the run and queue the workflow again", onClick: requeueRun });
     requeue.classList.add("major");
-    const cancel = button("Cancel", { grow: true, title: "Stop the run here (Esc)", onClick: () => finish({ action: "cancel" }) });
+    const cancel = button("Cancel", { grow: true, title: "Save none of this batch and go on to the next (Esc)", onClick: () => finish({ action: "skip" }) });
     const actions = el("div", "actions");
     actions.append(requeue, cancel);
     const send = button("Send", { primary: true, title: "Save the picked images (Enter)", onClick: () => finish({ action: "save", indices: [...picked].sort((a, b) => a - b) }) });
     send.classList.add("accept");
     const hint = el("div", "hint");
-    hint.innerHTML = "Click to pick · <kbd>Space</kbd> one at a time · <kbd>←</kbd><kbd>→</kbd> step · <kbd>Enter</kbd> send · <kbd>Esc</kbd> cancel";
+    hint.innerHTML = "Click to pick · <kbd>Space</kbd> one at a time · <kbd>←</kbd><kbd>→</kbd> step · <kbd>Enter</kbd> send · <kbd>Esc</kbd> skip";
     panel.append(title, count, timer.pill, timer.bar, actions, send, hint);
 
     // ---- the pictures

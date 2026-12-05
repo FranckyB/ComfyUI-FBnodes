@@ -61,6 +61,7 @@ function ensureCss() {
 .fbnodes-save .grid img:hover{outline:2px solid ${T.brand}}
 .fbnodes-save-picker{display:flex;align-items:center;gap:6px;min-width:0;width:100%}
 .fbnodes-save-picker .fbui-seg{flex:1;min-width:0;gap:4px;padding:0;background:none}
+.fbnodes-save-picker .fbui-seg button{box-sizing:border-box;border:1px solid ${T.actionEdge}}
 .fbnodes-save-picker .fbui-seg button:not(.on){background:${T.fill}}
 .fbnodes-save-picker .fbui-seg button:not(.on):hover{background:${T.fillHover}}
 .fbnodes-save-picker .where{flex:1;text-align:center;color:${T.label};font:600 11px system-ui;font-variant-numeric:tabular-nums}

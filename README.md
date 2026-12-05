@@ -129,6 +129,7 @@ Interactive crop node with draggable crop box, optional aspect-ratio lock, and l
 Merge multiple video clips into one with optional cross-dissolve transitions. Pure blending, no generation.
 
 - **File browser**: Multi-select clips from input/output or anywhere on disk; remembers last browsed folder
+- **Multi-selection**: Shift-click to select a visible range; click and drag across files to select them (or deselect them when starting on a selected file)
 - **Reorderable clip list**: Drag-to-reorder, enable/disable individual clips, hover to preview
 - **Clip duration**: Force fixed segment lengths — useful when source clips vary in length. Clip 0 plays `0 → clip_duration`; each later clip overlaps the previous by `blend_duration` (e.g. 5s duration + 1s blend = segments start at 0, 4, 9, 14…). Short clips are padded with black
 - **Blend duration**: Seconds of cross-dissolve between clips (0 = hard cut). Audio is crossfaded to match
@@ -145,6 +146,7 @@ Trim an incoming AUDIO connection between in/out points. Kept for older workflow
 Generate smooth AI-powered transitions between video clips using VACE conditioning and 2-stage sampling with a single node featuring a built-in clip browser, drag-to-reorder list, and cached .latent transitions for resumability.
 
 - **File browser modal**: Browse input/output folders, multi-select clips, subfolder navigation
+- **Multi-selection**: Shift-click to select a visible range; click and drag across files to select them (or deselect them when starting on a selected file)
 - **Reorderable clip list**: Drag-to-reorder, enable/disable individual clips, hover thumbnails
 - **2-stage sampling**: High-noise + low-noise models for quality transitions
 - **Pixel-space stitching**: Crossfade with easing curves, optional color matching
@@ -228,6 +230,7 @@ Apply a LORA_STACK (list of LoRA tuples) to a model and optional CLIP. Works wit
 Build a reorderable, toggleable list of LoRAs for quick testing workflows.
 
 - Browse folders and add `.safetensors` files from disk
+- Shift-click in the browser to select a visible range; click and drag across files to select them (or deselect them when starting on a selected file)
 - Enable/disable individual LoRAs and drag to reorder
 - Outputs enabled entries as newline-separated full paths
 - Also outputs `basenames` (filename-only, extension removed), one per line
