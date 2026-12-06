@@ -541,6 +541,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         self._model_patcher = None
         self._audio_vae_name = ""
         self._audio_dead = False
+        self._audio_waiting = False
         self._audio_enabled = False
         self._review_use = False
         # A Video Review node with an open VAE socket needs the file even when
@@ -624,6 +625,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         if name != self._audio_vae_name:
             self._audio_vae_name = name
             self._audio_dead = False
+            self._audio_waiting = False
         self._audio_enabled = bool(name)
         # The Video Review node sends this with the prompt. The menu no longer owns it.
         self._review_use = bool(self._queued.get("review_use_preview", False))
@@ -783,9 +785,11 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             return None
         vae = find_workflow_vae(name)
         if vae is None:
-            self._audio_dead = True
-            print(f"[FBnodes] Audio VAE '{name}' is not loaded by this workflow. The preview stays silent.")
+            if not self._audio_waiting:
+                self._audio_waiting = True
+                print(f"[FBnodes] Audio VAE '{name}' is not loaded yet. Audio preview will retry on later sampling steps; load this VAE in the workflow.")
             return None
+        self._audio_waiting = False
         try:
             scale = 1.0
             patcher = self._model_patcher
@@ -1530,11 +1534,11 @@ def install_latent_preview_hook():
         @hook(_latent_preview_module, 'prepare_callback')
         def prepare_callback(model, steps, x0_output_dict=None):
             # Core drops every stream but the video before the previewer sees x0.
-            # Keep the audio stream on the active previewer for this step.
+            # Bind to this sampler, not a previewer created later by another callback.
             callback = prepare_callback.__wrapped__(model, steps, x0_output_dict)
+            previewer = _active_previewer
 
             def wrapped(step, x0, x, total_steps):
-                previewer = _active_previewer
                 if isinstance(previewer, WrappedPreviewer):
                     previewer._audio_latent = _nested_audio(x0)
                     previewer._model_patcher = model

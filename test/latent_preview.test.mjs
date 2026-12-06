@@ -19,8 +19,44 @@ function setup(values = {}, vhsActive = false) {
         .replace(/^import .*;\r?\n/gm, "")
         .replaceAll("import.meta.url", "\"http://localhost/latent_preview.js\"");
     vm.runInContext(source, context);
-    return { app, extension };
+    return { app, extension, context };
 }
+
+test("switching a still preview to an audio/video clip restores sound and playback", () => {
+    const { context } = setup();
+    const classes = new Set(["still", "sound", "audio-only"]);
+    const wrap = { classList: {
+        add(...names) { for (const name of names) classes.add(name); },
+        remove(...names) { for (const name of names) classes.delete(name); },
+        contains(name) { return classes.has(name); },
+        toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
+    } };
+    const video = {
+        style: {}, dataset: {}, currentTime: 0, videoWidth: 64, videoHeight: 64,
+        setAttribute() {}, removeAttribute() {},
+        play() { this.played = true; return Promise.resolve(); },
+        pause() { this.paused = true; },
+    };
+    const mute = { parentElement: wrap, dataset: {}, classList: { remove() {} } };
+    const widget = {
+        name: "pmlatentpreview",
+        _fb: { wrap, video, mute, canvas: { style: {} } },
+    };
+    const node = { widgets: [widget] };
+    context.getNodeById = () => node;
+    context.soundId = () => "1";
+    context.fitHeight = () => {};
+    context.showPreviewClip("1", "/view?filename=preview.mp4");
+    video.onloadedmetadata();
+    assert.equal(classes.has("still"), false);
+    assert.equal(classes.has("audio-only"), false);
+    assert.equal(classes.has("sound"), true);
+    assert.equal(video.style.display, "block");
+    assert.equal(video.played, true);
+    assert.equal(video.muted, true);
+    assert.ok(mute.innerHTML.includes("<svg"));
+    assert.equal(mute.title, "Unmute");
+});
 
 test("Krea2 settings enable injection and pass the default filename choice", async () => {
     const { app, extension } = setup();

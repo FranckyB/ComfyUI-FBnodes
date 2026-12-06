@@ -119,7 +119,7 @@ const mocks = {
     "../../scripts/api.js": `export const api = { fetchApi: async (url) => ({
         ok: true, json: async () => globalThis.browserHarness.listing(new URL(url, "http://test").searchParams.get("path"))
     }) };`,
-    "./fbui/comfy.js": `export const toast = () => {};`,
+    "./fbui/comfy.js": `export const toast = (message) => { globalThis.browserHarness.notification = message; };`,
     "./fbui/controls.js": `export const button = (...args) => globalThis.browserHarness.button(...args);
         export const ICONS = {};`,
     "./fbui/dom.js": `export const el = (...args) => globalThis.browserHarness.el(...args);`,
@@ -139,7 +139,7 @@ register(`data:text/javascript,${encodeURIComponent(`
 const { createFileBrowserModal } = await import("../js/file_browser.js");
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
-async function open({ multi = true, view = "grid", listing } = {}) {
+async function open({ multi = true, view = "grid", listing, saveDestination } = {}) {
     const window = globalThis.window = new Element();
     const document = globalThis.document = new Element();
     document.parent = window;
@@ -159,6 +159,7 @@ async function open({ multi = true, view = "grid", listing } = {}) {
     createFileBrowserModal("", (...args) => picked.push(args), "input", {
         initialPath: "/files", custom: null, multiSelect: multi,
         onMultiSelect: (items) => picked.push(items),
+        saveDestination,
     });
     await settle();
     const root = harness.modal.modal;
@@ -395,4 +396,53 @@ test("single-select audio still previews on click and picks on double-click", as
     assert.equal(audio[0].paused, true);
     await settle();
     delete globalThis.Audio;
+});
+
+test("save destination navigates folders, fills existing names and submits without loading files", async () => {
+    const destinations = [];
+    const ui = await open({ multi: false, saveDestination: {
+        filename: "merged", extension: ".safetensors", onSelect: (...args) => destinations.push(args),
+    } });
+    const filename = ui.root.querySelectorAll("input").find((field) => field.placeholder === "Filename");
+    ui.click(ui.files()[0]);
+    assert.equal(filename.value, "a.pt");
+    assert.deepEqual(ui.picked, []);
+    assert.notEqual(harness.modal.closed, true);
+    const folder = ui.items.children.find((item) => item.querySelector(".name")?.textContent === "sub");
+    ui.click(folder);
+    await settle();
+    filename.value = "my merge";
+    filename.emit("keydown", { key: "Enter" });
+    assert.deepEqual(destinations, [["/files/sub/my merge.safetensors", {
+        absPath: "/files/sub/my merge.safetensors", dir: "/files/sub",
+        roots: { input: "/files", output: "/output" }, filename: "my merge.safetensors",
+    }]]);
+    assert.deepEqual(ui.picked, []);
+    await settle();
+});
+
+test("save destination rejects invalid names, keeps cancellation side-effect free", async () => {
+    const destinations = [];
+    const ui = await open({ multi: false, saveDestination: {
+        filename: "", extension: ".safetensors", onSelect: (...args) => destinations.push(args),
+    } });
+    const filename = ui.root.querySelectorAll("input").find((field) => field.placeholder === "Filename");
+    for (const value of ["", "..", "../evil", "a\\b", "a:bad", "a."]) {
+        filename.value = value;
+        filename.emit("keydown", { key: "Enter" });
+        assert.match(harness.notification, /valid filename/);
+        assert.deepEqual(destinations, []);
+        assert.notEqual(harness.modal.closed, true);
+    }
+    await ui.close();
+    assert.deepEqual(destinations, []);
+});
+
+test("save mode cannot be combined with multi-select or omit its callback", () => {
+    assert.throws(() => createFileBrowserModal("", () => {}, "input", {
+        multiSelect: true, saveDestination: { onSelect() {} },
+    }), /cannot be combined/);
+    assert.throws(() => createFileBrowserModal("", () => {}, "input", {
+        saveDestination: {},
+    }), /requires onSelect/);
 });

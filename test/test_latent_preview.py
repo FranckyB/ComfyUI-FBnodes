@@ -1,6 +1,7 @@
 """Dependency-free preview routing tests; decoder execution is tested separately."""
 
 import ast
+import functools
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
@@ -17,6 +18,7 @@ class LatentPreviewTests(unittest.TestCase):
         names = {'TAESD_INJECTIONS', '_FORMAT_TO_INJECTION', '_VIDEO_RATE', 'RATES_TABLE',
                  '_register_krea2_preview_format', 'WrappedPreviewer',
                  'slice_audio_latent', 'review_wants_clip', '_preview_vae_path',
+                 '_nested_audio', 'hook',
                  'playback_rate', 'preview_is_video', 'channel_on', 'review_clip_due', '_LIVE_KEYS',
                  'preview_rates', 'round_preview_fps', 'frame_picks', '_even_picks',
                  '_vhs_safe_previewer', '_FrameTaesd', '_FrameTaesdPreviewer'}
@@ -107,6 +109,74 @@ class LatentPreviewTests(unittest.TestCase):
             ("slice", (slice(None), slice(None), slice(None, 10))),
         )
         self.assertIs(self.env['slice_audio_latent'](h3, 1), h3)
+
+    def test_nested_audio_matches_comfy_stream_container(self):
+        video, audio = object(), object()
+        extract = self.env['_nested_audio']
+        self.assertIs(extract(SimpleNamespace(is_nested=True, tensors=[video, audio])), audio)
+        self.assertIs(extract(SimpleNamespace(is_nested=True, unbind=lambda: (video, audio))), audio)
+        self.assertIsNone(extract(SimpleNamespace(is_nested=True, tensors=[video])))
+        self.assertIsNone(extract(video))
+
+    def test_audio_vae_unavailable_at_first_step_is_retried_without_log_spam(self):
+        previewer = self.previewer
+        previewer._audio_enabled = True
+        previewer._audio_dead = False
+        previewer._audio_waiting = False
+        previewer._audio_latent = object()
+        previewer._audio_vae_name = "audio.safetensors"
+        # Once the VAE arrives, reaching model sampling lookup proves decode
+        # was retried rather than blocked by a permanent unavailable flag.
+        previewer._model_patcher = Mock()
+        previewer._model_patcher.get_model_object.side_effect = RuntimeError("decode reached")
+        self.env['find_workflow_vae'] = Mock(side_effect=[None, None, object()])
+        with patch("builtins.print") as log:
+            self.assertIsNone(previewer._decode_preview_audio(0.5))
+            self.assertFalse(previewer._audio_dead)
+            self.assertIsNone(previewer._decode_preview_audio(0.5))
+            self.assertEqual(log.call_count, 1)
+            self.assertIsNone(previewer._decode_preview_audio(0.5))
+            previewer._model_patcher.get_model_object.assert_called_once_with("model_sampling")
+            self.assertFalse(previewer._audio_waiting)
+            self.assertTrue(previewer._audio_dead)
+        self.assertEqual(self.env['find_workflow_vae'].call_count, 3)
+
+    def test_callback_keeps_its_own_previewer_after_another_sampler_is_prepared(self):
+        tree = ast.parse(SOURCE.read_text())
+        hook = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef) and node.name == 'prepare_callback')
+        first = self.previewer
+        second = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
+        for owner in (first, second):
+            owner._model_patcher = None
+            owner._audio_latent = None
+            owner._preview_step = 0
+            owner._preview_total = 0
+        models = [object(), object()]
+        owners = iter((first, second))
+        received = []
+
+        def original(model, steps, x0_output_dict=None):
+            owner = next(owners)
+            self.env['_active_previewer'] = owner
+
+            def callback(step, x0, x, total_steps):
+                received.append((owner._model_patcher, owner._audio_latent, owner._preview_step, owner._preview_total))
+
+            return callback
+
+        self.env.update(functools=functools, _original_prepare_callback=original)
+        self.env['_latent_preview_module'].prepare_callback = original
+        exec(compile(ast.Module(body=[hook], type_ignores=[]), str(SOURCE), 'exec'), self.env)
+        callback_a = self.env['prepare_callback'](models[0], 4)
+        callback_b = self.env['prepare_callback'](models[1], 8)
+        audio_a, audio_b = object(), object()
+        callback_a(1, SimpleNamespace(is_nested=True, tensors=[object(), audio_a]), None, 4)
+        callback_b(2, SimpleNamespace(is_nested=True, tensors=[object(), audio_b]), None, 8)
+        self.assertEqual(received, [(models[0], audio_a, 1, 4), (models[1], audio_b, 2, 8)])
+        self.env['_active_previewer'] = None
+        callback_a(3, object(), None, 4)
+        self.assertEqual(received[-1], (models[0], None, 3, 4))
 
     def test_review_toggle_prefers_the_live_menu_value(self):
         wants = self.env['review_wants_clip']

@@ -19,6 +19,8 @@
  *     multiSelect, onMultiSelect([{ value, meta }])
  *                                      Shift-click adds a visible range; drag paints
  *                                      selection (or deselection from a picked file)
+ *     saveDestination                  { filename, extension, onSelect(path, meta) }:
+ *                                      choose a folder/name, without writing a file
  *     places                           quick folders instead of Input / Output:
  *                                      [{ label, title, path() }] (path may be async)
  *     custom                           the Custom folder: { get(), set(path), message };
@@ -386,8 +388,12 @@ function trapHistoryButtons(onPress) {
 }
 
 export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, options = {}) {
-    ensureBrowserCss();
     const multi = options.multiSelect === true;
+    const saving = options.saveDestination;
+    if (saving && (multi || typeof saving.onSelect !== "function")) {
+        throw new Error("Save destination requires onSelect and cannot be combined with multiSelect");
+    }
+    ensureBrowserCss();
     const allowed = Array.isArray(options.allowedTypes) && options.allowedTypes.length
         ? options.allowedTypes.map((type) => String(type).toLowerCase())
         : null;
@@ -564,14 +570,31 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
     let footer = null;
     let countLabel = null;
     let addButton = null;
+    let filenameField = null;
+    let destinationButton = null;
     if (multi) {
         countLabel = el("span", "count");
         addButton = button("Add selected", { primary: true, onClick: () => addPicked() });
         footer = [countLabel, button("Cancel", { onClick: () => modal.close() }), addButton];
     }
+    if (saving) {
+        filenameField = el("input", "fbui-text");
+        filenameField.placeholder = "Filename";
+        filenameField.title = "Filename in the folder shown above";
+        filenameField.value = saving.filename || "";
+        filenameField.style.flex = "1";
+        filenameField.addEventListener("keydown", (event) => {
+            if (event.key !== "Enter") return;
+            event.preventDefault();
+            chooseDestination();
+        });
+        destinationButton = button("Use destination", { primary: true, onClick: () => chooseDestination() });
+        destinationButton.disabled = true;
+        footer = [filenameField, button("Cancel", { onClick: () => modal.close() }), destinationButton];
+    }
 
     const modal = openModal({
-        title: multi ? "Select files" : "Select a file",
+        title: saving ? "Choose save destination" : multi ? "Select files" : "Select a file",
         body: [whereBar, whatBar, items],
         footer,
         width: "min(1304px, 95vw)",
@@ -631,6 +654,23 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         const picked = [...state.picked].map(([value, meta]) => ({ value, meta }));
         if (typeof options.onMultiSelect === "function") options.onMultiSelect(picked);
         else onFileSelect(picked.map((item) => item.value), { multi: true, items: picked });
+        modal.close();
+    }
+
+    function chooseDestination() {
+        let name = filenameField.value.trim();
+        if (!name || name === "." || name === ".." || /[\\/<>:"|?*\x00-\x1f]/.test(name) || /[. ]$/.test(name)) {
+            toast("Enter a valid filename, not a path.", { severity: "warn" });
+            return;
+        }
+        const extension = saving.extension || "";
+        if (extension && !name.toLowerCase().endsWith(extension.toLowerCase())) name += extension;
+        if (destinationButton.disabled || !state.dir) {
+            toast("Open a valid destination folder first.", { severity: "warn" });
+            return;
+        }
+        const path = joinPath(state.dir, name);
+        saving.onSelect(path, { ...metaFor(path), filename: name });
         modal.close();
     }
 
@@ -708,6 +748,10 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         if (item.kind === "dir") return go(item.entry.path);
         if (item.kind === "up") return goUp();
         const path = item.entry.path;
+        if (saving) {
+            filenameField.value = item.entry.name;
+            return;
+        }
         if (multi) {
             state.anchor = path;
             setPicked(item, !state.picked.has(path));
@@ -888,11 +932,11 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         element.addEventListener("click", (event) => {
             setCursor(item);
             if (multi && event.shiftKey) return selectRange(item);
-            if (item.entry.type === "audio" && !multi) toggleAudio(item);
+            if (item.entry.type === "audio" && !multi && !saving) toggleAudio(item);
             else openItem(item);
         });
         // Audio plays on a click, so a double click is what picks it.
-        if (item.entry.type === "audio" && !multi) {
+        if (item.entry.type === "audio" && !multi && !saving) {
             element.addEventListener("dblclick", (event) => {
                 event.preventDefault();
                 openItem(item);
@@ -936,6 +980,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
 
     // ---- loading a folder
     async function load() {
+        if (destinationButton) destinationButton.disabled = true;
         stopPainting();
         state.anchor = null;
         state.items = [];
@@ -970,6 +1015,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         }
         if (document.activeElement !== pathField) pathField.value = state.dir;
         render();
+        if (destinationButton) destinationButton.disabled = false;
         revealCurrent();
     }
 
@@ -1090,7 +1136,8 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
             event.preventDefault();
             event.stopPropagation();
             // With files picked, Enter adds them; otherwise it opens what the cursor is on.
-            if (multi && state.picked.size) addPicked();
+            if (saving && state.cursor?.kind !== "dir" && state.cursor?.kind !== "up") chooseDestination();
+            else if (multi && state.picked.size) addPicked();
             else if (state.cursor) openItem(state.cursor);
         } else if (event.key === "Backspace") {
             event.preventDefault();

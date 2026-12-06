@@ -235,6 +235,18 @@ Build a reorderable, toggleable list of LoRAs for quick testing workflows.
 - Outputs enabled entries as newline-separated full paths
 - Also outputs `basenames` (filename-only, extension removed), one per line
 
+### Merge LoRA+
+Combine the enabled entries from **LoRA List+** into one in-memory LoRA, optionally saving it to disk.
+
+- Connect `LoRA List+ (loras)` -> `Merge LoRA+ (loras)` -> `Apply LoRA+ (lora_stack)` or `Apply LTX LoRA+ (lora_stack)` -> your generation workflow. No MODEL or CLIP input is needed on the merge node.
+- The first run merges immediately and displays one weight scrub per LoRA. Defaults are equal shares: two LoRAs get `0.5` each, four get `0.25` each.
+- Weights range from `-1` to `1`; `0` excludes a file and negative weights subtract its contribution. Edited weights stay with their file paths across list changes. Unedited/new entries use `1 / list count`; manual edits are not renormalized.
+- **Save** is off by default: no temporary LoRA file is needed for testing. **Save location...** opens the shared browser to choose a folder and type a filename; it only chooses the destination.
+- With **Save** on, executing the node writes `.safetensors` even without an output connected. Choose bf16, fp16 (default) or fp32; **Allow overwrite** is off by default. Source LoRAs are never overwritten. The selected destination is shown in a read-only text box.
+- Uses exact weighted rank concatenation, including alpha/rank scaling, rather than averaging factors independently. The merged rank/file size grows with the sum of source ranks. In-memory weights stay float32; reduced save precision can introduce rounding.
+- Supports standard paired LoRA factors, including common Kohya, Diffusers and PEFT naming forms and compatible convolution factors. Use LoRAs targeting the same base model with consistent module names. DoRA, LoHa, LoKr, mid/Tucker factors, reshape/control adapters and other unsupported keys fail explicitly rather than being silently dropped.
+- The direct in-memory output is supported by FBnodes' Apply nodes. Third-party loaders that require a filename must use the saved file instead.
+
 ### Show as Text
 Display any input as text in-node, with values persisted in the workflow.
 
@@ -294,6 +306,8 @@ Provides animated video previews during KSampler execution for video models (Wan
 The preview shows a configurable leading slice of the video, re-decoded every sampling step so you watch that segment progressively sharpen as denoising progresses.
 
 Enable in ComfyUI Settings: **FBnodes > Video Sampling > Animated Latent Preview**
+
+Audio/video sampler callbacks keep their own preview state, including when multiple samplers are prepared before execution. Switching from a still preview to a sound clip restores video playback and the speaker control. Audio previews require selecting an audio VAE in the preview menu and loading that VAE in the workflow. If that VAE is not available on the first step, the preview retries on later steps instead of disabling audio for the entire sampler.
 
 ### True-color preview injection (MiniMax / LTX / Krea2)
 ComfyUI's latent previewer doesn't have a TAESD decoder mapped for some models, so they fall back to the lower-quality Latent2RGB approximation. FBnodes injects TAESD support for those models so they show true-color previews. You can toggle each model's injection or set a custom TAESD filename in ComfyUI Settings: **FBnodes > Preview Injection**

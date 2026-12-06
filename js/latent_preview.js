@@ -502,6 +502,7 @@ function showPreviewClip(id, url, picture = true) {
     const widget = ensurePreviewBox(node);
     const { wrap, canvas, video, mute } = widget._fb;
     widget._fb.previewId = String(id);
+    wrap.classList.remove("still");
     wrap.classList.add("sound");
     wrap.classList.toggle("audio-only", !picture);
     if (!picture) showAudioFrame(node, widget);

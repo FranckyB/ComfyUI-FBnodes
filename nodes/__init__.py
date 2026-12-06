@@ -16,6 +16,7 @@ from .show_text import ShowTextPlus
 from .save_image import SaveImagePlus
 from .crop_image import CropImagePlus
 from .lora_list import LoraListPlus
+from .merge_lora import MergeLoraPlus
 from .prompt_batcher import PromptBatcher
 from .video_review import LTXReview, LTXReviewPreview
 from .outpaint import OutpaintH3AnchorLatent, OutpaintH3Prepare, OutpaintStitch
