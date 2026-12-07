@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import tempfile
 import types
@@ -76,7 +77,7 @@ def delta(tensors, module="layer"):
 
 class MergeMathTests(unittest.TestCase):
     def test_exact_average_and_signed_different_ranks_alphas(self):
-        for weight in (0.5, -0.5):
+        for weight in (0.5, -0.5, 1.5, 2):
             a, b = lora(2, 1), lora(4, 8, seed=2)
             originals = {key: tensor.clone() for key, tensor in a.items()}
             result = merge_math.merge_lora_tensors([("a", a, 0.5), ("b", b, weight)])
@@ -120,7 +121,7 @@ class MergeMathTests(unittest.TestCase):
         del tensors["layer.lora_down.weight"]
         with self.assertRaisesRegex(ValueError, "missing paired"):
             merge_math.merge_lora_tensors([("bad", tensors, 1)])
-        for weight in (1.1, -1.1, math.nan):
+        for weight in (2.001, -1.001, math.nan, math.inf, True):
             with self.assertRaisesRegex(ValueError, "weight"):
                 merge_math.merge_lora_tensors([("a", lora(), weight)])
         tensors = lora()
@@ -148,22 +149,34 @@ class MergeNodeTests(unittest.TestCase):
         result = self.node.merge(self.paths)
         self.assertTrue(self.node.OUTPUT_NODE)
         self.assertEqual(self.node.RETURN_TYPES, ("LORA",))
+        self.assertEqual(self.node.OUTPUT_IS_LIST, (True,))
+        self.assertEqual(len(result["result"][0]), 1)
         self.assertEqual(result["ui"]["merge_weights"], [0.5, 0.5])
         self.assertEqual(len(list(self.folder.iterdir())), 2)
-        self.assertIsInstance(result["result"][0], merge_math.MergedLora)
-        torch.testing.assert_close(delta(result["result"][0].tensors),
+        self.assertIsInstance(result["result"][0][0], merge_math.MergedLora)
+        torch.testing.assert_close(delta(result["result"][0][0].tensors),
                                    (delta(load_file(self.a)) + delta(load_file(self.b))) / 2)
 
     def test_api_edits_zero_and_invalid_json(self):
         result = self.node.merge(self.paths, json.dumps({str(self.a): -1, str(self.b): 0}))
-        torch.testing.assert_close(delta(result["result"][0].tensors), -delta(load_file(self.a)))
+        torch.testing.assert_close(delta(result["result"][0][0].tensors), -delta(load_file(self.a)))
         result = self.node.merge(f"{self.a}\nmissing-file", '{"missing-file":0}')
         self.assertEqual(result["ui"]["merge_weights"], [0.5, 0])
-        for state in ("[]", "{", '{"a": 2}', '{"a": true}'):
+        for state in ("[]", "{", '{"a": 2.001}', '{"a": -1.001}', '{"a": true}'):
             with self.subTest(state=state), self.assertRaises(ValueError):
                 self.node.merge(self.paths, state)
         with self.assertRaises(FileNotFoundError):
             self.node.merge("missing-file")
+
+    def test_stronger_single_and_mixed_loras_save_correct_effect(self):
+        for weights in ({str(self.a): 1.5}, {str(self.a): 2, str(self.b): -1}):
+            with self.subTest(weights=weights):
+                paths = "\n".join(weights)
+                result = self.node.merge(paths, json.dumps(weights), save=True, save_directory=str(self.folder),
+                                         save_filename="strong", save_precision="float32", allow_overwrite=True)
+                expected = sum((delta(load_file(path)) * weight for path, weight in weights.items()))
+                torch.testing.assert_close(delta(result["result"][0][0].tensors), expected)
+                torch.testing.assert_close(delta(load_file(self.folder / "strong.safetensors")), expected)
 
     def test_cache_tracks_files_and_save_enabled_is_always_changed(self):
         before = self.node.IS_CHANGED(self.paths, "{}", False)
@@ -177,17 +190,20 @@ class MergeNodeTests(unittest.TestCase):
     def test_input_schema_is_fixed_and_defaults_are_non_saving(self):
         required = self.node.INPUT_TYPES()["required"]
         self.assertEqual(list(required), ["loras", "weights_state", "save", "save_directory",
-                                         "save_filename", "allow_overwrite", "save_precision"])
+                                         "save_filename", "allow_overwrite", "save_precision",
+                                         "ema", "ema_mode", "sigma_rel", "beta", "beta2", "ema_presets"])
         self.assertTrue(required["loras"][1]["forceInput"])
         self.assertFalse(required["save"][1]["default"])
         self.assertFalse(required["allow_overwrite"][1]["default"])
         self.assertEqual(required["save_precision"][1]["default"], "fp16")
         self.assertEqual(required["save_precision"][0], ["bf16", "fp16", "float32"])
+        self.assertFalse(required["ema"][1]["default"])
+        self.assertEqual(required["ema_mode"][0], ["sigma_rel", "beta", "beta2"])
 
     def test_default_export_is_fp16_but_in_memory_stays_float32(self):
         result = self.node.merge(self.paths, save=True, save_directory=str(self.folder), save_filename="default")
         self.assertEqual(load_file(self.folder / "default.safetensors")["layer.lora_up.weight"].dtype, torch.float16)
-        self.assertEqual(result["result"][0].tensors["layer.lora_up.weight"].dtype, torch.float32)
+        self.assertEqual(result["result"][0][0].tensors["layer.lora_up.weight"].dtype, torch.float32)
 
     def test_save_roundtrip_precision_metadata_overwrite_and_source_protection(self):
         out = self.folder / "new"
@@ -197,7 +213,7 @@ class MergeNodeTests(unittest.TestCase):
             path = out / (precision + ".safetensors")
             self.assertEqual(result["ui"]["saved_path"], [str(path)])
             self.assertEqual(load_file(path)["layer.lora_up.weight"].dtype, dtype)
-            self.assertEqual(result["result"][0].tensors["layer.lora_up.weight"].dtype, torch.float32)
+            self.assertEqual(result["result"][0][0].tensors["layer.lora_up.weight"].dtype, torch.float32)
             with safe_open(path, framework="pt") as file:
                 self.assertIn("weighted_rank_concatenation", file.metadata()["fbnodes_merge_method"])
             with self.assertRaises(FileExistsError):
@@ -236,9 +252,177 @@ class MergeNodeTests(unittest.TestCase):
     def test_registered_relative_sources_and_fuzzy_names_not_guessed(self):
         with patch.object(merge_node.folder_paths, "get_full_path", side_effect=lambda kind, path: str(self.a) if path == "sub/a.safetensors" else None):
             result = self.node.merge("sub/a.safetensors")
-            torch.testing.assert_close(delta(result["result"][0].tensors), delta(load_file(self.a)))
+            torch.testing.assert_close(delta(result["result"][0][0].tensors), delta(load_file(self.a)))
             with self.assertRaises(FileNotFoundError):
                 self.node.merge("a-partial-name")
+
+
+class EMAMergeTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.folder = Path(self.temp.name)
+        self.paths = [self.folder / f"model_step{n}.safetensors" for n in (100, 200, 300, 400)]
+        for i, path in enumerate(self.paths):
+            tensors = lora(2, 2, seed=i + 1)
+            tensors["extra"] = torch.tensor([i], dtype=torch.int64)
+            save_file(tensors, path)
+            os.utime(path, ns=(1_000_000_000 * (i + 1), 1_000_000_000 * (i + 1)))
+        self.node = merge_node.MergeLoraPlus()
+
+    def test_modes_match_reference_tensor_recurrence_and_save(self):
+        for mode, betas in (("beta", [0.8, 0.8, 0.8]),
+                            ("beta2", [0.8, 0.85, 0.9]),
+                            ("sigma_rel", merge_math.ema_betas(4, "sigma_rel", 0.2, 0.8, 0.9))):
+            with self.subTest(mode=mode):
+                result = self.node.merge("\n".join(map(str, reversed(self.paths))), weights_state="bad ignored",
+                                         ema=True, ema_mode=mode, sigma_rel=0.2, beta=0.8, beta2=0.9,
+                                         save=True, save_directory=str(self.folder), save_filename=mode,
+                                         save_precision="float32")
+                tensors = result["result"][0][0].tensors
+                self.assertEqual(result["ui"]["merge_loras"], list(map(str, self.paths)))
+                self.assertEqual(result["ui"]["merge_weights"], [None] * 4)
+                first = load_file(self.paths[0])
+                for key in ("layer.lora_up.weight", "layer.lora_down.weight"):
+                    expected = first[key]
+                    for path, decay in zip(self.paths[1:], betas):
+                        expected = expected * decay + load_file(path)[key] * (1 - decay)
+                    torch.testing.assert_close(tensors[key], expected)
+                self.assertEqual(tensors["layer.alpha"].item(), 2)
+                self.assertEqual(tensors["extra"].item(), 0)
+                saved = load_file(self.folder / f"{mode}.safetensors")
+                for key in tensors:
+                    torch.testing.assert_close(saved[key], tensors[key])
+                with safe_open(self.folder / f"{mode}.safetensors", framework="pt") as f:
+                    self.assertEqual(f.metadata()["fbnodes_merge_method"], "post_hoc_ema")
+
+    def test_order_and_duplicates_are_validated(self):
+        with self.assertRaisesRegex(ValueError, "at least two"):
+            self.node.merge(str(self.paths[0]), ema=True)
+        with self.assertRaisesRegex(ValueError, "more than once"):
+            self.node.merge(f"{self.paths[0]}\n{self.paths[0]}", ema=True)
+        os.utime(self.paths[1], ns=(1_000_000_000, 1_000_000_000))
+        with self.assertRaisesRegex(ValueError, "modification times"):
+            self.node.merge("\n".join(map(str, self.paths)), ema=True)
+        os.utime(self.paths[1], ns=(5_000_000_000, 5_000_000_000))
+        with self.assertRaisesRegex(ValueError, "step numbers"):
+            self.node.merge("\n".join(map(str, self.paths)), ema=True)
+
+    def test_incompatible_keys_shapes_alpha_and_values_fail(self):
+        for kind in ("missing", "extra", "shape", "alpha", "nonfinite"):
+            with self.subTest(kind=kind):
+                bad = lora(2, 2, seed=2)
+                bad["extra"] = torch.tensor([1], dtype=torch.int64)
+                if kind == "missing":
+                    del bad["layer.lora_up.weight"]
+                elif kind == "extra":
+                    bad["additional"] = torch.ones(1)
+                elif kind == "shape":
+                    bad["layer.lora_up.weight"] = torch.ones(4, 2)
+                elif kind == "alpha":
+                    bad["layer.alpha"] = torch.tensor(3.)
+                else:
+                    bad["layer.lora_up.weight"][0, 0] = math.nan
+                with self.assertRaises(ValueError):
+                    merge_math.merge_ema_tensors(iter([("first", load_file(self.paths[0])), ("bad", bad)]),
+                                                 2, "beta", 0.2, 0.9, 0.95)
+
+    def test_invalid_settings_and_two_checkpoint_interpolation(self):
+        self.assertEqual(merge_math.ema_betas(2, "beta2", 0.2, 0.8, 0.9), [0.8])
+        self.assertEqual(merge_math.ema_betas(2, "sigma_rel", 0.2, 0.8, 0.9), [0.0])
+        self.assertAlmostEqual(merge_math.ema_betas(4, "sigma_rel", 0.2, 0.8, 0.9)[1], 0.14100187184516438, places=10)
+        for mode, sigma, beta, beta2 in (("unknown", 0.2, 0.9, 0.9), ("sigma_rel", 0, 0.9, 0.9),
+                                        ("sigma_rel", 0.3, 0.9, 0.9), ("beta", 0.2, math.nan, 0.9),
+                                        ("beta2", 0.2, 0.9, 1.1)):
+            with self.subTest(mode=mode, sigma=sigma, beta=beta, beta2=beta2), self.assertRaises(ValueError):
+                merge_math.ema_betas(4, mode, sigma, beta, beta2)
+
+    def test_alpha_validation_compares_mixed_dtypes_without_truncating(self):
+        first = lora(2, 2)
+        first["layer.alpha"] = torch.tensor(2, dtype=torch.int64)
+        second = lora(2, 2, seed=2)
+        result = merge_math.merge_ema_tensors([("a", first), ("b", second)], 2, "beta", 0.2, 0.9, 0.95)
+        self.assertEqual(result["layer.alpha"].dtype, torch.int64)
+        second["layer.alpha"] = torch.tensor(2.5)
+        with self.assertRaisesRegex(ValueError, "alpha"):
+            merge_math.merge_ema_tensors([("a", first), ("b", second)], 2, "beta", 0.2, 0.9, 0.95)
+
+    def test_cache_tracks_every_checkpoint_even_if_weight_zero(self):
+        paths = "\n".join(map(str, self.paths))
+        before = self.node.IS_CHANGED(paths, '{"ignored":0}', False, ema=True)
+        stat = self.paths[0].stat()
+        os.utime(self.paths[0], ns=(stat.st_atime_ns + 1, stat.st_mtime_ns + 1))
+        self.assertNotEqual(before, self.node.IS_CHANGED(paths, '{"ignored":0}', False, ema=True))
+
+    def test_preview_without_saving_and_source_overwrite_protection(self):
+        paths = "\n".join(map(str, self.paths))
+        result = self.node.merge(paths, weights_state=json.dumps({str(self.paths[0]): 0}), ema=True, ema_mode="beta")
+        self.assertEqual(len(result["result"][0]), 1)
+        self.assertIsInstance(result["result"][0][0], merge_math.MergedLora)
+        self.assertEqual(result["ui"]["saved_path"], [""])
+        self.assertEqual(set(self.folder.iterdir()), set(self.paths))
+        single = self.node.merge(paths, ema=True, ema_presets='["Smooth"]')
+        self.assertEqual(len(single["result"][0]), 1)
+        model, output = object(), object()
+        with patch.object(apply_node.comfy.sd, "load_lora_for_models", create=True, return_value=(output, None)) as load:
+            self.assertEqual(apply_node.ApplyLoraPlus().apply_stack(model, result["result"][0][0]), (output,))
+            load.assert_called_once_with(model, None, result["result"][0][0].tensors, 1.0, 0)
+        with self.assertRaisesRegex(ValueError, "source"):
+            self.node.merge(paths, ema=True, save=True, save_directory=str(self.folder),
+                            save_filename=self.paths[0].name, allow_overwrite=True)
+
+    def test_multiple_presets_preview_list_and_save_distinct_values(self):
+        paths = "\n".join(map(str, self.paths))
+        selected = json.dumps(["Smooth", "Anti-overfit", "Balanced"])
+        preview = self.node.merge(paths, ema=True, ema_mode="beta2", ema_presets=selected)
+        self.assertEqual(len(preview["result"][0]), 3)
+        self.assertEqual(preview["ui"]["saved_path"], [""])
+        self.assertEqual(set(self.folder.iterdir()), set(self.paths))
+        result = self.node.merge(paths, ema=True, ema_mode="beta2", ema_presets=selected,
+                                 save=True, save_directory=str(self.folder), save_filename="result.safetensors", save_precision="float32")
+        self.assertEqual(len(result["result"][0]), 3)
+        self.assertEqual(result["ui"]["saved_path"], [str(self.folder / f"result_{preset}.safetensors")
+                                                       for preset in ("Smooth", "Anti-overfit", "Balanced")])
+        for index, (preset, beta, beta2) in enumerate((("Smooth", 0.95, 0.98), ("Anti-overfit", 0.8, 0.9), ("Balanced", 0.9, 0.95))):
+            path = self.folder / f"result_{preset}.safetensors"
+            self.assertIn(str(path), result["ui"]["saved_path"])
+            manual = self.node.merge(paths, ema=True, ema_mode="beta2", beta=beta, beta2=beta2)
+            for key, tensor in manual["result"][0][0].tensors.items():
+                torch.testing.assert_close(load_file(path)[key], tensor)
+                torch.testing.assert_close(preview["result"][0][index].tensors[key], tensor)
+                torch.testing.assert_close(result["result"][0][index].tensors[key], tensor)
+            with safe_open(path, framework="pt") as f:
+                self.assertEqual(json.loads(f.metadata()["fbnodes_ema_settings"])["preset"], preset)
+        tensors = [item.tensors["layer.lora_up.weight"] for item in preview["result"][0]]
+        self.assertFalse(torch.equal(tensors[0], tensors[1]))
+        self.assertFalse(torch.equal(tensors[1], tensors[2]))
+
+    def test_preset_validation_and_save_preflight(self):
+        paths = "\n".join(map(str, self.paths))
+        for raw in ('{}', '["Smooth","Smooth"]', '["bad"]', 'null', '[1]', '{'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                self.node.merge(paths, ema=True, ema_presets=raw)
+        (self.folder / "result_Balanced.safetensors").write_bytes(b"existing")
+        with self.assertRaises(FileExistsError):
+            self.node.merge(paths, ema=True, ema_presets='["Smooth","Balanced"]',
+                            save=True, save_directory=str(self.folder), save_filename="result")
+        self.assertFalse((self.folder / "result_Smooth.safetensors").exists())
+
+    def test_preset_definitions_match_frontend_and_all_modes(self):
+        js = (ROOT / "js/merge_lora.js").read_text()
+        pattern = r'\{ label: "([^"]+)", sigma_rel: ([0-9.]+), beta: ([0-9.]+), beta2: ([0-9.]+),'
+        frontend = {name: tuple(map(float, (sigma, beta, beta2)))
+                    for name, sigma, beta, beta2 in re.findall(pattern, js)}
+        self.assertEqual(frontend, merge_node.EMA_PRESETS)
+        paths = "\n".join(map(str, self.paths))
+        for mode in ("sigma_rel", "beta", "beta2"):
+            for name, settings in merge_node.EMA_PRESETS.items():
+                with self.subTest(mode=mode, preset=name):
+                    actual = self.node.merge(paths, ema=True, ema_mode=mode, ema_presets=json.dumps([name]))
+                    manual = self.node.merge(paths, ema=True, ema_mode=mode,
+                                             sigma_rel=settings[0], beta=settings[1], beta2=settings[2])
+                    for key in actual["result"][0][0].tensors:
+                        torch.testing.assert_close(actual["result"][0][0].tensors[key], manual["result"][0][0].tensors[key])
 
 
 class ApplyMergedTests(unittest.TestCase):

@@ -3,12 +3,90 @@
 from dataclasses import dataclass
 import math
 
+import numpy as np
 import torch
 
 
 @dataclass(frozen=True)
 class MergedLora:
     tensors: dict[str, torch.Tensor]
+
+
+def ema_betas(count, mode, sigma_rel, beta, beta2):
+    if count < 2:
+        raise ValueError("EMA merge requires at least two checkpoints")
+    if mode == "sigma_rel":
+        if not isinstance(sigma_rel, (int, float)) or isinstance(sigma_rel, bool) or not math.isfinite(sigma_rel) or not 0.0001 <= sigma_rel <= 0.288675:
+            raise ValueError("sigma_rel must be finite and between 0.0001 and 0.288675")
+        t = sigma_rel ** -2
+        roots = np.roots([1, 7, 16 - t, 12 - t])
+        candidates = roots[np.isreal(roots) & (roots.real >= 0)].real
+        if not len(candidates):
+            raise ValueError("sigma_rel does not yield a nonnegative EMA gamma")
+        gamma = float(candidates.max())
+        return [(1 - 1 / t) ** (gamma + 1) for t in range(1, count)]
+    if mode not in ("beta", "beta2"):
+        raise ValueError(f"Unknown EMA mode: {mode}")
+    for label, value in (("beta", beta), ("beta2", beta2)) if mode == "beta2" else (("beta", beta),):
+        if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value) or not 0 <= value <= 1:
+            raise ValueError(f"{label} must be finite and between 0 and 1")
+    steps = count - 1
+    return [beta + (beta2 - beta) * (i / (steps - 1)) if mode == "beta2" and steps > 1 else beta for i in range(steps)]
+
+
+def merge_ema_tensors(sources, count, mode, sigma_rel, beta, beta2):
+    """Apply Musubi-compatible EMA to matching raw checkpoint tensors."""
+    betas = ema_betas(count, mode, sigma_rel, beta, beta2)
+    sources = iter(sources)
+    try:
+        first_label, first = next(sources)
+    except StopIteration:
+        raise ValueError("EMA merge requires at least two checkpoints") from None
+    if not isinstance(first, dict) or not first:
+        raise ValueError(f"{first_label}: checkpoint contains no tensors")
+    result = {}
+    for key, tensor in first.items():
+        if not isinstance(tensor, torch.Tensor) or tensor.is_complex():
+            raise ValueError(f"{first_label}: unsupported tensor {key}")
+        if tensor.is_floating_point() and not torch.isfinite(tensor).all().item():
+            raise ValueError(f"{first_label}: nonfinite tensor {key}")
+        if key.endswith(".alpha") and tensor.numel() != 1:
+            raise ValueError(f"{first_label}: alpha tensor {key} must be scalar")
+        result[key] = tensor.detach().to(device="cpu", dtype=torch.float32 if tensor.is_floating_point() else tensor.dtype).clone()
+    seen = 1
+    for label, tensors in sources:
+        if seen > len(betas):
+            raise ValueError("More EMA checkpoints supplied than expected")
+        apply_ema_checkpoint(result, first_label, label, tensors, betas[seen - 1])
+        seen += 1
+    if seen != count:
+        raise ValueError("Fewer EMA checkpoints supplied than expected")
+    return result
+
+
+def apply_ema_checkpoint(result, first_label, label, tensors, beta):
+    if not isinstance(tensors, dict) or tensors.keys() != result.keys():
+        missing = sorted(result.keys() - tensors.keys()) if isinstance(tensors, dict) else sorted(result)
+        extra = sorted(tensors.keys() - result.keys()) if isinstance(tensors, dict) else []
+        raise ValueError(f"{label}: tensor keys differ from {first_label}; missing: {missing[:5]}, extra: {extra[:5]}")
+    for key, base in result.items():
+        value = tensors[key]
+        if not isinstance(value, torch.Tensor) or value.is_complex() or base.shape != value.shape:
+            raise ValueError(f"{label}: incompatible shape or dtype for {key}")
+        value = value.detach().to(device="cpu")
+        if value.is_floating_point() and not torch.isfinite(value).all().item():
+            raise ValueError(f"{label}: nonfinite tensor {key}")
+        if key.endswith(".alpha"):
+            matches = (torch.allclose(base.to(torch.float32), value.to(torch.float32))
+                       if base.is_floating_point() or value.is_floating_point() else torch.equal(base, value))
+            if not matches:
+                raise ValueError(f"{label}: alpha tensor {key} differs from {first_label}")
+        elif base.is_floating_point() != value.is_floating_point():
+            raise ValueError(f"{label}: incompatible shape or dtype for {key}")
+        elif value.is_floating_point():
+            result[key] = base * beta + value.to(torch.float32) * (1 - beta)
+            if not torch.isfinite(result[key]).all().item():
+                raise ValueError(f"{label}: EMA overflow in {key}")
 
 
 FACTOR_SUFFIXES = (
@@ -71,12 +149,21 @@ def standard_modules(tensors, source):
     return modules
 
 
+MIN_MERGE_WEIGHT = -1
+MAX_MERGE_WEIGHT = 2
+
+
+def valid_merge_weight(weight):
+    return (isinstance(weight, (int, float)) and not isinstance(weight, bool)
+            and math.isfinite(weight) and MIN_MERGE_WEIGHT <= weight <= MAX_MERGE_WEIGHT)
+
+
 def merge_lora_tensors(sources):
     """sources: iterable of (label, tensor dictionary, signed linear weight)."""
     collected = {}
     for source, tensors, weight in sources:
-        if not isinstance(weight, (int, float)) or isinstance(weight, bool) or not math.isfinite(weight) or not -1 <= weight <= 1:
-            raise ValueError(f"{source}: weight must be finite and between -1 and 1")
+        if not valid_merge_weight(weight):
+            raise ValueError(f"{source}: weight must be finite and between {MIN_MERGE_WEIGHT} and {MAX_MERGE_WEIGHT}")
         if weight == 0:
             continue
         for module, (up, down, scale) in standard_modules(tensors, source).items():

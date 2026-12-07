@@ -1,10 +1,16 @@
 """Dependency-free preview routing tests; decoder execution is tested separately."""
 
 import ast
+from contextlib import nullcontext
 import functools
+import hashlib
+import io
+import os
 from pathlib import Path
 import sys
 from types import ModuleType, SimpleNamespace
+from threading import Lock
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
@@ -16,12 +22,13 @@ class LatentPreviewTests(unittest.TestCase):
     def setUp(self):
         tree = ast.parse(SOURCE.read_text())
         names = {'TAESD_INJECTIONS', '_FORMAT_TO_INJECTION', '_VIDEO_RATE', 'RATES_TABLE',
-                 '_register_krea2_preview_format', 'WrappedPreviewer',
+                 '_register_image_preview_formats', 'WrappedPreviewer',
                  'slice_audio_latent', 'review_wants_clip', '_preview_vae_path',
                  '_nested_audio', 'hook',
                  'playback_rate', 'preview_is_video', 'channel_on', 'review_clip_due', '_LIVE_KEYS',
                  'preview_rates', 'round_preview_fps', 'frame_picks', '_even_picks',
-                 '_vhs_safe_previewer', '_FrameTaesd', '_FrameTaesdPreviewer'}
+                 '_vhs_safe_previewer', '_FrameTaesd', '_FrameTaesdPreviewer',
+                 '_ensure_preview_vae', '_FlatTAEDecoder', '_Flux2TAEDecoder'}
         selected = [node for node in tree.body if
                     isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
                     or isinstance(node, ast.Assign) and any(
@@ -45,6 +52,9 @@ class LatentPreviewTests(unittest.TestCase):
         self.addCleanup(modules.stop)
         self.decoder = Mock()
         self.env['_load_custom_taesd'] = Mock(return_value=self.decoder)
+        self.env['_load_flux2_taesd'] = Mock(return_value=self.decoder)
+        self.ensure_preview_vae = self.env['_ensure_preview_vae']
+        self.env['_ensure_preview_vae'] = Mock()
         self.previewer = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
         self.previewer._inject_enabled = True
         self.previewer._injection_file = None
@@ -56,7 +66,7 @@ class LatentPreviewTests(unittest.TestCase):
 
         self.supported_models.Krea2 = type('Krea2', (), {'latent_format': Wan21})
         self.supported_models.Wan = type('Wan', (), {'latent_format': Wan21})
-        register = self.env['_register_krea2_preview_format']
+        register = self.env['_register_image_preview_formats']
         register()
         registered = self.supported_models.Krea2.latent_format
         self.assertTrue(issubclass(registered, Wan21))
@@ -68,8 +78,65 @@ class LatentPreviewTests(unittest.TestCase):
         self.assertIs(self.supported_models.Krea2.latent_format, registered)
 
     def test_older_comfy_without_krea2(self):
-        self.env['_register_krea2_preview_format']()
+        self.env['_register_image_preview_formats']()
         self.assertFalse(hasattr(self.supported_models, 'Krea2'))
+
+    def test_moss_registration_preserves_flux2_and_is_idempotent(self):
+        class Flux2:
+            taesd_decoder_name = 'taef2_decoder'
+
+        self.supported_models.MOSSImage = type('MOSSImage', (), {'latent_format': Flux2})
+        self.supported_models.Flux2 = type('Flux2Model', (), {'latent_format': Flux2})
+        register = self.env['_register_image_preview_formats']
+        register()
+        registered = self.supported_models.MOSSImage.latent_format
+        self.assertTrue(issubclass(registered, Flux2))
+        self.assertEqual(self.env['_FORMAT_TO_INJECTION'][registered.__name__], 'moss')
+        self.assertIs(self.supported_models.Flux2.latent_format, Flux2)
+        self.assertEqual(registered().taesd_decoder_name, 'taef2_decoder')
+        self.assertFalse(self.env['preview_is_video'](registered.__name__))
+        register()
+        self.assertIs(self.supported_models.MOSSImage.latent_format, registered)
+
+    def test_older_comfy_without_moss(self):
+        self.env['_register_image_preview_formats']()
+        self.assertFalse(hasattr(self.supported_models, 'MOSSImage'))
+
+    def test_moss_uses_flux2_loader_and_respects_custom_and_disabled_choices(self):
+        self.assertIs(self.previewer._load_override_decoder('MOSSImagePreviewFormat'), self.decoder)
+        self.env['_load_flux2_taesd'].assert_called_once_with('taef2.safetensors')
+        self.env['_load_custom_taesd'].assert_not_called()
+        self.previewer._injection_file = 'other/taef2_decoder.pth'
+        self.previewer._load_override_decoder('MOSSImagePreviewFormat')
+        self.env['_load_flux2_taesd'].assert_called_with('other/taef2_decoder.pth')
+        self.env['_ensure_preview_vae'].reset_mock()
+        self.previewer._inject_enabled = False
+        self.assertIsNone(self.previewer._load_override_decoder('MOSSImagePreviewFormat'))
+        self.env['_ensure_preview_vae'].assert_not_called()
+
+    def test_flux2_checkpoint_normalization_reuses_core_packed_decoder(self):
+        taesd_module = ModuleType('comfy.taesd.taesd')
+        model = Mock()
+        taesd_module.DecoderFlux2 = Mock(return_value=model)
+        self.env['_vae_device_dtype'] = lambda device, dtype: (device, dtype)
+        self.env['_place_model'] = lambda model, device, dtype: model
+        weight, bias, pool = object(), object(), object()
+        expected = {'1.weight': weight, '1.bias': bias, '3.pool.0.weight': pool}
+        full = {
+            'encoder.layers.0.weight': object(),
+            'decoder.layers.0.weight': weight,
+            'decoder.layers.0.bias': bias,
+            'decoder.layers.2.pool.0.weight': pool,
+        }
+        prefixed = {'taesd_decoder.' + key: value for key, value in expected.items()}
+        with patch.dict(sys.modules, {'comfy.taesd.taesd': taesd_module}):
+            for checkpoint in (full, expected, prefixed):
+                with self.subTest(checkpoint=checkpoint):
+                    decoder = self.env['_Flux2TAEDecoder'](checkpoint, device='cpu', dtype='float32')
+                    model.load_state_dict.assert_called_with(expected)
+                    self.assertIs(decoder.model, model)
+                    self.assertEqual(decoder.latent_channels, 128)
+                    self.assertEqual(decoder.upscale_ratio, 16)
 
     def test_default_and_custom_krea2_filenames(self):
         for filename, expected in [
@@ -91,6 +158,107 @@ class LatentPreviewTests(unittest.TestCase):
             self.cli_args.args.preview_method = method
             self.assertIsNone(self.previewer._load_override_decoder('Krea2PreviewFormat'))
         self.env['_load_custom_taesd'].assert_not_called()
+        self.env['_ensure_preview_vae'].assert_not_called()
+
+    def test_image_steps_decode_entire_batch_without_resolution_or_rate_limits(self):
+        for name in ('Krea2PreviewFormat', 'MOSSImagePreviewFormat', 'SDXL'):
+            for rgb in (False, True):
+                with self.subTest(name=name, rgb=rgb):
+                    owner = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
+                    owner.model_name = name
+                    owner._apply_live = Mock(return_value=True)
+                    owner._show_video = True
+                    owner._play_audio = True
+                    owner._review_use = False
+                    owner._review_needs = False
+                    owner.max_frames_per_step = 1
+                    owner.max_res = 128
+                    owner._process_taesd_batch = Mock(return_value=['full-size'] * 3)
+                    owner._process_latent2rgb_batch = Mock(return_value=['full-size'] * 3)
+                    owner._emit_stills = Mock()
+                    owner._opt = Mock(side_effect=AssertionError("images must not read fps"))
+                    if rgb:
+                        owner.latent_rgb_factors = object()
+                    latent = Mock(ndim=4)
+                    latent.__getitem__ = Mock()
+                    latent.size.return_value = 3
+                    latent.detach.return_value.clone.return_value = latent
+                    self.env['_note_prompt'] = Mock()
+                    self.env['torch'] = SimpleNamespace(no_grad=nullcontext)
+                    for _ in range(2):
+                        owner.decode_latent_to_preview_image('JPEG', latent)
+                    decoder = owner._process_latent2rgb_batch if rgb else owner._process_taesd_batch
+                    self.assertEqual(decoder.call_count, 2)
+                    decoder.assert_called_with(latent, limit=False)
+                    self.assertEqual(owner._emit_stills.call_count, 2)
+                    latent.__getitem__.assert_not_called()
+
+    def test_video_still_limits_the_window_and_resolution(self):
+        owner = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
+        owner.model_name = 'Wan21'
+        owner._apply_live = Mock(return_value=True)
+        owner._show_video = True
+        owner._play_audio = False
+        owner._review_use = False
+        owner._review_needs = False
+        owner.max_frames_per_step = 2
+        owner.rate = 4
+        owner._process_taesd_batch = Mock(return_value=(['video'], 4))
+        owner._emit_jpegs = Mock()
+        latent = Mock(ndim=4)
+        latent.size.return_value = 10
+        window = Mock()
+        window.detach.return_value.clone.return_value = window
+        latent.__getitem__ = Mock(return_value=window)
+        self.env['_note_prompt'] = Mock()
+        self.env['torch'] = SimpleNamespace(no_grad=nullcontext)
+        owner.decode_latent_to_preview_image('JPEG', latent)
+        latent.__getitem__.assert_called_once_with(slice(None, 2))
+        owner._process_taesd_batch.assert_called_once_with(window, window_seconds=0.5)
+        owner._emit_jpegs.assert_called_once_with(['video'], 4)
+
+    def test_default_download_is_atomic_checked_and_not_repeated(self):
+        self.env.update(os=os, _download_lock=Lock(), _download_attempted=set())
+        payload = b'preview model'
+        cfg = dict(self.env['TAESD_INJECTIONS']['moss'], sha256=hashlib.sha256(payload).hexdigest())
+        with TemporaryDirectory() as directory:
+            folder_paths = ModuleType('folder_paths')
+            folder_paths.get_folder_paths = Mock(return_value=[directory])
+            self.env['_preview_vae_path'] = Mock(return_value=None)
+            with patch.dict(sys.modules, {'folder_paths': folder_paths}), \
+                    patch('urllib.request.urlopen', return_value=io.BytesIO(payload)) as download:
+                self.ensure_preview_vae('taef2.safetensors', cfg)
+                target = Path(directory) / cfg['download_file']
+                self.assertEqual(target.read_bytes(), payload)
+                self.assertEqual(list(Path(directory).iterdir()), [target])
+                self.ensure_preview_vae('taef2.safetensors', cfg)
+                download.assert_called_once_with(cfg['download_url'], timeout=30)
+
+    def test_download_skips_existing_and_custom_files_and_cleans_failures(self):
+        self.env.update(os=os, _download_lock=Lock(), _download_attempted=set())
+        cfg = self.env['TAESD_INJECTIONS']['moss']
+        with TemporaryDirectory() as directory:
+            folder_paths = ModuleType('folder_paths')
+            folder_paths.get_folder_paths = Mock(return_value=[directory])
+            self.env['_preview_vae_path'] = Mock(return_value='vae/existing.safetensors')
+            with patch.dict(sys.modules, {'folder_paths': folder_paths}), \
+                    patch('urllib.request.urlopen') as download, patch('builtins.print') as log:
+                ensure = self.ensure_preview_vae
+                ensure('taef2.safetensors', cfg)
+                self.env['_preview_vae_path'].return_value = None
+                ensure('custom/taef2.safetensors', cfg)
+                download.assert_not_called()
+                download.return_value = io.BytesIO(b'bad checksum')
+                ensure('taef2.safetensors', cfg)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+                self.assertIn('checksum mismatch', str(log.call_args_list))
+                ensure('taef2.safetensors', cfg)
+                download.assert_called_once()
+                self.env['_download_attempted'].clear()
+                download.side_effect = OSError('offline')
+                ensure('taef2.safetensors', cfg)
+                self.assertEqual(list(Path(directory).iterdir()), [])
+                self.assertIn('offline', str(log.call_args_list))
 
     def test_audio_latent_slice_keeps_the_leading_window(self):
         class _Latent:

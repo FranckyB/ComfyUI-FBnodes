@@ -31,6 +31,7 @@ const MODELS = [
     { label: "MiniMax", enable: "FBnodes.InjectMinimax", file: "FBnodes.InjectMinimaxFile", fallback: "taeh3", audio: "FBnodes.PreviewAudioVae" },
     { label: "LTX", enable: "FBnodes.InjectLtx", file: "FBnodes.InjectLtxFile", fallback: "taeltx2_3", audio: "FBnodes.PreviewLtxAudioVae" },
     { label: "Krea2", enable: "FBnodes.InjectKrea2", file: "FBnodes.InjectKrea2File", fallback: "TAE_Krea2_AcademiaSD.safetensors" },
+    { label: "MOSS Image", enable: "FBnodes.InjectMoss", file: "FBnodes.InjectMossFile", fallback: "taef2.safetensors" },
 ];
 
 const iconUrl = (file) => new URL(file, import.meta.url).href + "?v=1";
@@ -391,7 +392,7 @@ function modelBlock(model, lists) {
         if (video.value === OFF) writeMany([[model.enable, false], [model.file, ""]]);
         else writeMany([[model.enable, true], [model.file, video.value]]);
     });
-    block.append(labeledRow("Video", video));
+    block.append(labeledRow(model.audio ? "Video" : "Image", video));
     if (model.audio) block.append(labeledRow("Audio", audioSelect(model.audio, lists)));
     return block;
 }
@@ -405,11 +406,14 @@ async function openPanel(anchor) {
     panel.append(el("h3", "", "Latent preview"));
     panel.append(channelToggles());
     panel.append(el("div", "rule"));
+    panel.append(el("h3", "section", "Video limits"));
+    panel.append(el("div", "note", "Images decode at full size on every sampling step. These limits apply only to video."));
     panel.append(numberRow("Seconds", SETTINGS.seconds, 1, 30, 1));
     panel.append(numberRow("Resolution", SETTINGS.maxRes, 128, 2048, 16));
     panel.append(numberRow("Frame rate", SETTINGS.fps, 1, 30, 1, FRAME_RATE_HINT));
     panel.append(el("div", "rule"));
     panel.append(el("h3", "section", "Preview VAE"));
+    panel.append(el("div", "note", "Missing default preview VAEs download automatically on first use. Custom files must already be installed."));
     MODELS.forEach((model, index) => {
         if (index) panel.append(el("div", "rule"));
         panel.append(modelBlock(model, lists));

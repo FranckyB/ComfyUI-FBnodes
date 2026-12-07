@@ -22,6 +22,83 @@ function setup(values = {}, vhsActive = false) {
     return { app, extension, context };
 }
 
+test("single-image updates draw immediately without a frame-rate timer, including subgraphs", () => {
+    const { context } = setup({ "FBnodes.PreviewFps": 1 });
+    const draws = [];
+    let timers = 0;
+    context.getNodeById = () => null;
+    context.setInterval = () => { timers++; return timers; };
+    context.getLatentPreviewCtx = (id, width, height) => ({
+        drawImage(frame) { draws.push({ id, width, height, frame }); },
+    });
+    const frames = new Array(1);
+    context.beginStillPreview("1", frames);
+    context.beginStillPreview("1:2", frames);
+    for (let step = 0; step < 3; step++) {
+        frames[0] = { width: 1536, height: 1024, step };
+        context.refreshStillPreview("1:2", frames, 0);
+        assert.equal(draws.length, (step + 1) * 2);
+        assert.equal(draws.at(-1).frame.step, step);
+        assert.equal(draws.at(-1).width, 1536);
+        assert.equal(draws.at(-1).height, 1024);
+    }
+    assert.equal(timers, 0);
+});
+
+test("image batches update their displayed image immediately without interrupting the carousel", () => {
+    const { context } = setup();
+    const draws = [];
+    context.getNodeById = () => null;
+    context.setInterval = () => 1;
+    context.getLatentPreviewCtx = () => ({ drawImage(frame) { draws.push(frame); } });
+    const frames = new Array(2);
+    context.beginStillPreview("1", frames);
+    frames[1] = { width: 1024, height: 1024, step: 0 };
+    context.refreshStillPreview("1", frames, 1);
+    assert.equal(draws.length, 1);
+    frames[0] = { width: 1024, height: 1024 };
+    context.refreshStillPreview("1", frames, 0);
+    assert.equal(draws.length, 1);
+    frames[1] = { width: 1024, height: 1024, step: 1 };
+    context.refreshStillPreview("1", frames, 1);
+    assert.equal(draws.length, 2);
+    assert.equal(draws.at(-1).step, 1);
+});
+
+test("switching a sampler from stills to video restores timed-only frame updates", () => {
+    const { context } = setup();
+    let draws = 0;
+    context.getNodeById = () => null;
+    context.setInterval = () => 1;
+    context.getLatentPreviewCtx = () => ({ drawImage() { draws++; } });
+    const frames = [{ width: 1024, height: 1024 }];
+    context.beginStillPreview("1", frames);
+    context.refreshStillPreview("1", frames, 0);
+    assert.equal(draws, 1);
+    context.beginLatentPreview("1", frames, 8);
+    context.refreshStillPreview("1", frames, 0);
+    assert.equal(draws, 1);
+});
+
+test("the preview menu offers MOSS TAEF2 and labels image decoders separately from video", () => {
+    const context = vm.createContext({
+        app: { registerExtension() {}, ui: { settings: { getSettingValue() {} } } },
+        URL,
+        el(tag, className, text) { return { tag, text, children: [], append(...items) { this.children.push(...items); } }; },
+    });
+    const source = fs.readFileSync(new URL("../js/latent_preview_menu.js", import.meta.url), "utf8")
+        .replace(/^import .*;\r?\n/gm, "")
+        .replaceAll("import.meta.url", "\"http://localhost/latent_preview_menu.js\"");
+    vm.runInContext(source, context);
+    context.groupedSelect = () => ({ addEventListener() {} });
+    context.labeledRow = (label) => ({ label });
+    context.audioSelect = () => ({});
+    const blocks = vm.runInContext("MODELS.map(model => modelBlock(model, {preview: []}))", context);
+    assert.deepEqual(Array.from(blocks, (block) => block.children[1].label), ["Video", "Video", "Image", "Image"]);
+    assert.equal(blocks[3].children[0].text, "MOSS Image");
+    assert.equal(vm.runInContext("MODELS[3].fallback", context), "taef2.safetensors");
+});
+
 test("switching a still preview to an audio/video clip restores sound and playback", () => {
     const { context } = setup();
     const classes = new Set(["still", "sound", "audio-only"]);
@@ -58,6 +135,39 @@ test("switching a still preview to an audio/video clip restores sound and playba
     assert.equal(mute.title, "Unmute");
 });
 
+test("a new run keeps the mute switch where it was left", () => {
+    const { context } = setup();
+    const classes = new Set();
+    const wrap = { classList: {
+        add(...names) { for (const name of names) classes.add(name); },
+        remove(...names) { for (const name of names) classes.delete(name); },
+        contains(name) { return classes.has(name); },
+        toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
+    } };
+    const video = {
+        style: {}, dataset: {}, currentTime: 0, videoWidth: 64, videoHeight: 64,
+        setAttribute() {}, removeAttribute() {},
+        play() { this.played = true; return Promise.resolve(); },
+        pause() { this.paused = true; },
+        load() {},
+    };
+    const mute = { parentElement: wrap, dataset: {}, classList: { remove() {} } };
+    const widget = {
+        name: "pmlatentpreview",
+        _fb: { wrap, video, mute, canvas: { style: {} } },
+    };
+    const node = { widgets: [widget] };
+    context.getNodeById = () => node;
+    context.soundId = () => "1";
+    context.fitHeight = () => {};
+    context.setPreviewMuted(false);
+    context.resetLatentPreviews();
+    context.showPreviewClip("1", "/view?filename=preview.mp4");
+    video.onloadedmetadata();
+    assert.equal(video.muted, false);
+    assert.equal(mute.title, "Mute");
+});
+
 test("Krea2 settings enable injection and pass the default filename choice", async () => {
     const { app, extension } = setup();
     assert.equal(extension.settings.find(setting => setting.id === "FBnodes.InjectKrea2File").type, "hidden");
@@ -66,6 +176,8 @@ test("Krea2 settings enable injection and pass the default filename choice", asy
     const { workflow } = await app.graphToPrompt();
     assert.equal(workflow.extra.FB_inject_krea2, true);
     assert.equal(workflow.extra.FB_inject_krea2_file, "");
+    assert.equal(workflow.extra.FB_inject_moss, true);
+    assert.equal(workflow.extra.FB_inject_moss_file, "");
     assert.equal(workflow.extra.FB_preview_fps, 8);
     assert.equal(workflow.extra.FB_preview_audio_vae, "");
     assert.equal(workflow.extra.FB_preview_ltx_audio_vae, "");
@@ -87,9 +199,22 @@ test("Krea2 settings enable injection and pass the default filename choice", asy
         "FBnodes.InjectLtxFile",
         "FBnodes.InjectKrea2",
         "FBnodes.InjectKrea2File",
+        "FBnodes.InjectMoss",
+        "FBnodes.InjectMossFile",
     ]) {
         assert.equal(extension.settings.find((setting) => setting.id === id).type, "hidden");
     }
+});
+
+test("MOSS Image custom filename and disabled toggle survive prompt serialization", async () => {
+    const { app, extension } = setup({
+        "FBnodes.InjectMoss": false,
+        "FBnodes.InjectMossFile": "custom/taef2_decoder.pth",
+    });
+    await extension.setup();
+    const { workflow } = await app.graphToPrompt();
+    assert.equal(workflow.extra.FB_inject_moss, false);
+    assert.equal(workflow.extra.FB_inject_moss_file, "custom/taef2_decoder.pth");
 });
 
 test("Krea2 custom filename and disabled toggle survive prompt serialization", async () => {

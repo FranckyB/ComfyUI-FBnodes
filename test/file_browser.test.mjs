@@ -139,7 +139,7 @@ register(`data:text/javascript,${encodeURIComponent(`
 const { createFileBrowserModal } = await import("../js/file_browser.js");
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
-async function open({ multi = true, view = "grid", listing, saveDestination } = {}) {
+async function open({ multi = true, view = "grid", listing, saveDestination, navKind } = {}) {
     const window = globalThis.window = new Element();
     const document = globalThis.document = new Element();
     document.parent = window;
@@ -158,6 +158,7 @@ async function open({ multi = true, view = "grid", listing, saveDestination } = 
     const picked = [];
     createFileBrowserModal("", (...args) => picked.push(args), "input", {
         initialPath: "/files", custom: null, multiSelect: multi,
+        navKind,
         onMultiSelect: (items) => picked.push(items),
         saveDestination,
     });
@@ -174,6 +175,19 @@ async function open({ multi = true, view = "grid", listing, saveDestination } = 
 }
 
 for (const view of ["grid", "icon", "list"]) {
+    test(`${view}: LoRA double-click submits the clicked file and existing picks once`, async () => {
+        const ui = await open({ view, navKind: "lora" });
+        ui.click(ui.files()[2]);
+        ui.click(ui.files()[0]);
+        ui.click(ui.files()[0], { detail: 2 });
+        assert.deepEqual(ui.selected(), ["c.pt"]);
+        ui.files()[0].emit("dblclick", { detail: 2 });
+        assert.equal(ui.picked.length, 1);
+        assert.deepEqual(ui.picked[0].map((item) => item.value), ["/files/c.pt", "/files/a.pt"]);
+        assert.equal(harness.modal.closed, true);
+        await settle();
+    });
+
     test(`${view}: forward/reverse ranges preserve outside picks and anchor`, async () => {
         const ui = await open({ view });
         ui.click(ui.files()[3]);
@@ -189,6 +203,28 @@ for (const view of ["grid", "icon", "list"]) {
         await ui.close();
     });
 }
+
+test("LoRA double-click loads an otherwise unselected file", async () => {
+    const ui = await open({ navKind: "lora" });
+    ui.click(ui.files()[0]);
+    ui.click(ui.files()[0], { detail: 2 });
+    assert.deepEqual(ui.selected(), []);
+    ui.files()[0].emit("dblclick", { detail: 2 });
+    assert.equal(ui.picked.length, 1);
+    assert.deepEqual(ui.picked[0].map((item) => item.value), ["/files/a.pt"]);
+    assert.equal(harness.modal.closed, true);
+    await settle();
+});
+
+test("media multi-select double-click does not submit", async () => {
+    const ui = await open();
+    ui.click(ui.files()[0]);
+    ui.click(ui.files()[0], { detail: 2 });
+    ui.files()[0].emit("dblclick", { detail: 2 });
+    assert.deepEqual(ui.picked, []);
+    assert.notEqual(harness.modal.closed, true);
+    await ui.close();
+});
 
 test("painting selects/deselects once, including pointer hit-testing and click suppression", async () => {
     const ui = await open();

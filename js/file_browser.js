@@ -19,6 +19,7 @@
  *     multiSelect, onMultiSelect([{ value, meta }])
  *                                      Shift-click adds a visible range; drag paints
  *                                      selection (or deselection from a picked file)
+ *                                      LoRA double-click adds the file and submits the selection
  *     saveDestination                  { filename, extension, onSelect(path, meta) }:
  *                                      choose a folder/name, without writing a file
  *     places                           quick folders instead of Input / Output:
@@ -935,6 +936,14 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
             if (item.entry.type === "audio" && !multi && !saving) toggleAudio(item);
             else openItem(item);
         });
+        if (multi && state.kind === "lora") {
+            element.addEventListener("dblclick", (event) => {
+                event.preventDefault();
+                stopPainting();
+                setPicked(item, true);
+                addPicked();
+            });
+        }
         // Audio plays on a click, so a double click is what picks it.
         if (item.entry.type === "audio" && !multi && !saving) {
             element.addEventListener("dblclick", (event) => {

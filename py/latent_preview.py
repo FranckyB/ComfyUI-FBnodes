@@ -9,7 +9,7 @@ import time
 import io
 import struct
 import weakref
-from threading import Thread
+from threading import Thread, Lock
 import functools
 
 import torch
@@ -99,6 +99,8 @@ def frame_picks(count, seconds, model_name, requested):
 #     back to Latent2RGB silently, and WrappedPreviewer swaps in our decoder.
 #   - 'core': core can build it; we set taesd_decoder_name and register the name
 #     in ComfyUI's VIDEO_TAES list.
+#   - 'flux2': a full or decoder-only TAEF2 checkpoint, loaded with core's
+#     DecoderFlux2 to handle packed image latents.
 TAESD_INJECTIONS = {
     'minimax': {
         'label': 'MiniMax H3',
@@ -108,6 +110,9 @@ TAESD_INJECTIONS = {
         'enable_key': 'FB_inject_minimax',
         'file_key': 'FB_inject_minimax_file',
         'url': 'https://huggingface.co/Kijai/MiniMax-H3-TAE/tree/main/vae_approx',
+        'download_url': 'https://huggingface.co/Kijai/MiniMax-H3-TAE/resolve/bcec7bc2b0e0a277bd0d5c028605590de711bfb6/vae_approx/taeh3.safetensors',
+        'download_file': 'taeh3.safetensors',
+        'sha256': 'f0f60fa072089997f817402098c2fd90777cb2660dd79cf5df42fc1e3e08e527',
     },
     'ltx': {
         'label': 'LTX',
@@ -117,6 +122,9 @@ TAESD_INJECTIONS = {
         'enable_key': 'FB_inject_ltx',
         'file_key': 'FB_inject_ltx_file',
         'url': 'https://huggingface.co/Kijai/LTX2.3_comfy/tree/main/vae',
+        'download_url': 'https://huggingface.co/Kijai/LTX2.3_comfy/resolve/6d980fde0d330f2fed6ff8dfdfddb06d88a004e5/vae/taeltx2_3.safetensors',
+        'download_file': 'taeltx2_3.safetensors',
+        'sha256': 'f0773b4e3e57318e6aa4dd4a35e1d16213a5f160fbc0376163f06888bbcbe246',
     },
     'krea2': {
         'label': 'Krea2',
@@ -126,6 +134,21 @@ TAESD_INJECTIONS = {
         'enable_key': 'FB_inject_krea2',
         'file_key': 'FB_inject_krea2_file',
         'url': 'https://huggingface.co/AcademiaSD/TAE-Krea-2/tree/main',
+        'download_url': 'https://huggingface.co/AcademiaSD/TAE-Krea-2/resolve/e0f159a7d258c01a238144f5a479e3f13d78adca/TAE_Krea2_AcademiaSD.safetensors',
+        'download_file': 'TAE_Krea2_AcademiaSD.safetensors',
+        'sha256': 'b8330a7f72bde49641f87afbcb0fcb826e10302db7e20ad02f83b8fad31f6025',
+    },
+    'moss': {
+        'label': 'MOSS Image',
+        'formats': ['MOSSImagePreviewFormat'],
+        'default_file': 'taef2.safetensors',
+        'kind': 'flux2',
+        'enable_key': 'FB_inject_moss',
+        'file_key': 'FB_inject_moss_file',
+        'url': 'https://huggingface.co/madebyollin/taef2',
+        'download_url': 'https://huggingface.co/madebyollin/taef2/resolve/bd244ebfe4398c84fbf312a2f1c868c676b500e3/taef2.safetensors',
+        'download_file': 'taef2.safetensors',
+        'sha256': '701d31c0ecbef3b609fe236e2e3a65ffb17f3a94237acdd771e8ea3194df557a',
     },
 }
 
@@ -150,6 +173,8 @@ _routes_ready = False
 # Settings the top-bar menu posts. A queued prompt's workflow extra is the
 # fallback until the page has posted, and a later post wins on the next step.
 _live_settings = {}
+_download_lock = Lock()
+_download_attempted = set()
 _LIVE_KEYS = ("enabled", "seconds", "max_res", "fps", "audio_vae", "ltx_audio_vae", "preview_video", "preview_audio")
 
 # filename -> weakref of the VAE the workflow loader already built.
@@ -514,8 +539,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         self._injection_file = injection_file
         # Whether TAESD injection is enabled for this model (per-model toggle).
         self._inject_enabled = inject_enabled
-        # Longest side of the picture shown in the node. The decoder runs at the
-        # latent's own size, then the image is scaled down to this.
+        # Video-only limit, applied to both the latent decode and displayed image.
         self.max_res = int(max_res) if max_res else 512
         # How many SECONDS of video to show in the preview. The same leading slice
         # is re-decoded each step so you watch it progressively denoise. Converted
@@ -572,7 +596,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             raise Exception('Unsupported preview type for animated latent previews')
 
     def _load_override_decoder(self, model_name):
-        """Load a custom TAESD decoder for a format core can't build (taeh3/taeltx).
+        """Load the selected model-specific tiny preview decoder.
         Returns the decoder object or None if unavailable/not applicable."""
         # Injection disabled for this model - use core's previewer (Latent2RGB).
         if not self._inject_enabled:
@@ -582,7 +606,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         if not family_key:
             return None
         cfg = TAESD_INJECTIONS[family_key]
-        if cfg.get('kind') != 'custom':
+        if cfg.get('kind') not in ('custom', 'flux2'):
             return None
 
         # Respect the user's chosen ComfyUI preview method. Only inject TAESD when
@@ -599,7 +623,9 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         taesd_name = (self._injection_file or '').strip() or cfg['default_file']
         label = cfg['label']
 
-        decoder = _load_custom_taesd(taesd_name)
+        _ensure_preview_vae(taesd_name, cfg)
+        loader = _load_flux2_taesd if cfg['kind'] == 'flux2' else _load_custom_taesd
+        decoder = loader(taesd_name)
         if decoder is not None:
             print(f"[FBnodes] Using TAESD override '{taesd_name}' for {label} latent previews")
         else:
@@ -679,11 +705,11 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             # preview length or disable TAESD injection / animated previews in Settings.
             with torch.no_grad():
                 x0 = x0.detach().clone()
-                frames = self._process_latent2rgb_batch(x0) if hasattr(self, 'latent_rgb_factors') else None
+                frames = self._process_latent2rgb_batch(x0, limit=video) if hasattr(self, 'latent_rgb_factors') else None
                 audio = self._decode_preview_audio(num_previews / float(num_images)) if hear else None
             if not video:
                 if frames is None:
-                    frames = self._process_taesd_batch(x0)
+                    frames = self._process_taesd_batch(x0, limit=False)
                 if frames:
                     self._emit_stills(frames)
             else:
@@ -1131,6 +1157,32 @@ class _FlatTAEDecoder:
         return torch.stack(frames, dim=0)
 
 
+class _Flux2TAEDecoder(_FlatTAEDecoder):
+    """TAEF2 consumes unpacked 32-channel latents; ComfyUI samples packed 128-channel ones."""
+
+    def __init__(self, sd, device=None, dtype=None):
+        from comfy.taesd.taesd import DecoderFlux2
+
+        if any(key.startswith('decoder.layers.') for key in sd):
+            decoder = {}
+            for key, value in sd.items():
+                if key.startswith('decoder.layers.'):
+                    index, _, suffix = key[len('decoder.layers.'):].partition('.')
+                    decoder[f'{int(index) + 1}.{suffix}'] = value
+            sd = decoder
+        else:
+            first = next(iter(sd)).split('.')[0]
+            if not first.isdigit():
+                prefix = first + '.'
+                sd = {key[len(prefix):]: value for key, value in sd.items() if key.startswith(prefix)}
+        self.device, self.dtype = _vae_device_dtype(device, dtype)
+        self.model = DecoderFlux2()
+        self.model.load_state_dict(sd)
+        self.model = _place_model(self.model, self.device, self.dtype)
+        self.latent_channels = 128
+        self.upscale_ratio = 16
+
+
 class _TAEHVDecoder:
     """Temporal tiny VAE (taehv family, incl. MiniMax H3's taeh3), decode only."""
 
@@ -1213,6 +1265,61 @@ def _preview_vae_path(name):
     return None
 
 
+def _ensure_preview_vae(name, cfg):
+    """Download only a missing, known default, once per process. Custom names stay local."""
+    import hashlib
+    import tempfile
+    import urllib.error
+    import urllib.request
+    import folder_paths
+
+    if name not in (cfg['default_file'], cfg['download_file']):
+        return
+    with _download_lock:
+        if _preview_vae_path(name) or cfg['download_file'] in _download_attempted:
+            return
+        _download_attempted.add(cfg['download_file'])
+        temporary = None
+        try:
+            directory = folder_paths.get_folder_paths('vae_approx')[0]
+            os.makedirs(directory, exist_ok=True)
+            target = os.path.join(directory, cfg['download_file'])
+            if os.path.isfile(target):
+                return
+            print(f"[FBnodes] Downloading {cfg['label']} preview VAE to {target}")
+            digest = hashlib.sha256()
+            with urllib.request.urlopen(cfg['download_url'], timeout=30) as response:
+                with tempfile.NamedTemporaryFile(dir=directory, suffix='.part', delete=False) as output:
+                    temporary = output.name
+                    while chunk := response.read(1024 * 1024):
+                        output.write(chunk)
+                        digest.update(chunk)
+            if digest.hexdigest() != cfg['sha256']:
+                raise ValueError("preview VAE checksum mismatch")
+            os.replace(temporary, target)
+            temporary = None
+            print(f"[FBnodes] Downloaded {cfg['label']} preview VAE")
+        except (OSError, ValueError, urllib.error.URLError) as error:
+            print(f"[FBnodes] Could not download {cfg['label']} preview VAE: {error}. "
+                  f"Standard preview will be used. Install it manually from {cfg['url']} "
+                  "or restart ComfyUI to retry.")
+        finally:
+            if temporary is not None:
+                os.unlink(temporary)
+
+
+def _load_flux2_taesd(name):
+    try:
+        path = _preview_vae_path(name)
+        if path is None:
+            return None
+        import comfy.utils
+        return _Flux2TAEDecoder(comfy.utils.load_torch_file(path, safe_load=True))
+    except Exception as error:
+        print(f"[FBnodes] Failed to load TAEF2 override '{name}': {error}")
+        return None
+
+
 def _load_custom_taesd(taesd_name):
     """
     Load a TAESD variant that ComfyUI core can't build (e.g. taeh3 for MiniMax H3)
@@ -1269,9 +1376,8 @@ def inject_taesd_overrides():
                 # Only patch if the TAESD model file is actually present
                 if _preview_vae_path(taesd_name) is None:
                     print(f"[FBnodes] {label} latent preview: '{taesd_name}' not found in models/vae_approx or models/vae.")
-                    print(f"[FBnodes] Download it from: {cfg['url']}")
-                    print(f"[FBnodes] {label} will use the standard (Latent2RGB) preview. "
-                          f"Pick a file from the latent preview menu.")
+                    print(f"[FBnodes] The default will download on first use with FBnodes injection enabled. "
+                          f"Offline installation: {cfg['url']}")
                     break
 
                 if kind == 'core':
@@ -1352,21 +1458,17 @@ class _FrameTaesdPreviewer:
         return getattr(self._previewer, name)
 
 
-def _register_krea2_preview_format():
-    """Distinguish Krea2 previews without changing the shared Wan latent format."""
+def _register_image_preview_formats():
+    """Give image models independent preview choices without changing shared latent formats."""
     import comfy.supported_models
 
-    model_class = getattr(comfy.supported_models, 'Krea2', None)
-    if model_class is None:
-        return
-    base_format = model_class.latent_format
-    if base_format.__name__ == 'Krea2PreviewFormat':
-        return
-
-    class Krea2PreviewFormat(base_format):
-        pass
-
-    model_class.latent_format = Krea2PreviewFormat
+    for model_name, format_name in (('Krea2', 'Krea2PreviewFormat'), ('MOSSImage', 'MOSSImagePreviewFormat')):
+        model_class = getattr(comfy.supported_models, model_name, None)
+        if model_class is None:
+            continue
+        base_format = model_class.latent_format
+        if base_format.__name__ != format_name:
+            model_class.latent_format = type(format_name, (base_format,), {})
 
 
 def _install_vae_memory():
@@ -1471,7 +1573,7 @@ def install_latent_preview_hook():
         import server
         serv = server.PromptServer.instance
 
-        _register_krea2_preview_format()
+        _register_image_preview_formats()
 
         # Store original function
         _original_get_previewer = _latent_preview_module.get_previewer

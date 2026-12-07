@@ -2,6 +2,20 @@
 
 A grab bag of handy ComfyUI nodes I built for my own workflows and figured someone else might enjoy too. Video saving, universal switches, LoRA helpers, animated latent previews, Crop tool and whatever else I end up needing next.
 
+## UI update
+
+**1.6.0** brings a new look, shared with Prompt Manager and H3 RefMod Picker. Same colours, same buttons, same file browser, so the three add-ons finally feel like one set, on the classic canvas and in Nodes 2.0. Load Image+ changed the most: crop, pad, rotate and scale right on the node. Your old workflows still open. This is a big change, so if something feels off, it will get fixed.
+
+What moved, node by node: [docs/README.md](docs/README.md).
+
+## Canvas Tweaks
+
+Choose **Theme > FBnodes (Square)** in ComfyUI's menu for the FBnodes colors and square Classic nodes. The theme is registered automatically but is never selected automatically. Combine it with **FBnodes-style controls** below for matching control shapes.
+
+The top menu **FBnodes > Canvas Tweaks > Fix node selection outline** places Classic canvas selection, running-node and error outlines inside the node edge instead of around it, so they do not spill onto neighboring nodes. Running and execution-error outlines are 2 canvas pixels wide, validation-error outlines 5, and selection outlines 1. It applies to all nodes, is off by default, and can be toggled back off from the same menu. The choice is saved with your ComfyUI user settings. Nodes 2.0 is unchanged.
+
+Two other independent, off-by-default choices are **FBnodes-style controls**, which changes the shape of Classic's built-in controls and multiline text areas without changing their colors or interactions, and **FBnodes colors for new nodes**, which assigns FB Blue when creating an uncolored node. Existing nodes and loaded workflows are unchanged; nodes with explicit or node-class colors keep them. New-node colors are saved in the workflow and can be changed through ComfyUI's color menu. Custom-drawn widgets keep their own appearance. Turning off the color option affects only subsequently created nodes.
+
 ## Nodes
 
 ### Save Video+
@@ -230,6 +244,7 @@ Apply a LORA_STACK (list of LoRA tuples) to a model and optional CLIP. Works wit
 Build a reorderable, toggleable list of LoRAs for quick testing workflows.
 
 - Browse folders and add `.safetensors` files from disk
+- Double-click a LoRA in the browser to add it and any other selected LoRAs immediately, without pressing the add button
 - Shift-click in the browser to select a visible range; click and drag across files to select them (or deselect them when starting on a selected file)
 - Enable/disable individual LoRAs and drag to reorder
 - Outputs enabled entries as newline-separated full paths
@@ -240,11 +255,16 @@ Combine the enabled entries from **LoRA List+** into one in-memory LoRA, optiona
 
 - Connect `LoRA List+ (loras)` -> `Merge LoRA+ (loras)` -> `Apply LoRA+ (lora_stack)` or `Apply LTX LoRA+ (lora_stack)` -> your generation workflow. No MODEL or CLIP input is needed on the merge node.
 - The first run merges immediately and displays one weight scrub per LoRA. Defaults are equal shares: two LoRAs get `0.5` each, four get `0.25` each.
-- Weights range from `-1` to `1`; `0` excludes a file and negative weights subtract its contribution. Edited weights stay with their file paths across list changes. Unedited/new entries use `1 / list count`; manual edits are not renormalized.
+- Weights range from `-1` to `2`; values above `1` strengthen a LoRA, `0` excludes it, and negative values subtract its contribution. Edited weights stay with their file paths across list changes. Unedited/new entries use `1 / list count`; manual edits are not renormalized.
+- Turn on **EMA merge** to merge at least two checkpoints of the same training run instead of using per-LoRA weights. It applies Musubi-Trainer's post-hoc EMA directly to corresponding tensors in memory. Choose **sigma_rel** (power-function EMA, default `0.2`), **beta** (constant decay, default `0.9`), or **beta + beta2** (linear decay interpolation, defaults `0.9` to `0.95`). `sigma_rel` is limited to `0.0001–0.288675`; beta values are `0–1`. Preview and optional saving work the same way as for a weighted merge.
+- Choose an EMA mode (**sigma**, **beta**, or **interp.** for beta to beta2) and select any number of **Smooth**, **Anti-overfit**, and **Balanced** presets. Each selected preset produces a separate in-memory LoRA in selection order, so downstream nodes process one generation per preset. The most recently selected preset controls the displayed, locked sliders; deselect all to edit them manually. When saving with presets selected, one file per preset is written as `name_Smooth.safetensors`, `name_Anti-overfit.safetensors`, etc.; without presets, the chosen filename is used unchanged. Existing files still require **Allow overwrite**. If a batch write fails after another file was written, that file remains on disk.
+- The output uses ComfyUI's list mapping, not a single image tensor batch: a sampler with batch size 1 produces one image per preset. Larger image batches or other list inputs can produce more images; downstream list-aware nodes may handle lists differently.
+- Preset values (sigma_rel; beta; beta + beta2) are **Smooth** `0.25; 0.95; 0.95, 0.98`, **Anti-overfit** `0.15; 0.80; 0.80, 0.90`, and **Balanced** `0.20; 0.90; 0.90, 0.95`. The beta and sigma_rel values follow Musubi's recommended starting points; the interpolated pairs are trainer presets. Disconnect linked EMA controls before changing presets.
+- EMA sorts by file modification time, oldest first; the order in LoRA List+ does not determine the merge order. Times must be distinct; if every filename contains a `step` number, those numbers must increase in that order. Copying files can change timestamps, so verify their order before merging. Duplicate files, mismatched tensor keys/shapes or alpha values, nonfinite tensors and conflicting step order are errors. Non-floating tensors retain their first-checkpoint values, as in Musubi. When saved, the file metadata records the actual merge order.
 - **Save** is off by default: no temporary LoRA file is needed for testing. **Save location...** opens the shared browser to choose a folder and type a filename; it only chooses the destination.
-- With **Save** on, executing the node writes `.safetensors` even without an output connected. Choose bf16, fp16 (default) or fp32; **Allow overwrite** is off by default. Source LoRAs are never overwritten. The selected destination is shown in a read-only text box.
-- Uses exact weighted rank concatenation, including alpha/rank scaling, rather than averaging factors independently. The merged rank/file size grows with the sum of source ranks. In-memory weights stay float32; reduced save precision can introduce rounding.
-- Supports standard paired LoRA factors, including common Kohya, Diffusers and PEFT naming forms and compatible convolution factors. Use LoRAs targeting the same base model with consistent module names. DoRA, LoHa, LoKr, mid/Tucker factors, reshape/control adapters and other unsupported keys fail explicitly rather than being silently dropped.
+- With **Save** on, executing the node writes `.safetensors` even without an output connected. Choose bf16, fp16 or fp32 (default); **Allow overwrite** is off by default. Source LoRAs are never overwritten. The selected destination is shown in a read-only text box.
+- The default weighted mode uses exact weighted rank concatenation, including alpha/rank scaling, rather than averaging factors independently. Its merged rank/file size grows with the sum of source ranks. EMA instead averages individual checkpoint factors and does not increase rank; its result is not equivalent to a weighted sum of LoRA deltas. In-memory floating-point weights stay float32; reduced save precision can introduce rounding.
+- Weighted mode supports standard paired LoRA factors, including common Kohya, Diffusers and PEFT naming forms and compatible convolution factors. Use LoRAs targeting the same base model with consistent module names. DoRA, LoHa, LoKr, mid/Tucker factors, reshape/control adapters and other unsupported keys fail explicitly rather than being silently dropped. EMA requires identical raw checkpoint keys and relies on the Apply node's ComfyUI loader to support the resulting adapter format.
 - The direct in-memory output is supported by FBnodes' Apply nodes. Third-party loaders that require a filename must use the saved file instead.
 
 ### Show as Text
@@ -305,22 +325,29 @@ Provides animated video previews during KSampler execution for video models (Wan
 
 The preview shows a configurable leading slice of the video, re-decoded every sampling step so you watch that segment progressively sharpen as denoising progresses.
 
+The preview menu's seconds, resolution and frame-rate limits apply **only to video**. Image models (including Krea2 and MOSS Image) decode at the full latent size on every sampling step, without frame-rate throttling or dropping images from the batch. Image batches cycle independently of the video frame-rate setting.
+
 Enable in ComfyUI Settings: **FBnodes > Video Sampling > Animated Latent Preview**
 
 Audio/video sampler callbacks keep their own preview state, including when multiple samplers are prepared before execution. Switching from a still preview to a sound clip restores video playback and the speaker control. Audio previews require selecting an audio VAE in the preview menu and loading that VAE in the workflow. If that VAE is not available on the first step, the preview retries on later steps instead of disabling audio for the entire sampler.
 
-### True-color preview injection (MiniMax / LTX / Krea2)
+### True-color preview injection (MiniMax / LTX / Krea2 / MOSS Image)
 ComfyUI's latent previewer doesn't have a TAESD decoder mapped for some models, so they fall back to the lower-quality Latent2RGB approximation. FBnodes injects TAESD support for those models so they show true-color previews. You can toggle each model's injection or set a custom TAESD filename in ComfyUI Settings: **FBnodes > Preview Injection**
 
-Download the TAESD file for each model you use and place it in `ComfyUI/models/vae_approx/`:
+Missing default preview VAEs download automatically into the first configured `vae_approx` folder when that model's preview is first used with injection enabled and ComfyUI's **TAESD** or **Auto** preview method. Existing files in `vae_approx` or `vae` are reused; custom filenames are never downloaded or replaced. Downloads use pinned model revisions, verify SHA-256 checksums, and publish the file only after completion. The first preview may pause briefly while downloading.
+
+For offline installation, download the file for each model you use and place it in `ComfyUI/models/vae_approx/`:
 
 - **MiniMax H3** — [taeh3.safetensors](https://huggingface.co/Kijai/MiniMax-H3-TAE/tree/main/vae_approx)
 - **LTX** — [taeltx2_3.safetensors](https://huggingface.co/Kijai/LTX2.3_comfy/tree/main/vae)
 - **Krea2** — [TAE_Krea2_AcademiaSD.safetensors](https://huggingface.co/AcademiaSD/TAE-Krea-2)
+- **MOSS Image** — [taef2.safetensors](https://huggingface.co/madebyollin/taef2), the FLUX.2-compatible tiny autoencoder. MOSS uses FLUX.2's packed latent format; its preview injection leaves other FLUX.2 models unchanged.
 
-Then refresh ComfyUI. If a file is missing, that model keeps the standard preview and a message with the download link is printed to the console.
+If a download fails, that model keeps the standard preview and the error and manual download link are printed to the console. Install the file manually or restart ComfyUI to retry; failed downloads are not retried on every sampling step.
 
 For Krea2 image previews, enable **Display animated or subgraph previews when sampling** and use ComfyUI's **TAESD** or **Auto** preview method. Under **FBnodes > Preview Injection**, leave **Krea2 TAESD filename** blank for the default, or enter another compatible checkpoint's filename (including any subfolder under `models/vae_approx`). Krea2 injection does not change Wan previews. Restart ComfyUI after installing this extension update.
+
+For MOSS Image, choose **Default (taef2)** in the preview menu, or select a compatible TAEF2 full checkpoint or decoder-only checkpoint. **Off** disables FBnodes' MOSS-specific decoder override while preserving ComfyUI's standard preview method.
 
 ## Installation
 
@@ -342,12 +369,14 @@ GPL-3.0
 ## Changelog
 
 ### version 1.6.0
-- **New look**: The loaders, savers and Video Review are rebuilt as one card each in a shared visual language, in Classic and Nodes 2.0. Older workflows load unchanged
-- **Load Image+ / Video+ / Audio+**: Previous / next file buttons and keys; Trim for video (frame-exact) and audio; full-screen preview that steps through the folder; frame-exact video frames in Load Image+
+- **New look**: Shared with Prompt Manager and H3 RefMod Picker, on the classic canvas and in Nodes 2.0. Your old workflows still open. The full list is in [docs/README.md](docs/README.md)
+- **Load Image+**: Crop, pad, rotate, scale and flip on the node, with mask painting and a full-screen preview that steps through the folder
+- **Load Image+ / Video+ / Audio+**: Previous / next file buttons and keys; Trim for video (frame-exact) and audio; frame-exact video frames in Load Image+
 - **Save Image+**: Review before saving, Compare wipe and grid, date and time filename tokens
 - **Save Video+**: Encoding auto keeps Create Video's settings; previews already playable videos without encoding
 - **Video Review** (was LTX Review): full-screen review with a pausable timer; outputs the review clip as `video` (review_path removed)
 - **Outpainting**: Pad in Load Image+, and Outpaint H3 Prepare / H3 Anchor Latent / Stitch for MiniMax H3 Image (Stitch also with Qwen Image 2.1)
+- **Merge LoRA+**: Combines the enabled entries from LoRA List+ into one LoRA, in memory or saved as `.safetensors`
 - **If/Else Switch+** (was Switch Any Bool); **Replace with …+** on the right-click menu of core Load / Save Image and Video nodes
 - **Legacy**: Load LTX Latent File (use Load Latent File), LTX Review Preview (use Save Video+)
 - **Fixes**: Get Video Components+ follows a trimmed video and re-runs when an output is linked

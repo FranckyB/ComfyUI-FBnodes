@@ -17,7 +17,8 @@ let previewImagesDict = {};
 let animateIntervals = {};
 
 // Play/pause is one switch for every preview on screen. Video Review pauses it
-// while its own player is up. A new run starts playing, and muted.
+// while its own player is up. A new run starts playing. Sound starts muted
+// when the page loads, then stays where it was left, on the preview in front of you.
 let playbackPaused = false;
 let previewMuted = true;
 // Which preview node is allowed to make sound. The outermost one until a mute button is clicked.
@@ -295,7 +296,48 @@ function outerPreviewId() {
 }
 
 function soundId() {
-    return audibleId || outerPreviewId();
+    // The node the user unmuted stays the one that plays, including on the next
+    // run. Otherwise the preview on screen plays: this sampler, not an older
+    // node that happens to sit higher in the list.
+    const listed = (id) => {
+        for (const candidate of latentPreviewNodes) {
+            if (String(candidate) === String(id)) return candidate;
+        }
+        return null;
+    };
+    if (audibleId != null) {
+        const picked = listed(audibleId);
+        if (picked != null && (!samplingId || sameSampler(samplingId, picked))) return picked;
+    }
+    if (samplingId) {
+        const root = String(samplingId).split(":")[0];
+        return listed(root) ?? root;
+    }
+    return outerPreviewId();
+}
+
+function wantsSound(id) {
+    return !previewMuted && String(id) === String(soundId());
+}
+
+// Unmuted playback is often rejected unless it starts from a click. Play
+// however the switch is set, and if the browser blocks that, start quiet and
+// open the sound once the picture is moving.
+function playPreview(video, id) {
+    if (playbackPaused) {
+        video.pause();
+        return;
+    }
+    applyVideoSound(video, !wantsSound(id));
+    const attempt = video.play?.();
+    if (!attempt?.then) return;
+    attempt.then(() => {
+        applyVideoSound(video, !wantsSound(id));
+    }).catch(() => {
+        if (!wantsSound(id)) return;
+        applyVideoSound(video, true);
+        video.play?.()?.then(() => applyVideoSound(video, !wantsSound(id)))?.catch(() => {});
+    });
 }
 
 function applyVideoSound(video, muted) {
@@ -310,7 +352,6 @@ function applyVideoSound(video, muted) {
 }
 
 function paintTransport() {
-    const hear = soundId();
     for (const id of latentPreviewNodes) {
         const box = previewBox(id);
         if (!box) continue;
@@ -320,10 +361,11 @@ function paintTransport() {
             continue;
         }
         box.wrap.classList.toggle("paused", playbackPaused);
-        if (audible) applyVideoSound(box.video, previewMuted || String(id) !== String(hear));
-        const icon = previewMuted ? MUTED_ICON : SOUND_ICON;
-        const label = previewMuted ? "Unmute" : "Mute";
-        box.mute.dataset.muted = previewMuted ? "1" : "0";
+        const silenced = !audible || !wantsSound(id);
+        if (audible) applyVideoSound(box.video, silenced);
+        const icon = silenced ? MUTED_ICON : SOUND_ICON;
+        const label = silenced ? "Unmute" : "Mute";
+        box.mute.dataset.muted = silenced ? "1" : "0";
         box.mute.title = label;
         box.mute.classList.remove("as-pause");
         box.mute.innerHTML = icon;
@@ -331,9 +373,8 @@ function paintTransport() {
             box.ear.innerHTML = icon;
             box.ear.title = label;
         }
-        if (box.video.style.display !== "none") {
-            if (playbackPaused) box.video.pause();
-            else if (box.video.src && box.video.dataset.holding !== "1") box.video.play().catch(() => {});
+        if (box.video.style.display !== "none" && box.video.src && box.video.dataset.holding !== "1") {
+            playPreview(box.video, id);
         }
     }
 }
@@ -498,6 +539,7 @@ function getLatentPreviewCtx(id, width, height) {
 function showPreviewClip(id, url, picture = true) {
     const node = getNodeById(id);
     if (!node) return;
+    stillPreviews.delete(id);
     latentPreviewNodes.add(id);
     const widget = ensurePreviewBox(node);
     const { wrap, canvas, video, mute } = widget._fb;
@@ -522,7 +564,7 @@ function showPreviewClip(id, url, picture = true) {
         canvas.style.display = "none";
         video.style.display = "block";
     }
-    const keepSound = () => applyVideoSound(video, previewMuted || String(id) !== String(soundId()));
+    const keepSound = () => applyVideoSound(video, !wantsSound(id));
     video.onplay = () => {
         keepSound();
         if (playbackPaused) video.pause();
@@ -545,7 +587,7 @@ function showPreviewClip(id, url, picture = true) {
         }
         const play = () => {
             video.dataset.holding = "";
-            if (!playbackPaused) video.play().catch(() => {});
+            playPreview(video, id);
         };
         const duration = video.duration;
         const known = Number.isFinite(duration) && duration > 0 && duration !== Infinity;
@@ -613,6 +655,8 @@ function beginStillPreview(id, frames) {
     latentPreviewNodes.add(id);
     stillPreviews.add(id);
     if (animateIntervals[id]) clearInterval(animateIntervals[id]);
+    delete animateIntervals[id];
+    playIndex[id] = 0;
     const node = getNodeById(id);
     if (node) {
         node.progress = 0;
@@ -621,6 +665,7 @@ function beginStillPreview(id, frames) {
         widget._fb.wrap.classList.remove("paused", "sound", "audio-only");
         placeMute(widget._fb, false);
     }
+    if (frames.length <= 1) return;
     let index = 0;
     animateIntervals[id] = setInterval(() => {
         const currentNode = getNodeById(id);
@@ -649,18 +694,33 @@ function beginStillPreview(id, frames) {
             }
         }
         if (frame) {
-            const ctx = getLatentPreviewCtx(id, frame.width, frame.height);
-            ctx?.drawImage?.(frame, 0, 0);
+            drawStillFrame(id, frame, index);
         }
         index = (index + 1) % count;
     }, STILL_FRAME_MS);
 }
 
+function drawStillFrame(id, frame, index) {
+    const ctx = getLatentPreviewCtx(id, frame.width, frame.height);
+    ctx?.drawImage?.(frame, 0, 0);
+    playIndex[id] = index;
+}
+
+function refreshStillPreview(id, frames, index) {
+    if (playbackPaused) return;
+    const parts = String(id).split(":");
+    for (let i = 1; i <= parts.length; i++) {
+        const nodeId = parts.slice(0, i).join(":");
+        if (!stillPreviews.has(nodeId)) continue;
+        if (index === playIndex[nodeId] || !frames[playIndex[nodeId]]) {
+            drawStillFrame(nodeId, frames[index], index);
+        }
+    }
+}
+
 function resetLatentPreviews() {
     playbackPaused = false;
-    previewMuted = true;
     samplingId = null;
-    audibleId = null;
     for (const id of latentPreviewNodes) {
         const box = previewBox(id);
         box?.wrap.classList.remove("still", "sound", "audio-only");
@@ -692,6 +752,7 @@ function resetLatentPreviews() {
  */
 function beginLatentPreview(id, previewImages, rate) {
     latentPreviewNodes.add(id);
+    stillPreviews.delete(id);
 
     if (animateIntervals[id]) {
         clearInterval(animateIntervals[id]);
@@ -816,6 +877,18 @@ app.registerExtension({
             defaultValue: true,
         },
         {
+            id: "FBnodes.InjectMossFile",
+            name: "MOSS Image TAEF2 filename",
+            type: "hidden",
+            defaultValue: "",
+        },
+        {
+            id: "FBnodes.InjectMoss",
+            name: "Enable MOSS Image latent preview injection",
+            type: "hidden",
+            defaultValue: true,
+        },
+        {
             id: "FBnodes.InjectLtxFile",
             name: "LTX TAESD filename",
             type: "hidden",
@@ -931,6 +1004,8 @@ app.registerExtension({
                 res.workflow.extra['FB_inject_ltx_file'] = app.ui.settings.getSettingValue("FBnodes.InjectLtxFile");
                 res.workflow.extra['FB_inject_krea2'] = app.ui.settings.getSettingValue("FBnodes.InjectKrea2");
                 res.workflow.extra['FB_inject_krea2_file'] = app.ui.settings.getSettingValue("FBnodes.InjectKrea2File");
+                res.workflow.extra['FB_inject_moss'] = app.ui.settings.getSettingValue("FBnodes.InjectMoss");
+                res.workflow.extra['FB_inject_moss_file'] = app.ui.settings.getSettingValue("FBnodes.InjectMossFile");
                 res.workflow.extra['FB_preview_max_res'] = app.ui.settings.getSettingValue("FBnodes.PreviewMaxRes");
                 res.workflow.extra['FB_preview_fps'] = app.ui.settings.getSettingValue("FBnodes.PreviewFps");
                 res.workflow.extra['FB_preview_audio_vae'] = app.ui.settings.getSettingValue("FBnodes.PreviewAudioVae") || "";
@@ -1040,6 +1115,7 @@ app.registerExtension({
             if (slot) {
                 slot[index]?.close?.();
                 slot[index] = bitmap;
+                refreshStillPreview(id, slot, index);
             } else {
                 bitmap.close?.();
             }
