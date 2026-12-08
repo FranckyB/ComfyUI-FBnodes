@@ -325,6 +325,8 @@ Provides animated video previews during KSampler execution for video models (Wan
 
 The preview shows a configurable leading slice of the video, re-decoded every sampling step so you watch that segment progressively sharpen as denoising progresses.
 
+Seconds are capped at the available clip length. MiniMax uses its native 17-frame/5-latent timing grid, and playback preserves the selected duration even if a tiny VAE produces fewer frames. Changes to seconds or frame rate take effect on the next sampling step.
+
 The preview menu's seconds, resolution and frame-rate limits apply **only to video**. Image models (including Krea2 and MOSS Image) decode at the full latent size on every sampling step, without frame-rate throttling or dropping images from the batch. Image batches cycle independently of the video frame-rate setting.
 
 Enable in ComfyUI Settings: **FBnodes > Video Sampling > Animated Latent Preview**

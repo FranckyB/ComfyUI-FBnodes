@@ -5,6 +5,7 @@ from contextlib import nullcontext
 import functools
 import hashlib
 import io
+import math
 import os
 from pathlib import Path
 import sys
@@ -26,7 +27,7 @@ class LatentPreviewTests(unittest.TestCase):
                  'slice_audio_latent', 'review_wants_clip', '_preview_vae_path',
                  '_nested_audio', 'hook',
                  'playback_rate', 'preview_is_video', 'channel_on', 'review_clip_due', '_LIVE_KEYS',
-                 'preview_rates', 'round_preview_fps', 'frame_picks', '_even_picks',
+                 'preview_rates', 'round_preview_fps', 'frame_picks', '_even_picks', 'preview_window',
                  '_vhs_safe_previewer', '_FrameTaesd', '_FrameTaesdPreviewer',
                  '_ensure_preview_vae', '_FlatTAEDecoder', '_Flux2TAEDecoder'}
         selected = [node for node in tree.body if
@@ -34,7 +35,7 @@ class LatentPreviewTests(unittest.TestCase):
                     or isinstance(node, ast.Assign) and any(
                         isinstance(target, ast.Name) and target.id in names
                         for target in node.targets)]
-        self.env = {'_latent_preview_module': SimpleNamespace(LatentPreviewer=object)}
+        self.env = {'_latent_preview_module': SimpleNamespace(LatentPreviewer=object), 'math': math}
         exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), self.env)
         self.comfy = ModuleType('comfy')
         self.supported_models = ModuleType('comfy.supported_models')
@@ -171,7 +172,6 @@ class LatentPreviewTests(unittest.TestCase):
                     owner._play_audio = True
                     owner._review_use = False
                     owner._review_needs = False
-                    owner.max_frames_per_step = 1
                     owner.max_res = 128
                     owner._process_taesd_batch = Mock(return_value=['full-size'] * 3)
                     owner._process_latent2rgb_batch = Mock(return_value=['full-size'] * 3)
@@ -201,7 +201,7 @@ class LatentPreviewTests(unittest.TestCase):
         owner._play_audio = False
         owner._review_use = False
         owner._review_needs = False
-        owner.max_frames_per_step = 2
+        owner.max_seconds = 0.5
         owner.rate = 4
         owner._process_taesd_batch = Mock(return_value=(['video'], 4))
         owner._emit_jpegs = Mock()
@@ -216,6 +216,63 @@ class LatentPreviewTests(unittest.TestCase):
         latent.__getitem__.assert_called_once_with(slice(None, 2))
         owner._process_taesd_batch.assert_called_once_with(window, window_seconds=0.5)
         owner._emit_jpegs.assert_called_once_with(['video'], 4)
+
+    def test_minimax_ten_seconds_uses_72_latents_not_60_and_matching_audio(self):
+        owner = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
+        owner.model_name = 'MiniMaxH3AV'
+        owner._apply_live = Mock(return_value=True)
+        owner._show_video = True
+        owner._play_audio = True
+        owner._review_use = False
+        owner._review_needs = False
+        owner.max_seconds = 10
+        owner.rate = 6
+        owner._process_taesd_batch = Mock(return_value=(['video'], 6))
+        owner._decode_preview_audio = Mock(return_value=None)
+        owner._emit_jpegs = Mock()
+        latent = Mock(ndim=4)
+        latent.size.return_value = 107  # 362 decoded frames at 24 fps.
+        window = Mock()
+        window.detach.return_value.clone.return_value = window
+        latent.__getitem__ = Mock(return_value=window)
+        self.env['_note_prompt'] = Mock()
+        self.env['torch'] = SimpleNamespace(no_grad=nullcontext)
+        owner.decode_latent_to_preview_image('JPEG', latent)
+        latent.__getitem__.assert_called_once_with(slice(None, 72))
+        owner._process_taesd_batch.assert_called_once_with(window, window_seconds=10)
+        owner._decode_preview_audio.assert_called_once_with(240 / 362)
+
+    def test_preview_windows_follow_model_time_and_cap_at_clip_length(self):
+        window = self.env['preview_window']
+        for model in ('MiniMaxH3Video', 'MiniMaxH3AV'):
+            for seconds, expected in ((1, 12), (5, 37), (8, 57), (10, 72)):
+                with self.subTest(model=model, seconds=seconds):
+                    count, duration, fraction = window(model, 107, seconds, 6)
+                    self.assertEqual(count, expected)
+                    self.assertEqual(duration, seconds)
+                    self.assertAlmostEqual(fraction, seconds * 24 / 362)
+            self.assertEqual(window(model, 37, 10, 6), (37, 124 / 24, 1))
+            self.assertEqual(window(model, 1, 10, 6), (1, 1 / 24, 1))
+        for model in ('Wan21', 'LTXV'):
+            rate = self.env['RATES_TABLE'][model]
+            self.assertEqual(window(model, rate * 15, 10, rate), (rate * 10, 10, 2 / 3))
+            self.assertEqual(window(model, rate * 5, 10, rate), (rate * 5, 5, 1))
+
+    def test_jpeg_timing_is_resent_when_live_duration_or_rate_changes(self):
+        owner = self.previewer
+        owner._suppress_preview = False
+        owner._jpeg_loop = False
+        owner._jpeg_timing = None
+        owner.server = SimpleNamespace(last_node_id="1", send_sync=Mock())
+        owner._send_preview_frame = Mock()
+        owner._emit_jpegs(['frame'] * 30, 6)
+        owner._emit_jpegs(['frame'] * 30, 6)
+        self.assertEqual(owner.server.send_sync.call_count, 1)
+        owner._emit_jpegs(['frame'] * 60, 6)
+        self.assertEqual(owner.server.send_sync.call_args.args[1], {'length': 60, 'rate': 6, 'id': '1'})
+        owner._emit_jpegs(['frame'] * 60, 5.9)
+        self.assertEqual(owner.server.send_sync.call_count, 3)
+        self.assertEqual(owner.server.send_sync.call_args.args[1]['rate'], 5.9)
 
     def test_default_download_is_atomic_checked_and_not_repeated(self):
         self.env.update(os=os, _download_lock=Lock(), _download_attempted=set())
@@ -375,8 +432,19 @@ class LatentPreviewTests(unittest.TestCase):
         self.assertEqual(fps, 6)
         self.assertEqual(len(picks), 30)
         picks, fps = self.env['frame_picks'](90, 5, 'MiniMaxH3AV', 24)
-        self.assertEqual(fps, 24)
+        self.assertEqual(fps, 18)
         self.assertEqual(len(picks), 90)
+
+    def test_decoded_frame_shortfalls_never_shorten_the_requested_duration(self):
+        for model in ('MiniMaxH3AV', 'Wan21', 'LTXV', 'unknown'):
+            for count in (1, 30, 59, 90, 193, 237, 240, 300):
+                for requested in (1, 8, 24):
+                    with self.subTest(model=model, count=count, requested=requested):
+                        picks, fps = self.env['frame_picks'](count, 10, model, requested)
+                        self.assertAlmostEqual(len(picks) / fps, 10)
+                        self.assertEqual(len(picks), len(set(picks)))
+                        self.assertEqual(picks[0], 0)
+                        self.assertLess(picks[-1], count)
 
     def test_playback_rate_matches_the_audio_duration(self):
         from fractions import Fraction

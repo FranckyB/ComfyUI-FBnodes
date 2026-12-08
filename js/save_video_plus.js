@@ -108,17 +108,35 @@ api.addEventListener("execution_start", () => { runsStarted += 1; });
 function setResult(node, payload) {
     const path = first(payload?.saved_video_path);
     if (typeof path !== "string") return false;
+    if (node._fb.lastPayload === payload) return true;
     const preview = first(payload?.images);
     const result = {
         path,
         needsExternal: Boolean(first(payload?.needs_external_player)),
         preview: preview?.filename ? { filename: preview.filename, subfolder: preview.subfolder || "", type: preview.type || "output" } : null,
     };
+    node._fb.lastPayload = payload;
     findWidget(node, LAST_RESULT_WIDGET).value = JSON.stringify(result);
     const fresh = node._fb.runsSeen !== runsStarted;
     node._fb.runsSeen = runsStarted;
     node._fb.show(result, { fresh });
     return true;
+}
+
+// Background tabs can defer media loading, so only time the browser's
+// attempt while the page is visible.
+function visibleTimeout(callback, delay) {
+    let timer;
+    const update = () => {
+        clearTimeout(timer);
+        timer = document.hidden ? undefined : setTimeout(callback, delay);
+    };
+    document.addEventListener("visibilitychange", update);
+    update();
+    return () => {
+        clearTimeout(timer);
+        document.removeEventListener("visibilitychange", update);
+    };
 }
 
 function viewUrl(result) {
@@ -165,17 +183,21 @@ function stagePanel(node) {
     );
     stage.append(empty, tools);
     let media = null;
+    let cancelTimeout = () => {};
+    chainCallback(node, "onRemoved", () => cancelTimeout());
 
     // A still of the saved file (decoded by the backend) for a clip the
     // browser cannot play. A file that is gone (temp is cleared when ComfyUI
     // restarts) says so instead of showing a broken picture.
     const showStill = (result) => {
+        cancelTimeout();
         media?.remove();
         const still = el("img");
         media = still;
         still.draggable = false;
         still.src = api.apiURL(`/fbnodes/video-frame?${new URLSearchParams({ filename: result.path, position: "0" })}`);
         still.addEventListener("load", () => {
+            if (media !== still) return;
             fb.size = [still.naturalWidth, still.naturalHeight];
             fb.card.refresh();
         });
@@ -194,6 +216,7 @@ function stagePanel(node) {
     };
 
     fb.show = (result, { fresh = false } = {}) => {
+        cancelTimeout();
         fb.result = result;
         fb.gone = false;
         fb.size = null;
@@ -217,9 +240,10 @@ function stagePanel(node) {
                 const fail = () => {
                     if (media === video) showStill(result);
                 };
-                const timer = result.needsExternal ? setTimeout(fail, 3000) : 0;
+                cancelTimeout = result.needsExternal ? visibleTimeout(fail, 3000) : () => {};
                 video.addEventListener("loadedmetadata", () => {
-                    clearTimeout(timer);
+                    if (media !== video) return;
+                    cancelTimeout();
                     // Audio decoded but not the picture.
                     if (!video.videoWidth) return fail();
                     fb.size = [video.videoWidth, video.videoHeight];
@@ -227,14 +251,17 @@ function stagePanel(node) {
                     fb.card.refresh();
                 });
                 video.addEventListener("error", () => {
-                    clearTimeout(timer);
+                    if (media !== video) return;
+                    cancelTimeout();
                     fail();
                 });
                 // A new result plays by itself when Autoplay is on; muted if the
                 // browser refuses sound without a click.
                 if (fresh && findWidget(node, "auto_play")?.value !== false) {
                     video.addEventListener("loadeddata", () => {
+                        if (media !== video) return;
                         video.play().catch(() => {
+                            if (media !== video) return;
                             video.muted = true;
                             video.play().catch(() => {});
                         });
@@ -271,9 +298,36 @@ function captionPanel(node) {
 
 // ---------------------------------------------------------------- node
 
-// Results that arrive while the node's workflow is not open are kept here
-// and shown when it is.
-const lastResults = new Map();
+function executionNode(graph, id) {
+    const key = String(id);
+    for (let end = key.indexOf(":"); end !== -1; end = key.indexOf(":", end + 1)) {
+        const host = graph?.getNodeById?.(key.slice(0, end));
+        if (host?.subgraph) {
+            const node = executionNode(host.subgraph, key.slice(end + 1));
+            if (node) return node;
+        }
+    }
+    return graph?.getNodeById?.(key) ?? null;
+}
+
+function routeResult(detail) {
+    if (detail.node == null || detail.output?.saved_video_path === undefined) return;
+    const workflowId = detail.workflow_id;
+    const workflows = app.extensionManager?.workflow?.openWorkflows;
+    const matches = workflowId && Array.isArray(workflows)
+        ? workflows.filter((workflow) => (workflow.activeState?.id ?? workflow.initialState?.id) === workflowId)
+        : [];
+    if (matches.length !== 1) {
+        console.warn("[SaveVideoPlus] Could not identify the workflow for a video result.", { workflowId, node: detail.node });
+        return;
+    }
+    const node = executionNode(matches[0].graph, detail.node);
+    if (node?.type !== NODE_NAME || !node._fb) {
+        console.warn("[SaveVideoPlus] Could not find the save-video node for a video result.", { workflowId, node: detail.node });
+        return;
+    }
+    setResult(node, detail.output);
+}
 
 function setupNode(node) {
     node.properties ??= {};
@@ -329,9 +383,7 @@ function setupNode(node) {
             encoding.value = true;
         }
         hideWidget(findWidget(node, LAST_RESULT_WIDGET));
-        const kept = lastResults.get(String(node.id));
-        if (kept) setResult(node, kept);
-        else fb.show(readResult(node));
+        fb.show(readResult(node));
     });
     queueMicrotask(() => {
         if (!fb.result) fb.show(readResult(node));
@@ -342,10 +394,7 @@ app.registerExtension({
     name: "FBnodes.SaveVideoPlus",
     setup() {
         installExecStart();
-        api.addEventListener("executed", (event) => {
-            const { node, output } = event.detail ?? {};
-            if (node != null && output?.saved_video_path !== undefined) lastResults.set(String(node), output);
-        });
+        api.addEventListener("executed", (event) => routeResult(event.detail ?? {}));
     },
     beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== NODE_NAME) return;

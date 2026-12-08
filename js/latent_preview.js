@@ -744,8 +744,8 @@ function resetLatentPreviews() {
 /**
  * Begin animated latent preview for a node
  *
- * `rate` is the number of latent frames per second of real video
- * (video_fps / temporal_compression, sent by the backend). Advancing one frame
+ * `rate` is the effective decoded preview frame rate sent by the backend.
+ * Advancing one frame
  * every 1000/rate ms therefore plays back in real time. If a frame hasn't been
  * decoded yet we skip it (advance the clock anyway) rather than pausing, so
  * playback speed stays locked to real time instead of stretching into slow-mo.
@@ -770,7 +770,7 @@ function beginLatentPreview(id, previewImages, rate) {
         node.progress = 0;
     }
 
-    const frameDuration = 1000 / Math.max(1, rate);
+    const frameDuration = 1000 / Math.max(0.001, rate);
 
     animateIntervals[id] = setInterval(() => {
         const currentNode = getNodeById(id);
@@ -1062,8 +1062,10 @@ app.registerExtension({
                 for (let i = 1; i <= idParts.length; i++) beginStillPreview(idParts.slice(0, i).join(":"), frames);
                 return;
             }
-            const previewImages = previewImagesDict[detail.id] = [];
+            const previewImages = previewImagesDict[detail.id] ?? [];
+            for (const frame of previewImages.slice(detail.length)) frame?.close?.();
             previewImages.length = detail.length;
+            previewImagesDict[detail.id] = previewImages;
 
             // Handle node ID parts (for subgraphs)
             const idParts = detail.id.split(':');

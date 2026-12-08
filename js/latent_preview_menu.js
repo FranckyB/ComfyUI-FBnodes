@@ -274,7 +274,7 @@ function channelToggles() {
     return row;
 }
 
-const FRAME_RATE_HINT = "Rounded to the closest rate that model can play. MiniMax uses 6, 12, or 24. Wan uses 4, 8, or 16.";
+const FRAME_RATE_HINT = "Targets the closest model rate (MiniMax: 6, 12, 24; Wan: 4, 8, 16). If fewer frames are decoded, playback slows to preserve the selected seconds.";
 
 function infoButton(text) {
     const button = el("button", "info", "i");

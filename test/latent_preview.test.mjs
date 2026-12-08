@@ -22,6 +22,45 @@ function setup(values = {}, vhsActive = false) {
     return { app, extension, context };
 }
 
+test("video loop timing follows live window changes and supports fractional frame rates", async () => {
+    const { app, extension, context } = setup();
+    const listeners = new Map();
+    const intervals = new Map();
+    let nextTimer = 0;
+    let closed = 0;
+    const rootGraph = {};
+    const node = { graph: { rootGraph } };
+    app.canvas = { graph: { rootGraph } };
+    context.api = { addEventListener(name, callback) { listeners.set(name, callback); } };
+    context.window = { addEventListener() {} };
+    context.setInterval = (callback, ms) => {
+        intervals.set(++nextTimer, { callback, ms });
+        return nextTimer;
+    };
+    context.clearInterval = (id) => intervals.delete(id);
+    context.clearLatentPreview = () => {};
+    context.getNodeById = () => node;
+    context.getLatentPreviewCtx = () => ({ drawImage() {} });
+    await extension.init();
+    const receive = (length, rate) => listeners.get("PM_latentpreview")({ detail: { id: "1", length, rate } });
+    receive(60, 6);
+    let frames = vm.runInContext('previewImagesDict["1"]', context);
+    frames.fill({ width: 32, height: 32, close() { closed++; } });
+    assert.equal(intervals.size, 1);
+    assert.equal(frames.length * intervals.values().next().value.ms / 1000, 10);
+    receive(120, 12);
+    assert.equal(vm.runInContext('previewImagesDict["1"]', context), frames);
+    assert.equal(frames.length * intervals.values().next().value.ms / 1000, 10);
+    assert.equal(intervals.size, 1);
+    receive(30, 3);
+    assert.equal(frames.length, 30);
+    assert.equal(closed, 30);
+    assert.equal(frames.length * intervals.values().next().value.ms / 1000, 10);
+    receive(1, 0.1);
+    assert.equal(frames.length * intervals.values().next().value.ms / 1000, 10);
+    assert.equal(intervals.size, 1);
+});
+
 test("single-image updates draw immediately without a frame-rate timer, including subgraphs", () => {
     const { context } = setup({ "FBnodes.PreviewFps": 1 });
     const draws = [];

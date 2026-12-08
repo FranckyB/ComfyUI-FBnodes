@@ -11,11 +11,13 @@ import struct
 import weakref
 from threading import Thread, Lock
 import functools
+import math
 
 import torch
 import torch.nn.functional as F
 
-# Native video frame rate, and how many of those frames one latent frame covers.
+# Native video rate and nominal temporal stride. H3's actual window uses its
+# 17-frame/5-latent grid in preview_window rather than this nominal stride.
 _VIDEO_RATE = {
     'Mochi': (24, 6),
     'LTXV': (24, 8),
@@ -27,7 +29,7 @@ _VIDEO_RATE = {
     'MiniMaxH3Video': (24, 4),
     'MiniMaxH3AV': (24, 4),
 }
-# Latent frames per second.
+# Nominal latent frames per second and lowest target preview rate.
 RATES_TABLE = {name: fps // step for name, (fps, step) in _VIDEO_RATE.items()}
 
 
@@ -63,28 +65,33 @@ def _even_picks(count, want):
     return [int(round(i * last / (want - 1))) for i in range(want)]
 
 
-def frame_picks(count, seconds, model_name, requested):
-    """Indexes for the closest model rate, and that rate.
+def preview_window(model_name, count, seconds, rate):
+    """Leading latent count, playback seconds, and fraction of the full clip's audio."""
+    if model_name in ('MiniMaxH3Video', 'MiniMaxH3AV'):
+        # H3's valid video grid is 17k+5 decoded frames from 5k+2 latents.
+        native = _VIDEO_RATE[model_name][0]
+        available = (1 if count == 1 else max(1, (count - 2) // 5 * 17 + 5)) / native
+        seconds = min(seconds, available)
+        want = 1 if count == 1 else max(0, math.ceil((seconds * native - 5) / 17)) * 5 + 2
+    else:
+        available = count / float(rate)
+        seconds = min(seconds, available)
+        want = max(1, math.ceil(seconds * rate))
+    return min(count, want), seconds, seconds / available
 
-    A full temporal decode can play 12 or 24. One frame per latent stays at the
-    slow rate. A little trim from the tiny VAE still plays at the higher rate.
-    """
+
+def frame_picks(count, seconds, model_name, requested):
+    """Evenly spaced frames and a playback rate preserving the window's duration."""
     if count <= 0:
         return [], 1.0
     seconds = max(0.05, float(seconds))
     rates = preview_rates(model_name)
     if not rates:
         fps = max(1, int(round(float(requested or 8))))
-        return _even_picks(count, min(count, max(1, int(round(seconds * fps))))), float(fps)
-    fps = float(round_preview_fps(model_name, requested))
-    want = max(1, int(round(seconds * fps)))
-    if want > count:
-        slower = max((rate for rate in rates if rate < fps), default=0)
-        if slower and count + 0.05 < seconds * slower:
-            fitting = [rate for rate in rates if rate <= count / seconds + 0.05]
-            fps = float(fitting[-1] if fitting else rates[0])
-            want = max(1, int(round(seconds * fps)))
-    return _even_picks(count, min(count, want)), fps
+    else:
+        fps = round_preview_fps(model_name, requested)
+    picks = _even_picks(count, min(count, max(1, int(round(seconds * fps)))))
+    return picks, len(picks) / seconds
 
 # TAESD preview injection, per model family. ComfyUI's get_previewer() warns
 # "could not find models/vae_approx/None" for latent formats that don't define
@@ -541,13 +548,8 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         self._inject_enabled = inject_enabled
         # Video-only limit, applied to both the latent decode and displayed image.
         self.max_res = int(max_res) if max_res else 512
-        # How many SECONDS of video to show in the preview. The same leading slice
-        # is re-decoded each step so you watch it progressively denoise. Converted
-        # to latent frames via `rate` (latent frames per video second), so the same
-        # value means the same duration regardless of model temporal compression.
+        # The same leading time window is re-decoded every sampling step.
         self.max_seconds = max(0.5, float(max_seconds))
-        # Latent frames in the window = seconds * (latent frames per second).
-        self.max_frames_per_step = max(1, int(round(self.max_seconds * self.rate)))
         # Values captured when the prompt was queued. A menu post overrides them
         # on the next step via _live_settings.
         self._queued = {
@@ -572,6 +574,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         # the menu option is off. Live settings do not override this.
         self._review_needs = bool(review_needs_clip)
         self._jpeg_loop = False
+        self._jpeg_timing = None
         self._suppress_preview = False
 
         # Check for an override decoder first (e.g. taeh3 for MiniMax) - these are
@@ -645,7 +648,6 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         """Pull the menu's latest values. Returns False when animated preview is off."""
         seconds = _num(self._opt("seconds", self.max_seconds), self.max_seconds, 0.5, 120)
         self.max_seconds = seconds
-        self.max_frames_per_step = max(1, int(round(seconds * self.rate)))
         self.max_res = int(_num(self._opt("max_res", self.max_res), self.max_res, 32, 2048))
         name = self._audio_name()
         if name != self._audio_vae_name:
@@ -686,11 +688,9 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
 
         whole = x0
         if video:
-            # Fixed preview window: always the FIRST `max_frames_per_step` frames of the
-            # clip, re-decoded every step so you watch that slice progressively denoise
-            # (same frames, getting cleaner each step). Not a rotating window and not
-            # time-growing - a constant-size leading slice. Capped at the clip length.
-            num_previews = min(self.max_frames_per_step, num_images)
+            # Use the model's temporal grid, capped at the available clip length.
+            num_previews, seconds, audio_fraction = preview_window(
+                self.model_name, num_images, self.max_seconds, self.rate)
             x0 = whole[:num_previews]
         else:
             # A still model has no timeline. Every latent in the batch is shown.
@@ -706,17 +706,18 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             with torch.no_grad():
                 x0 = x0.detach().clone()
                 frames = self._process_latent2rgb_batch(x0, limit=video) if hasattr(self, 'latent_rgb_factors') else None
-                audio = self._decode_preview_audio(num_previews / float(num_images)) if hear else None
+                audio = self._decode_preview_audio(audio_fraction) if hear else None
             if not video:
                 if frames is None:
                     frames = self._process_taesd_batch(x0, limit=False)
                 if frames:
                     self._emit_stills(frames)
             else:
-                # Play the window for as long as its waveform. The latent rate is a frame count, not that length.
-                seconds = num_previews / float(self.rate or 1)
                 if audio is not None:
                     wave, sample_rate = audio
+                    if sample_rate:
+                        wave = wave[..., :max(1, int(round(seconds * sample_rate)))]
+                        audio = wave, sample_rate
                     samples = int(wave.shape[-1]) if getattr(wave, "ndim", 0) else 0
                     if sample_rate and samples:
                         seconds = samples / float(sample_rate)
@@ -728,7 +729,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                     frames, playback = self._process_taesd_batch(x0, window_seconds=seconds)
                 pending = (frames, playback, audio) if frames else None
         elif hear:
-            self._announce_audio_only(num_previews / float(num_images))
+            self._announce_audio_only(audio_fraction, seconds)
 
         # The full clip is only for Video Review. Publish the sampler window after it,
         # so this decode cannot replace what the KSampler is playing.
@@ -748,12 +749,15 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                 self._emit_jpegs(frames, playback)
         return None
 
-    def _announce_audio_only(self, fraction):
+    def _announce_audio_only(self, fraction, max_seconds):
         with torch.no_grad():
             audio = self._decode_preview_audio(fraction)
         if audio is None:
             return
         wave, sample_rate = audio
+        if sample_rate:
+            wave = wave[..., :max(1, int(round(max_seconds * sample_rate)))]
+            audio = wave, sample_rate
         samples = int(wave.shape[-1]) if getattr(wave, "ndim", 0) else 0
         seconds = samples / float(sample_rate) if sample_rate and samples else float(self.max_seconds)
         seconds = max(0.05, seconds)
@@ -886,8 +890,10 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
     def _emit_jpegs(self, frames, playback):
         if self._suppress_preview:
             return
-        if not self._jpeg_loop:
+        timing = (len(frames), playback)
+        if not self._jpeg_loop or self._jpeg_timing != timing:
             self._jpeg_loop = True
+            self._jpeg_timing = timing
             self.first_preview = False
             self.server.send_sync('PM_latentpreview', {
                 'length': len(frames),
@@ -903,7 +909,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
 
         latent_frames: (N, C, H, W), already cloned out of inference mode.
         window_seconds keeps a temporal decode and returns (frames, playback fps)
-        at the closest rate this model can play for that window.
+        at a rate preserving that window's duration.
         limit scales the latent down to the preview resolution. The review clip leaves it off.
         """
         if limit:
@@ -923,6 +929,8 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                     frames = self.taesd.decode_video(x0_5d, full=keep_temporal)  # -> (T, H, W, 3) in 0-1
                     if frames.ndim == 4:
                         if window_seconds is not None:
+                            if self.model_name in ('MiniMaxH3Video', 'MiniMaxH3AV'):
+                                frames = frames[:max(1, int(round(window_seconds * _VIDEO_RATE[self.model_name][0])))]
                             asked = _num(self._opt("fps", 8), 8, 1, 60)
                             picks, playback = frame_picks(int(frames.shape[0]), window_seconds, self.model_name, asked)
                             frames = frames[picks] if picks else frames[:0]
