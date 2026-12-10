@@ -19,7 +19,7 @@ import { openMenu, openViewer } from "./fbui/modal.js";
 import { makeScrub } from "./fbui/scrub.js";
 import { findWidget, hideInputsInDef, hideWidget, suppressCorePreview } from "./fbui/widgets.js";
 import { chip, chipRow, comboSelect, prefixControl } from "./common/save_rows.js";
-import { CAPTION_HEIGHT, RADIUS, T } from "./fbui/theme.js";
+import { BASE_T, CAPTION_HEIGHT, RADIUS, T } from "./fbui/theme.js";
 import { bestGrid } from "./common/grid_math.js";
 import { fitRect } from "./common/stage_math.js";
 import { installExecStart } from "./common/exec_start.js";
@@ -393,7 +393,7 @@ function stagePanel(node) {
         ctx.drawImage(scaled.other, rect.x, rect.y);
         ctx.restore();
         // The split line and its knob.
-        ctx.fillStyle = T.ink;
+        ctx.fillStyle = BASE_T.ink;
         ctx.shadowColor = "rgba(0,0,0,.6)";
         ctx.shadowBlur = 2 * dpr;
         ctx.fillRect(Math.round(x - dpr), rect.y, Math.round(2 * dpr), rect.height);
@@ -610,7 +610,7 @@ app.registerExtension({
         installExecStart();
         api.addEventListener("executed", (event) => {
             const { node, output } = event.detail ?? {};
-            if (node != null && (output?.saved_images?.length || output?.compare_images?.length)) lastResults.set(String(node), output);
+            if (node != null && (output?.images?.length || output?.saved_images?.length || output?.compare_images?.length)) lastResults.set(String(node), output);
         });
     },
     beforeRegisterNodeDef(nodeType, nodeData) {

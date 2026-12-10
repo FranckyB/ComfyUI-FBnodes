@@ -30,6 +30,19 @@ const OLD_COUNT = /^(.*) \(\d+\)$/;
 const parts = (path) => String(path).split(/[\\/]/);
 const stem = (path) => parts(path).pop().replace(EXTENSION, "");
 
+function compareModelPaths(left, right) {
+    const a = parts(left);
+    const b = parts(right);
+    const fileA = a.pop();
+    const fileB = b.pop();
+    // Compare folders separately so a parent's files precede its subfolders.
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+        const order = a[i].localeCompare(b[i]);
+        if (order) return order;
+    }
+    return a.length - b.length || fileA.localeCompare(fileB);
+}
+
 // The folder a path sits in, below the folders every model shares.
 function folderOf(path, values) {
     const dirs = parts(path).slice(0, -1);
@@ -78,7 +91,7 @@ function setupNode(node, name) {
     function applyFilter() {
         const terms = splitTerms(filter.value);
         const matching = terms.length ? all.filter((path) => terms.every((term) => path.toLowerCase().includes(term))) : all;
-        shown = matching.length ? matching : all;
+        shown = [...(matching.length ? matching : all)].sort(compareModelPaths);
         internal = true;
         options.values = shown;
         internal = false;

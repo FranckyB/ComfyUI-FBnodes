@@ -150,35 +150,15 @@ function previewAvailable() {
     return app.ui?.settings?.getSettingValue?.("FBnodes.LatentPreview") !== false;
 }
 
-function nodeUsesPreview(node) {
-    if (!previewAvailable()) return false;
-    const widget = findWidget(node, "use_preview");
-    return widget ? widget.value !== false : true;
-}
-
-// The canvas skips a socket that points at a widget, and drops it from the
-// node's height. The link stays on the slot. Showing the socket clears that
-// binding outright: putting an old widget back leaves Video VAE hidden until
-// the node is rebuilt.
-function hideSocket(input, mark) {
-    if (input.widget?.name !== mark) input.widget = { name: mark };
-    input.pos = undefined;
-    if (!input._fbDraw) {
-        input._fbDraw = input.draw;
-        input.draw = () => {};
-    }
-    if (typeof input.drawCollapsed === "function" && !input._fbDrawCollapsed) {
-        input._fbDrawCollapsed = input.drawCollapsed;
-        input.drawCollapsed = () => {};
-    }
-}
-
 function showSocket(input) {
-    input.widget = undefined;
-    input.widgetId = undefined;
-    input._widget = undefined;
+    // Older workflows saved our synthetic widget binding on hidden VAE sockets.
+    if (input.widget?.name === `__fb_${input.name}`) {
+        delete input.widget;
+        delete input.widgetId;
+        delete input._widget;
+        delete input._fbWidget;
+    }
     input.pos = undefined;
-    delete input._fbWidget;
     if (input._fbDraw) input.draw = input._fbDraw;
     delete input._fbDraw;
     if (input._fbDrawCollapsed) input.drawCollapsed = input._fbDrawCollapsed;
@@ -197,12 +177,10 @@ function relayoutSockets(node) {
 
 function applyVaeSockets(node) {
     if ((node?.comfyClass || node?.type) !== NODE_NAME) return;
-    const hide = nodeUsesPreview(node);
     for (const name of VAE_INPUTS) {
         const input = node.inputs?.find((slot) => slot?.name === name);
         if (!input) continue;
-        if (hide) hideSocket(input, `__fb_${name}`);
-        else showSocket(input);
+        showSocket(input);
     }
     relayoutSockets(node);
     // Vue measures slot rows after the bindings change. One more pass places both.
@@ -281,8 +259,7 @@ app.registerExtension({
                     { widget: "on_timeout", label: "Then", kind: "segment", labels: { proceed: "proceed", cancel: "cancel" }, title: "What happens when the timer runs out", when: onTimeout },
                 ],
             });
-            const preview = findWidget(this, "use_preview");
-            if (preview) chainCallback(preview, "callback", () => applyVaeSockets(this));
+            chainCallback(this, "onConfigure", () => applyVaeSockets(this));
             applyVaeSockets(this);
         });
     },

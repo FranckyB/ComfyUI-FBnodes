@@ -245,6 +245,16 @@ test("new node colors do not affect existing nodes or configured workflows", () 
     extension.nodeCreated(fresh);
     assert.equal(fresh.color, "#1b3350");
     assert.equal(fresh.bgcolor, "#161b22");
+    values.set("FBUI.Appearance.NodeColor", "Ember Workshop");
+    const ember = new Node();
+    extension.nodeCreated(ember);
+    assert.equal(ember.color, "#483b34");
+    assert.equal(ember.bgcolor, "#282724");
+    values.set("FBUI.Appearance.NodeColor", "Theme default");
+    const themed = new Node();
+    extension.nodeCreated(themed);
+    assert.equal(themed.color, undefined);
+    values.delete("FBUI.Appearance.NodeColor");
     assert.equal(existing.color, undefined);
     const loaded = new Node();
     extension.nodeCreated(loaded);

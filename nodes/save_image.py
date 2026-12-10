@@ -360,7 +360,7 @@ class SaveImagePlus:
                 })
 
         ui_payload = {
-            "saved_images": ui_images,
+            "images": ui_images,
             "compare_images": compare_ui_images,
             "compare_paired": [len(compare_ui_images) > 0 and len(compare_ui_images) == len(ui_images)],
         }

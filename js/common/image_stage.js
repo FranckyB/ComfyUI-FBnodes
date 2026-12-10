@@ -26,7 +26,7 @@
 //   onContextMenu(event)
 //   emptyText()
 import { el } from "../fbui/dom.js";
-import { FONT, T } from "../fbui/theme.js";
+import { BASE_T as T, FONT } from "../fbui/theme.js";
 import { cropCursor, cropViewRect, dragCrop, dragPad, fitRect, hitCrop, padFitRect, rotatedSize, unturnPoint } from "./stage_math.js";
 
 // The picture fills the frame edge to edge, as the video players do; crop

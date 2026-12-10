@@ -411,7 +411,7 @@ function ensurePreviewStyles() {
 .fb-latent-preview.sound .fb-latent-mute{display:flex}
 .fb-latent-preview.audio-only .fb-latent-mute{display:none}
 .fb-latent-preview.still .fb-latent-mute,.fb-latent-preview.still .fb-latent-ear{display:none}
-.fb-latent-mute:hover,.fb-latent-mute:focus-visible{opacity:1}
+.fb-latent-preview:hover .fb-latent-mute,.fb-latent-mute:focus-visible{opacity:1}
 .fb-latent-mute svg{width:44px;height:44px;display:block;filter:drop-shadow(0 1px 2px rgba(0,0,0,.45))}
 .fb-latent-ear{display:none;position:absolute;inset:0;z-index:3;align-items:center;justify-content:center;pointer-events:none;color:#fff}
 .fb-latent-preview.audio-only{background:#000;height:100%}

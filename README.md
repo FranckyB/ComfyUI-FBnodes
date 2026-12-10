@@ -10,11 +10,13 @@ What moved, node by node: [docs/README.md](docs/README.md).
 
 ## Canvas Tweaks
 
-Choose **Theme > FBnodes (Square)** in ComfyUI's menu for the FBnodes colors and square Classic nodes. The theme is registered automatically but is never selected automatically. Combine it with **FBnodes-style controls** below for matching control shapes.
+The **FBnodes > Appearance > Node appearance** preference is shared by FBnodes, Prompt Manager and H3 RefMod Picker. Choose **Midnight Harbor** (the original FB Blue), **Porcelain** (light), **Quiet Graphite**, **Ember Workshop**, or **Twilight Garden** for matching node colors and card controls. **Theme default** follows ComfyUI's colors, and the older node-color choices remain available. Changes apply across the installed packs, to existing nodes as well as new ones; manually colored node outlines are preserved. The **FB Suite** node-color swatch follows the selected appearance.
+
+The old static **FBnodes (Square)** ComfyUI-wide theme is no longer registered. Any copy already saved in your custom palettes is left untouched; select a ComfyUI theme separately if you want to change the rest of the application.
 
 The top menu **FBnodes > Canvas Tweaks > Fix node selection outline** places Classic canvas selection, running-node and error outlines inside the node edge instead of around it, so they do not spill onto neighboring nodes. Running and execution-error outlines are 2 canvas pixels wide, validation-error outlines 5, and selection outlines 1. It applies to all nodes, is off by default, and can be toggled back off from the same menu. The choice is saved with your ComfyUI user settings. Nodes 2.0 is unchanged.
 
-Two other independent, off-by-default choices are **FBnodes-style controls**, which changes the shape of Classic's built-in controls and multiline text areas without changing their colors or interactions, and **FBnodes colors for new nodes**, which assigns FB Blue when creating an uncolored node. Existing nodes and loaded workflows are unchanged; nodes with explicit or node-class colors keep them. New-node colors are saved in the workflow and can be changed through ComfyUI's color menu. Custom-drawn widgets keep their own appearance. Turning off the color option affects only subsequently created nodes.
+Two other independent, off-by-default choices are **FBnodes-style controls**, which changes the shape of Classic's built-in controls and multiline text areas without changing their colors or interactions, and **Selected FBnodes colors for new nodes**, which assigns the selected FBnodes appearance's node colors to newly created uncolored Classic nodes. Theme default leaves them uncolored. Existing nodes and loaded workflows are unchanged; nodes with explicit or node-class colors keep them. New-node colors are saved in the workflow and can be changed through ComfyUI's color menu. Custom-drawn widgets keep their own appearance. Turning off the color option affects only subsequently created nodes.
 
 ## Nodes
 
@@ -36,6 +38,7 @@ Save images with date-token filenames, output/temp switching, an optional Compar
 - **AVIF**: Auto, 8-bit YUV420, or 10-bit YUV420; sRGB, HDR (HLG), or HDR PQ input, with CRF quality control. Saves one still image per batch item; RGBA inputs have alpha stripped for saving and preview, without compositing.
 - **Review**: the run pauses and the images fill the screen; click the ones to keep and Send (Skip, or Send with none picked, keeps none). When the timer runs out every image is saved; picking pauses it
 - **Compare**: hover the preview to wipe between the image and the Compare input; a grid shows a whole batch
+- **Job queue and Assets**: saved images are reported through ComfyUI's standard image output, like the built-in Save Image node. Compare images stay separate.
 - **Filename tokens**: same as Save Video+
 - **Metadata**: Uses ComfyUI's advanced image encoders and metadata writers for the new formats. Requires a ComfyUI version with Save Image (Advanced); the original 8-bit PNG path remains available on older versions.
 - **Preview**: EXR and AVIF use separate 8-bit PNG input-tensor previews in temp. These are not color-managed HDR previews and do not alter the saved files.
@@ -83,6 +86,7 @@ Audio loader with the same file browser and UX as Load Image+/Video+, plus in/ou
 Review gate for 2-pass video workflows (formerly LTX Review). It pauses the run, decodes the video/audio latents into a review clip and shows it full screen; the run goes on only when you proceed (or the timeout action says so).
 
 - **Node**: Review (on, or pass through without decoding), FPS of the review clip, Timeout (0 = wait until you decide) and what happens when it runs out (proceed or cancel)
+- **VAE inputs**: `video_vae` and `audio_vae` always stay visible, including after saving or reloading. Connect both for full-resolution decoding when **Use Preview VAE** is off; leaving it on uses the latent preview instead.
 - **Review screen**: the clip fills the screen; Proceed, Cancel and Requeue in the panel beside it, with a countdown you can pause. <kbd>Space</kbd> plays / pauses, <kbd>←</kbd> <kbd>→</kbd> step a frame, <kbd>Enter</kbd> proceeds
 - **Outputs**: `video_latent`, `audio_latent` (unchanged) and `video`: the review clip. Plug it into **Save Video+** with Save off to show it on the canvas (no re-encode). It is a quick H.264 copy, so save final videos from the latents. Nothing comes out of `video` when Review is off.
 
@@ -93,7 +97,7 @@ Checkpoint loader with a searchable, grouped dropdown designed for large model l
 
 - **Text filter**: Supports comma-separated terms (example: `sdxl, anime`)
 - **AND matching**: All typed terms must match in model name or path
-- **Grouped list UI**: Displays a flat list with section headers (example: `----Anime----`)
+- **Grouped list UI**: Each folder appears once, with its own models alphabetically before its subfolders
 - **Clean labels**: Hides common extensions in the dropdown display (`.safetensors`, `.ckpt`, `.pt`, `.bin`, `.pth`)
 - **Safe header selection**: Selecting a section header auto-selects the first model in that section
 - **Real path output**: Node still passes the real Comfy model path internally
@@ -104,7 +108,7 @@ Diffusion/UNET loader with the same searchable grouped dropdown UX as Load Check
 
 - **Text filter**: Supports comma-separated terms (example: `flux, fp8, wan, low`)
 - **AND matching**: All typed terms must match in model name or path
-- **Grouped list UI**: Displays a flat list with section headers (example: `----Wan22----`)
+- **Grouped list UI**: Each folder appears once, with its own models alphabetically before its subfolders
 - **Clean labels**: Hides common extensions in the dropdown display (`.safetensors`, `.ckpt`, `.pt`, `.bin`, `.pth`)
 - **Safe header selection**: Selecting a section header auto-selects the first model in that section
 - **Real path output**: Node still passes the real Comfy model path internally
@@ -115,7 +119,7 @@ LoRA loader/applier with the same searchable grouped dropdown UX as the other Lo
 
 - **Text filter**: Supports comma-separated terms (example: `ltx, turbo`)
 - **AND matching**: All typed terms must match in LoRA name or path
-- **Grouped list UI**: Displays a flat list with section headers
+- **Grouped list UI**: Each folder appears once, with its own models alphabetically before its subfolders
 - **Clean labels**: Hides common extensions in the dropdown display (`.safetensors`, `.ckpt`, `.pt`, `.bin`, `.pth`)
 - **Apply strength**: `strength_model` controls how strongly the selected LoRA is applied to connected `MODEL`
 - **Selector mode**: Works without a connected model and still outputs selected `lora_name` for downstream nodes

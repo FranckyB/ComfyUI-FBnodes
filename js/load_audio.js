@@ -16,7 +16,7 @@ import { notifyChange, toast } from "./fbui/comfy.js";
 import { button, ICONS } from "./fbui/controls.js";
 import { chainCallback, el } from "./fbui/dom.js";
 import { commitWidgetValue, findWidget, hideInputsInDef, hideWidget } from "./fbui/widgets.js";
-import { CAPTION_HEIGHT, FONT, RADIUS, RADIUS_CARD, T } from "./fbui/theme.js";
+import { BASE_T, CAPTION_HEIGHT, FONT, RADIUS, RADIUS_CARD, T } from "./fbui/theme.js";
 import { BLANK, loadPlus, NONE, sourceLabel } from "./common/load_plus.js";
 
 const NODE_NAME = "LoadAudioPlus";
@@ -173,7 +173,7 @@ function playerPanel(node) {
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.clearRect(0, 0, w, h);
         const peaks = fb.peaks;
-        ctx.fillStyle = peaks ? T.brandInk : T.fill;
+        ctx.fillStyle = peaks ? BASE_T.brandInk : BASE_T.fill;
         if (!peaks) {
             ctx.fillRect(0, h / 2 - 1, w, 2);
             return;

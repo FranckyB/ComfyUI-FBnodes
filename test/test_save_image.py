@@ -103,8 +103,8 @@ class SaveImageTests(unittest.TestCase):
         result = self.node.save_images([FakeImage(), FakeImage(), FakeImage()], "prefix", review=True, review_timeout=0)
         announced = self.events[0][1]
         self.assertEqual([info["type"] for info in announced["images"]], ["temp"] * 3)
-        self.assertEqual([info["filename"] for info in result["ui"]["saved_images"]], ["image_00001.png", "image_00002.png"])
-        self.assertTrue(all(info["type"] == "output" for info in result["ui"]["saved_images"]))
+        self.assertEqual([info["filename"] for info in result["ui"]["images"]], ["image_00001.png", "image_00002.png"])
+        self.assertTrue(all(info["type"] == "output" for info in result["ui"]["images"]))
         self.assertEqual(result["result"], ("image_00002.png",))
         self.assertEqual(sorted(path.name for path in self.output.iterdir()), ["image_00001.png", "image_00002.png"])
         # The image left out stays in temp; nothing waits in the registry.
@@ -134,7 +134,7 @@ class SaveImageTests(unittest.TestCase):
         result = self.node.save_images(self.images, "prefix", review=True, review_timeout=1)
         self.assertEqual(self.events[-1][1]["outcome"], "timeout")
         self.assertEqual(len(list(self.output.iterdir())), 2)
-        self.assertEqual([info["type"] for info in result["ui"]["saved_images"]], ["output"] * 2)
+        self.assertEqual([info["type"] for info in result["ui"]["images"]], ["output"] * 2)
 
     def test_elapsed_token_counts_from_queue(self):
         result = self.node.save_images(self.images[:1], "run_%elapsed%s", exec_start=str(time.time() - 42))
@@ -169,6 +169,23 @@ class SaveImageTests(unittest.TestCase):
         self.assertEqual(json.loads(self.pil_saves[0][1]["pnginfo"].text["workflow"]), {"id": 2})
         self.env["_encode_image"].assert_not_called()
 
+    def test_standard_image_outputs_keep_compare_separate_and_preserve_subfolders(self):
+        nested = self.output / "Pics" / "batch"
+        nested.mkdir(parents=True)
+        self.env["folder_paths"].get_save_image_path = lambda *args: (
+            str(nested), "image", 1, "Pics\\batch", "image"
+        )
+        result = self.node.save_images(self.images, "Pics/batch/image", Compare=self.images)
+        self.assertEqual(result["ui"]["images"], [
+            {"filename": f"image_{index:05}.png", "subfolder": "Pics/batch", "type": "output"}
+            for index in (1, 2)
+        ])
+        self.assertNotIn("saved_images", result["ui"])
+        self.assertEqual(len(result["ui"]["compare_images"]), 2)
+        self.assertTrue(all(info["type"] == "temp" for info in result["ui"]["compare_images"]))
+        self.assertTrue(all((nested / info["filename"]).is_file() for info in result["ui"]["images"]))
+        self.assertEqual(result["result"], ("image_00002.png",))
+
     def test_png16_delegates_encoding_and_metadata(self):
         result = self.node.save_images(self.images[:1], "prefix", format="png", bit_depth="16-bit", prompt={"id": 1})
         self.env["_encode_image"].assert_called_once_with(self.images[0], "png", "16-bit", "sRGB")
@@ -179,7 +196,7 @@ class SaveImageTests(unittest.TestCase):
         result = self.node.save_images(self.images[:1], "prefix", format="exr", bit_depth="32-bit float", input_color_space="linear")
         self.env["_encode_image"].assert_called_once_with(self.images[0], "exr", "32-bit float", "linear")
         self.env["inject_exr_metadata"].assert_called_once_with(b"encoded", None, None, "linear")
-        info = result["ui"]["saved_images"][0]
+        info = result["ui"]["images"][0]
         self.assertEqual(result["result"], ("image_00001.exr",))
         self.assertEqual(info["filename"], "image_00001.exr")
         self.assertEqual(info["type"], "output")
@@ -199,7 +216,7 @@ class SaveImageTests(unittest.TestCase):
         call = self.env["_save_avif"].call_args
         self.assertEqual(call.args[2:], ("auto", "HDR", 12))
         self.assertEqual(call.kwargs["metadata"], {"prompt": {"id": 1}, "workflow": {"id": 2}})
-        self.assertTrue(all(info["type"] == "temp" for info in result["ui"]["saved_images"]))
+        self.assertTrue(all(info["type"] == "temp" for info in result["ui"]["images"]))
 
     def test_metadata_disabled_and_invalid_settings(self):
         self.env["args"].disable_metadata = True

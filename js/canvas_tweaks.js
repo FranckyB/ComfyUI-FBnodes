@@ -1,7 +1,7 @@
 import { app } from "../../scripts/app.js";
 import { toast } from "./fbui/comfy.js";
 import { installClassicControls, setTextareaStyle } from "./canvas_tweaks/classic_controls.js";
-import { NODE_COLOR_SCHEMES } from "./fbui/appearance.js";
+import { APPEARANCE_SETTING, resolveScheme } from "./fbui/appearance.js";
 
 const EDGE_OUTLINES = "FBnodes.CanvasTweaks.EdgeOutlines";
 const CONTROLS = "FBnodes.CanvasTweaks.ClassicControls";
@@ -127,7 +127,8 @@ const installControls = (canvas) => installClassicControls(canvas, () => isEnabl
 function colorNewNode(node) {
     if (!isEnabled(COLORS) || globalThis.LiteGraph?.vueNodesMode ||
         node.color || node.bgcolor || node.constructor.color || node.constructor.bgcolor) return;
-    const colors = NODE_COLOR_SCHEMES[0].colors;
+    const colors = resolveScheme(app.extensionManager.setting.get(APPEARANCE_SETTING)).colors;
+    if (!colors) return;
     const configure = node.configure;
     if (typeof configure !== "function") {
         console.warn("[FBnodes] Cannot apply default node colors: node.configure is unavailable.");
@@ -160,7 +161,7 @@ app.registerExtension({
         },
         {
             id: "fbnodes.canvasTweaks.defaultColors",
-            label: "FBnodes colors for new nodes",
+            label: "Selected FBnodes colors for new nodes",
             active: () => isEnabled(COLORS),
             function: () => toggleSetting(COLORS, "FBnodes colors for new nodes", () => true),
         },

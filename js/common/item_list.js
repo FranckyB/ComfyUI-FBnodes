@@ -19,7 +19,7 @@
 import { ICONS } from "../fbui/controls.js";
 import { el } from "../fbui/dom.js";
 import { openMenu } from "../fbui/modal.js";
-import { FONT, RADIUS, RADIUS_CARD, ROW_HEIGHT, T, Z_MENU } from "../fbui/theme.js";
+import { FONT, RADIUS, RADIUS_CARD, ROW_HEIGHT, T, themePackElement, Z_MENU } from "../fbui/theme.js";
 
 const CSS_ID = "fbnodes-item-list-css-v1";
 
@@ -74,6 +74,7 @@ function hidePreview() {
 function showPreview({ url, video = false, still = "" }, anchor) {
     hidePreview();
     const box = el("div", "fbnodes-list-preview");
+    themePackElement(box, anchor);
     const rect = anchor.getBoundingClientRect();
     box.style.left = `${rect.left}px`;
     box.style.bottom = `${window.innerHeight - rect.top + 4}px`;
