@@ -66,6 +66,7 @@ function node(shape = shapes.BOX_SHAPE) {
             error() { return this.has_errors ? { padding: 12, lineWidth: 10, color: "red" } : undefined; },
             selected() { return this.selected ? { padding: this.has_errors ? 20 : undefined } : undefined; },
             running() { return this.running ? { color: "#0f0", lineWidth: 3 } : undefined; },
+            dragOver() { return this.dragOver ? { color: "dodgerblue" } : undefined; },
             executionError() { return this.executionError ? { color: "red", lineWidth: 3 } : undefined; },
             other() { return { color: "blue" }; },
         },
@@ -120,6 +121,29 @@ test("menu toggle preserves defaults, renders exact edges, and persists", async 
     ]);
     assert.deepEqual(activeContext.native, [{ color: "blue" }]);
 
+    const hovered = node();
+    hovered.selected = true;
+    hovered.dragOver = true;
+    let executeHovered = true;
+    hovered.strokeStyles.outputNode = function () {
+        return this.selected && executeHovered ? { color: "orange", lineWidth: 2, padding: 10 } : undefined;
+    };
+    const hoverStyles = hovered.strokeStyles;
+    const hoverContext = context();
+    canvas.drawNodeShape(hovered, hoverContext, [140, 80]);
+    assert.equal(hovered.strokeStyles, hoverStyles);
+    assert.deepEqual(hoverContext.paths, Array(3).fill(["rect", 0, -30, 140, 110]));
+    assert.deepEqual(hoverContext.strokes, [
+        { color: "white", width: 2, alpha: 0.8, clipped: 1 },
+        { color: "dodgerblue", width: 2, alpha: 0.8, clipped: 2 },
+        { color: "orange", width: 4, alpha: 0.8, clipped: 3 },
+    ]);
+    assert.deepEqual(hoverContext.native, [{ color: "blue" }]);
+    executeHovered = false;
+    const unhoveredContext = context();
+    canvas.drawNodeShape(hovered, unhoveredContext, [140, 80]);
+    assert.equal(unhoveredContext.strokes.length, 2);
+
     const custom = node();
     custom.strokeStyles.running = () => ({ color: "purple", lineWidth: 4 });
     const customContext = context();
@@ -172,6 +196,16 @@ test("menu toggle preserves defaults, renders exact edges, and persists", async 
     assert.equal(disabled.native[0].lineWidth, 10);
     assert.equal(disabled.native[2].lineWidth, 3);
     assert.equal(disabled.native[3].lineWidth, 3);
+    executeHovered = true;
+    const disabledHover = context();
+    canvas.drawNodeShape(hovered, disabledHover, [140, 80]);
+    assert.equal(disabledHover.paths.length, 0);
+    assert.deepEqual(disabledHover.native, [
+        { padding: undefined },
+        { color: "dodgerblue" },
+        { color: "blue" },
+        { color: "orange", lineWidth: 2, padding: 10 },
+    ]);
 
     values.set(key, true);
     const patched = canvas.drawNodeShape;

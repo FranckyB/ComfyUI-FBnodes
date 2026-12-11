@@ -13,6 +13,7 @@ from .load_models_plus import LoadCheckpointPlus, LoadDiffusionModelPlus, LoadLo
 from .vace_stitcher import VACEStitcher, VACEStitcher_Options
 from .clip_stitcher import ClipStitcher
 from .show_text import ShowTextPlus
+from .seed import SeedPlus
 from .save_image import SaveImagePlus
 from .crop_image import CropImagePlus
 from .lora_list import LoraListPlus

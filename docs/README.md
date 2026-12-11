@@ -38,6 +38,7 @@ This used to be LTX Review. The run pauses and the clip fills the screen. Procee
 - **Crop Image+** has the new look too. You drag the crop in pixels, lock the aspect if you want, and see the result live
 - **Clip Stitcher** and **VACE Stitcher** use one clip list. Drag to reorder, turn a clip on or off, hover to preview. In the browser, Shift-click selects a range and dragging selects as you go. Clip Stitcher can fade a clip in
 - **LoRA List+** browses with that same window, and it can open its own folders
+- **Seed** is the number, then Random and New, which share the width. Random is blue while it rolls each queue.
 - **Show as Text**, the switches, Apply LoRA, the model loaders, Load Latent File, and VACE Stitcher Options all wear the new look. Show as Text remembers what it displayed, and you can copy it
 - **Visual LoRA Picker+** picks a LoRA from its picture, in the same browser
 - **If/Else Switch+** is the old Switch Any Bool, renamed. Right-click a core Load or Save Image or Video node and choose **Replace with …+** to swap in the FBnodes version

@@ -244,6 +244,7 @@ class SaveImagePlus:
             # Unique names while the images wait: the picked ones get their
             # output names when they move.
             full_output_folder = folder_paths.get_temp_directory()
+            os.makedirs(full_output_folder, exist_ok=True)
             filename = f"fbnodes_review_{uuid.uuid4().hex[:12]}"
             counter = 0
             ui_subfolder = ""
@@ -251,6 +252,7 @@ class SaveImagePlus:
             use_plain_basename = False
         else:
             full_output_folder = folder_paths.get_temp_directory()
+            os.makedirs(full_output_folder, exist_ok=True)
             filename = os.path.basename(filename_prefix).strip() or "img"
             subfolder = ""
             ui_subfolder = ""
@@ -326,7 +328,9 @@ class SaveImagePlus:
             }
             if format in ("exr", "avif"):
                 preview_name = f"fbnodes_preview_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.png"
-                preview_path = os.path.join(folder_paths.get_temp_directory(), preview_name)
+                temp_dir = folder_paths.get_temp_directory()
+                os.makedirs(temp_dir, exist_ok=True)
+                preview_path = os.path.join(temp_dir, preview_name)
                 _tensor_to_pil(image).save(preview_path, compress_level=4)
                 image_info["preview"] = {"filename": preview_name, "subfolder": "", "type": "temp"}
             ui_images.append(image_info)
@@ -345,6 +349,7 @@ class SaveImagePlus:
 
         if Compare is not None and len(Compare) > 0:
             temp_dir = folder_paths.get_temp_directory()
+            os.makedirs(temp_dir, exist_ok=True)
             compare_prefix = f"fbnodes_compare_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}"
 
             for index, compare_image in enumerate(Compare):

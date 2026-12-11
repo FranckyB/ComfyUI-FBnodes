@@ -78,6 +78,7 @@ def _temp_preview_path(filename_prefix: str) -> str:
     """Where a preview (Save off) goes: the name after the last /, in temp,
     then _00001, _00002 … when taken."""
     temp_dir = folder_paths.get_temp_directory()
+    os.makedirs(temp_dir, exist_ok=True)
     base_filename = os.path.basename(filename_prefix)
     file = f"{base_filename}.mp4"
     if os.path.exists(os.path.join(temp_dir, file)):

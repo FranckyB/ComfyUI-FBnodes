@@ -156,6 +156,30 @@ class SaveImageTests(unittest.TestCase):
         self.node.save_images(self.images, "prefix", save=False, review=True)
         self.assertEqual(self.events, [])
 
+    def test_missing_temp_directory_is_created_for_all_temp_writes(self):
+        cases = [
+            {"save": False},
+            {"save": False, "format": "png", "bit_depth": "16-bit"},
+            {"save": False, "format": "exr", "bit_depth": "16-bit float"},
+            {"save": False, "format": "avif", "bit_depth": "auto"},
+            {"review": True, "review_timeout": 0},
+            {"Compare": self.images},
+            {"format": "exr", "bit_depth": "16-bit float"},
+            {"format": "avif", "bit_depth": "auto"},
+        ]
+        for options in cases:
+            with self.subTest(options=options):
+                if self.preview.exists():
+                    shutil.rmtree(self.preview)
+                self.answer = [0]
+                result = self.node.save_images(self.images[:1], "folder/prefix", **options)
+                self.assertTrue(self.preview.is_dir())
+                for info in result["ui"]["images"] + result["ui"]["compare_images"]:
+                    if info["type"] == "temp":
+                        self.assertTrue((self.preview / info["filename"]).is_file())
+                    if "preview" in info:
+                        self.assertTrue((self.preview / info["preview"]["filename"]).is_file())
+
     def test_legacy_schema_signature_defaults_and_metadata(self):
         schema = self.node.INPUT_TYPES()
         self.assertEqual(list(schema["required"]), ["images", "filename_prefix", "save"])

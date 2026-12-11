@@ -14,7 +14,7 @@ The **FBnodes > Appearance > Node appearance** preference is shared by FBnodes, 
 
 The old static **FBnodes (Square)** ComfyUI-wide theme is no longer registered. Any copy already saved in your custom palettes is left untouched; select a ComfyUI theme separately if you want to change the rest of the application.
 
-The top menu **FBnodes > Canvas Tweaks > Fix node selection outline** places Classic canvas selection, running-node and error outlines inside the node edge instead of around it, so they do not spill onto neighboring nodes. Running and execution-error outlines are 2 canvas pixels wide, validation-error outlines 5, and selection outlines 1. It applies to all nodes, is off by default, and can be toggled back off from the same menu. The choice is saved with your ComfyUI user settings. Nodes 2.0 is unchanged.
+The top menu **FBnodes > Canvas Tweaks > Fix node selection outline** places Classic canvas selection, running-node, error, drag-over and execute-button hover outlines inside the node edge instead of around it, so they do not spill onto neighboring nodes. Running, execution-error and execute-button hover outlines are 2 canvas pixels wide, validation-error outlines 5, and selection and drag-over outlines 1. It applies to all nodes, is off by default, and can be toggled back off from the same menu. The choice is saved with your ComfyUI user settings. Nodes 2.0 is unchanged.
 
 Two other independent, off-by-default choices are **FBnodes-style controls**, which changes the shape of Classic's built-in controls and multiline text areas without changing their colors or interactions, and **Selected FBnodes colors for new nodes**, which assigns the selected FBnodes appearance's node colors to newly created uncolored Classic nodes. Theme default leaves them uncolored. Existing nodes and loaded workflows are unchanged; nodes with explicit or node-class colors keep them. New-node colors are saved in the workflow and can be changed through ComfyUI's color menu. Custom-drawn widgets keep their own appearance. Turning off the color option affects only subsequently created nodes.
 
@@ -25,7 +25,7 @@ Save video with workflow metadata, date-token filenames and a player on the node
 
 - **Encoding: auto** (default): saves with ComfyUI's own encoder, keeping the incoming video's settings from Create Video (bit depth, HDR / HDR PQ, chroma, H.264 / AV1 / ProRes). An already encoded video is copied, not re-encoded; unencoded frames get H.264, 4:2:0, CRF 16
 - **Encoding: custom**: H.264 (8-bit) or H.265/HEVC (10-bit), yuv420 / yuv422 / yuv444 and CRF
-- **Preview mode**: Save off writes a quick preview to temp; a video that is already browser-playable is shown as it is, without encoding
+- **Preview mode**: Save off writes a quick preview to temp, creating the folder if missing; a video that is already browser-playable is shown as it is, without encoding
 - **Browser preview**: clips the browser cannot play get an H.264 preview copy, or a still frame with an "open in system player" button
 - **Latent saving**: Optionally save the latent alongside the video for easy re-generation
 - **Filename tokens**: `%date%` (26-11-22), `%time%` (14-05-09), `%yy%` `%year%` `%month%` `%day%` `%hour%` `%minute%` `%second%`, `%width%` `%height%`, `%elapsed%` (seconds the run took); the (i) beside Filename lists them
@@ -41,7 +41,7 @@ Save images with date-token filenames, output/temp switching, an optional Compar
 - **Job queue and Assets**: saved images are reported through ComfyUI's standard image output, like the built-in Save Image node. Compare images stay separate.
 - **Filename tokens**: same as Save Video+
 - **Metadata**: Uses ComfyUI's advanced image encoders and metadata writers for the new formats. Requires a ComfyUI version with Save Image (Advanced); the original 8-bit PNG path remains available on older versions.
-- **Preview**: EXR and AVIF use separate 8-bit PNG input-tensor previews in temp. These are not color-managed HDR previews and do not alter the saved files.
+- **Preview**: The temp folder is created if missing for Save off, Review, Compare, and format previews. EXR and AVIF use separate 8-bit PNG input-tensor previews in temp. These are not color-managed HDR previews and do not alter the saved files.
 - **EXR workflow import**: Drop an EXR containing `workflow` or `prompt` header metadata onto ComfyUI to restore it through the normal JSON importer. FBnodes adds this reader because the core file-drop metadata reader does not currently handle EXR.
 
 ### Load Image+:
@@ -230,6 +230,13 @@ Universal switch with up to 10 named inputs. True lazy evaluation — only the s
 Boolean switch — passes through `on_true` or `on_false` based on a condition toggle. Only the active branch is evaluated. Like the core If/Else Switch, plus a `bool` output passing the condition on.
 
 - Uses a normal boolean `condition` input
+
+### Seed
+Outputs an integer seed. The number and two icon buttons sit on one row.
+
+- The number takes the row. **Random** (the die) and **New** are square buttons beside it, icon only. Random turns blue while it picks a new seed before each queue. The number left in the field is the one that ran
+- A linked seed wins, and both buttons go idle
+- The browser does the rolling, so a saved image and the field show the same seed
 
 ### If Any
 Returns a boolean based on whether an optional any-type input is truthy.

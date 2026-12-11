@@ -69,7 +69,7 @@ function install(canvas) {
             return original.call(this, node, ctx, size, ...rest);
         }
         const wrapped = { ...styles };
-        for (const key of ["error", "selected", "running", "executionError"]) {
+        for (const key of ["error", "selected", "running", "executionError", "dragOver", "outputNode"]) {
             const getStyle = styles[key];
             if (typeof getStyle !== "function") continue;
             wrapped[key] = function (...args) {
