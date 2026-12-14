@@ -17,11 +17,11 @@ let previewImagesDict = {};
 let animateIntervals = {};
 
 // Play/pause is one switch for video and audio previews. Video Review pauses it
-// while its own player is up. User pauses persist until explicitly resumed. Sound starts muted
+// while its own player is up. User pauses persist until explicitly resumed. Sound starts on
 // when the page loads, then stays where it was left, on the preview in front of you.
 let playbackPaused = false;
 let userPaused = false;
-let previewMuted = true;
+let previewMuted = false;
 // Which preview node is allowed to make sound. The outermost one until a mute button is clicked.
 let audibleId = null;
 // Frame the canvas loop was on, so a new step continues instead of jumping to 0.
@@ -372,9 +372,15 @@ function waitForPreview(kind, refreshVideo = false) {
         if (kind === "audio" && box.waitingFor === "video" && box.waitingSince != null) continue;
         const updating = refreshVideo && (executingId == null || sameSampler(id, executingId));
         const ready = kind === "video" ? box.pictureReady : box.audioReady;
-        box.waitingFor = kind && (!ready || updating) ? kind : null;
+        // Once the run is over, nothing more is coming.
+        box.waitingFor = kind && executionActive && (!ready || updating) ? kind : null;
         box.waitingSince = updating ? previewRevision : null;
     }
+}
+
+// A finished run left nothing to show or play here, so it has no pause or refresh state.
+function previewIdle(box) {
+    return !executionActive && !box.pictureReady && !box.audioReady;
 }
 
 function markPreviewReady(id, kind, revision = null) {
@@ -402,8 +408,8 @@ function paintTransport() {
             box.wrap.classList.remove("paused", "waiting", "waiting-audio", "sound", "audio-only");
             continue;
         }
-        box.wrap.classList.toggle("paused", playbackPaused);
-        box.wrap.classList.toggle("waiting", !playbackPaused && Boolean(box.waitingFor));
+        box.wrap.classList.toggle("paused", playbackPaused && !previewIdle(box));
+        box.wrap.classList.toggle("waiting", !playbackPaused && Boolean(box.waitingFor) && !previewIdle(box));
         box.wrap.classList.toggle("waiting-audio", !playbackPaused && box.waitingFor === "audio" && Boolean(box.pictureReady) && !box.wrap.classList.contains("audio-only"));
         const silenced = !audible || !wantsSound(id);
         if (audible) applyVideoSound(box.video, silenced);
@@ -555,6 +561,7 @@ function ensurePreviewBox(node) {
     wrap.addEventListener("click", (event) => {
         if (event.target.closest(".fb-latent-mute, .fb-latent-ear")) return;
         if (wrap.classList.contains("still") || (wrap.classList.contains("audio-only") && !playbackPaused)) return;
+        if (widget?._fb && previewIdle(widget._fb)) return;
         event.stopPropagation();
         setPlaybackPaused(!playbackPaused, true);
     });

@@ -36,6 +36,7 @@ Changes take effect on the next sampling step.
 - **Spinning icon**: a fresh picture or sound is on its way. When you resume during a render, the icon stays until a new update arrives, even while the last preview keeps playing
 - **Between samplers**: the preview pauses on its own when one sampler hands over to the next, and picks up as soon as the next one starts. Opening Video Review pauses it too. None of these override a pause you chose
 - **New run**: old video previews are cleared. If a preview can't show its starting point (for example while paused), it opens a blank area shaped like your video instead
+- **After the run**: a preview that stayed paused the whole time has nothing to play, so it drops its pause icon. Your pause still applies to the next run
 - **Image models** show every image in the batch at full size, cycling through them, with no pause or limits
 
 Pausing and muting only affect previews. They never pause sampling, and never stop Video Review from getting the clip it needs.
@@ -48,6 +49,8 @@ Sound previews work with MiniMax H3 and LTX:
 2. Load that same VAE in your workflow (Load VAE, or LTXV Audio VAE Loader).
 
 FBnodes uses the VAE your workflow already loaded; it never loads a second copy. If the VAE isn't loaded yet on the first step, the preview keeps trying on later steps.
+
+Sound is on when you open ComfyUI. If you mute it, it stays muted across samplers and runs until you unmute or reload the page.
 
 Sound that hasn't changed isn't decoded again. In a multi-pass workflow where the upscale passes keep the first pass's audio, every pass reuses that sound. A new run starts fresh.
 

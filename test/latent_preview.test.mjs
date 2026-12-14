@@ -146,7 +146,8 @@ test("only confirmed video and audio samplers create clickable placeholders", as
         });
         assert.equal(posts.at(-1).paused, false);
         assert.equal(nodes.get("1").widgets[0]._fb.wrap.classList.contains("paused"), false);
-        assert.equal(nodes.get("1").widgets[0]._fb.wrap.classList.contains("waiting"), video);
+        // Sound is on by default, so an audio preview waits for its clip too.
+        assert.equal(nodes.get("1").widgets[0]._fb.wrap.classList.contains("waiting"), true);
         listeners.get("PM_latentpreview_clip")({ detail: { id: "1:2", picture: true, placeholder: true, aspect_ratio: 4 / 3 } });
         for (const id of ["1", "1:2"]) {
             assert.equal(nodes.get(id).widgets[0].aspectRatio, 4 / 3);
@@ -205,6 +206,7 @@ test("resume and unmute wait only for missing previews and keep pause distinct",
     for (const kind of ["video", "audio"]) {
         for (const cached of [false, true]) {
             const { context } = setup({ "FBnodes.PreviewVideo": kind === "video" });
+            vm.runInContext("executionActive = true", context);
             const classes = new Set(kind === "audio" ? ["audio-only"] : []);
             const box = {
                 pictureReady: kind === "video" && cached,
@@ -226,18 +228,23 @@ test("resume and unmute wait only for missing previews and keep pause distinct",
             assert.equal(classes.has("paused"), true);
             context.setPlaybackPaused(false, true);
             assert.equal(classes.has("paused"), false);
-            assert.equal(classes.has("waiting"), !cached);
-            assert.equal(box.waitingFor, cached ? null : kind);
+            // During a run, resumed video waits for a fresh frame even with one cached.
+            const waits = kind === "video" || !cached;
+            assert.equal(classes.has("waiting"), waits);
+            assert.equal(box.waitingFor, waits ? kind : null);
             context.setPlaybackPaused(true, true);
             assert.equal(classes.has("waiting"), false);
             assert.equal(classes.has("paused"), true);
             context.setPlaybackPaused(false, true);
-            context.markPreviewReady("1", kind);
+            context.markPreviewReady("1", kind, Number.MAX_SAFE_INTEGER);
             assert.equal(classes.has("waiting"), false);
             assert.equal(box.waitingFor, null);
+            // After the run, replaying a cached preview needs no refresh.
+            vm.runInContext("executionActive = false", context);
             context.setPlaybackPaused(true, true);
             context.setPlaybackPaused(false, true);
             assert.equal(classes.has("waiting"), false);
+            vm.runInContext("executionActive = true", context);
             context.setPreviewMuted(true);
             box.audioReady = false;
             context.setPreviewMuted(false);
@@ -258,6 +265,36 @@ test("resume and unmute wait only for missing previews and keep pause distinct",
             assert.equal(classes.has("waiting-audio"), false);
         }
     }
+});
+
+test("a finished run with nothing previewed drops pause and never waits", () => {
+    const { context } = setup();
+    const classes = new Set();
+    const box = {
+        pictureReady: false, audioReady: false,
+        wrap: { classList: {
+            contains(name) { return classes.has(name); },
+            remove(...names) { names.forEach(name => classes.delete(name)); },
+            toggle(name, on) { if (on) classes.add(name); else classes.delete(name); },
+        } },
+        video: { style: { display: "none" }, pause() {} },
+        mute: { dataset: {}, classList: { remove() {} } },
+    };
+    context.api = { fetchApi() { return Promise.resolve(); } };
+    context.previewBox = () => box;
+    vm.runInContext('latentPreviewNodes.add("1"); executionActive = true', context);
+    context.setPlaybackPaused(true, true);
+    assert.equal(classes.has("paused"), true);
+    vm.runInContext("executionActive = false", context);
+    context.setPlaybackPaused(true);
+    assert.equal(classes.has("paused"), false);
+    context.setPlaybackPaused(false, true);
+    assert.equal(classes.has("waiting"), false);
+    assert.equal(box.waitingFor, null);
+    // A preview that did show something keeps its pause, so it can be replayed.
+    box.pictureReady = true;
+    context.setPlaybackPaused(true, true);
+    assert.equal(classes.has("paused"), true);
 });
 
 test("video waiting clears on fresh displayed frames, not initialization or cached JPEG playback", () => {
@@ -602,6 +639,7 @@ test("the preview menu offers MOSS TAEF2 and labels image decoders separately fr
 
 test("switching a still preview to an audio/video clip restores sound and playback", () => {
     const { context } = setup();
+    vm.runInContext("previewMuted = true", context);
     const classes = new Set(["still", "sound", "audio-only"]);
     const wrap = { style: {}, classList: {
         add(...names) { for (const name of names) classes.add(name); },
