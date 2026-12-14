@@ -126,7 +126,12 @@ function loraControl(node) {
     const field = el("div", "fbui-field");
     const select = el("select", "fbui-select");
     select.addEventListener("change", () => pick(node, select.value));
-    field.append(select, button("", { icon: ICONS.folder, title: "Browse for a LoRA", onClick: () => openBrowser(node) }));
+    field.append(
+        select,
+        button("", { icon: ICONS.chevronLeft, title: "Previous LoRA (or press ← with the pointer over the node)", onClick: () => step(node, -1) }),
+        button("", { icon: ICONS.chevronRight, title: "Next LoRA (or press → with the pointer over the node)", onClick: () => step(node, 1) }),
+        button("", { icon: ICONS.folder, primary: true, title: "Browse for a LoRA", onClick: () => openBrowser(node) }),
+    );
     let shown = "";
     return {
         element: field,

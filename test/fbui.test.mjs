@@ -3,6 +3,7 @@ import test from "node:test";
 import { quantize, scrubbedValue, scrubSteps, sumValue } from "../js/fbui/scrub.js";
 import { cardHeight, rowKind, rowTops, segmentFits, visibleRows } from "../js/fbui/card_math.js";
 import { CARD_PADDING, GROUP_HEIGHT, ROW_GAP, ROW_HEIGHT } from "../js/fbui/theme.js";
+import { fillNodeHeight } from "../js/fbui/layout.js";
 
 test("scrub values are clamped and rounded", () => {
     assert.equal(quantize(0.1 + 0.2, { decimals: 2 }), 0.3);
@@ -47,4 +48,12 @@ test("controls are picked from the widget", () => {
     assert.equal(rowKind({}, { type: "combo" }, ["a", "b", "c", "d", "e"]), "select");
     assert.equal(rowKind({ kind: "text" }, { type: "combo" }), "text");
     assert.equal(segmentFits(["a very long option label", "another long label"]), false);
+});
+
+test("growing cards keep their content height with a custom DOM margin", () => {
+    const panel = { style: {}, closest: () => ({}) };
+    const widget = { element: panel };
+    fillNodeHeight(widget, { minHeight: 54, frame: 8 });
+    assert.equal(widget.computeLayoutSize().minHeight, 54);
+    assert.equal(panel.style.minHeight, "46px");
 });

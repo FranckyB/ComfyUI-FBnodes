@@ -16,18 +16,23 @@ let previewImagesDict = {};
 // Animation intervals for each node
 let animateIntervals = {};
 
-// Play/pause is one switch for every preview on screen. Video Review pauses it
-// while its own player is up. A new run starts playing. Sound starts muted
+// Play/pause is one switch for video and audio previews. Video Review pauses it
+// while its own player is up. User pauses persist until explicitly resumed. Sound starts muted
 // when the page loads, then stays where it was left, on the preview in front of you.
 let playbackPaused = false;
+let userPaused = false;
 let previewMuted = true;
 // Which preview node is allowed to make sound. The outermost one until a mute button is clicked.
 let audibleId = null;
 // Frame the canvas loop was on, so a new step continues instead of jumping to 0.
 const playIndex = {};
 // The node currently being sampled. Leaving it, or the run ending, pauses playback.
-// A different sampler, including one inside a subgraph, starts playback again.
+// A different sampler resumes automatic pauses, but never a user pause.
 let samplingId = null;
+let executionActive = false;
+let executingId = null;
+let previewRevision = 0;
+const frameRevisions = new WeakMap();
 // Still models (Krea 2 and other image latents). The current step's batch
 // keeps cycling until the next step replaces it. Not the video frame rate.
 const stillPreviews = new Set();
@@ -41,11 +46,12 @@ function sameSampler(a, b) {
 
 function noteSampling(id) {
     const next = String(id);
-    if (samplingId && !sameSampler(samplingId, next)) setPlaybackPaused(false);
+    if (!samplingId || !sameSampler(samplingId, next)) setPlaybackPaused(false);
     samplingId = next;
 }
 
 const PAUSE_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="3" width="5" height="18" rx="1.2" fill="#fff"/><rect x="14" y="3" width="5" height="18" rx="1.2" fill="#fff"/></svg>`;
+const REFRESH_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><g><path d="M20 7v5h-5M20 12a8 8 0 1 0-2.3 5.7" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><animateTransform attributeName="transform" type="rotate" from="0 12 12" to="360 12 12" dur="1s" repeatCount="indefinite"/></g></svg>`;
 const MUTED_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 9h3.2L11 5.4v13.2L7.2 15H4z"/><path d="M16 9.5l5 5M21 9.5l-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
 const SOUND_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M4 9h3.2L11 5.4v13.2L7.2 15H4z"/><path d="M15 9.2a3.4 3.4 0 0 1 0 5.6M17.4 7a6.2 6.2 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>`;
 // Avoid log spam if lookup throws in a hot path.
@@ -214,7 +220,9 @@ function parkFrame(widget) {
         canvas.height = vh;
         try {
             ctx.drawImage(video, 0, 0, vw, vh);
+            widget._fb.pictureReady = true;
         } catch (err) {
+            widget._fb.pictureReady = false;
             ctx.fillStyle = "#000";
             ctx.fillRect(0, 0, vw, vh);
         }
@@ -227,6 +235,7 @@ function parkFrame(widget) {
     const h = Math.max(1, Math.round(w / ratio));
     canvas.width = w;
     canvas.height = h;
+    widget._fb.pictureReady = false;
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, w, h);
 }
@@ -251,12 +260,13 @@ function showAudioFrame(node, widget) {
 function previewChannels() {
     const get = (id) => app.ui?.settings?.getSettingValue?.(id);
     return {
+        images: get("FBnodes.PreviewImages") !== false,
         video: get("FBnodes.PreviewVideo") !== false,
         audio: get("FBnodes.PreviewAudio") !== false,
     };
 }
 
-function postPreviewSettings() {
+function postPreviewSettings(clientReady = false) {
     try {
         const get = (id) => app.ui.settings.getSettingValue(id);
         api.fetchApi("/fbnodes/latent-preview/settings", {
@@ -270,9 +280,13 @@ function postPreviewSettings() {
                 audio_vae: get("FBnodes.PreviewAudioVae") || "",
                 ltx_audio_vae: get("FBnodes.PreviewLtxAudioVae") || "",
                 preview_video: get("FBnodes.PreviewVideo") !== false,
+                preview_images: get("FBnodes.PreviewImages") !== false,
                 preview_audio: get("FBnodes.PreviewAudio") !== false,
+                paused: userPaused,
+                muted: previewMuted,
+                client_ready: clientReady,
             }),
-        }).catch(() => {});
+        }).catch((error) => console.warn("[FBnodes] Could not update latent preview settings:", error));
     } catch (err) {
         // The settings panel can fire before the API client is ready.
     }
@@ -351,16 +365,46 @@ function applyVideoSound(video, muted) {
     video.volume = 1;
 }
 
+function waitForPreview(kind, refreshVideo = false) {
+    for (const id of latentPreviewNodes) {
+        const box = previewBox(id);
+        if (!box || box.wrap.classList.contains("still")) continue;
+        if (kind === "audio" && box.waitingFor === "video" && box.waitingSince != null) continue;
+        const updating = refreshVideo && (executingId == null || sameSampler(id, executingId));
+        const ready = kind === "video" ? box.pictureReady : box.audioReady;
+        box.waitingFor = kind && (!ready || updating) ? kind : null;
+        box.waitingSince = updating ? previewRevision : null;
+    }
+}
+
+function markPreviewReady(id, kind, revision = null) {
+    const box = previewBox(id);
+    if (!box) return;
+    if (kind === "video") box.pictureReady = true;
+    else box.audioReady = true;
+    if (kind === "video" && box.waitingFor === "audio" && !playbackPaused && !box.wrap.classList.contains("audio-only")) {
+        box.wrap.classList.add("waiting-audio");
+    }
+    const fresh = box.waitingSince == null || (revision != null && revision > box.waitingSince);
+    if (box.waitingFor === kind && fresh) {
+        box.waitingFor = null;
+        box.waitingSince = null;
+        box.wrap.classList.remove("waiting", "waiting-audio");
+    }
+}
+
 function paintTransport() {
     for (const id of latentPreviewNodes) {
         const box = previewBox(id);
         if (!box) continue;
         const audible = box.wrap.classList.contains("sound");
         if (box.wrap.classList.contains("still")) {
-            box.wrap.classList.remove("paused", "sound", "audio-only");
+            box.wrap.classList.remove("paused", "waiting", "waiting-audio", "sound", "audio-only");
             continue;
         }
         box.wrap.classList.toggle("paused", playbackPaused);
+        box.wrap.classList.toggle("waiting", !playbackPaused && Boolean(box.waitingFor));
+        box.wrap.classList.toggle("waiting-audio", !playbackPaused && box.waitingFor === "audio" && Boolean(box.pictureReady) && !box.wrap.classList.contains("audio-only"));
         const silenced = !audible || !wantsSound(id);
         if (audible) applyVideoSound(box.video, silenced);
         const icon = silenced ? MUTED_ICON : SOUND_ICON;
@@ -373,20 +417,37 @@ function paintTransport() {
             box.ear.innerHTML = icon;
             box.ear.title = label;
         }
-        if (box.video.style.display !== "none" && box.video.src && box.video.dataset.holding !== "1") {
+        if ((box.video.style.display !== "none" || !silenced) && box.video.src && box.video.dataset.holding !== "1") {
             playPreview(box.video, id);
+        } else if (box.video.style.display === "none") {
+            box.video.pause();
         }
     }
 }
 
-function setPlaybackPaused(paused) {
-    playbackPaused = paused;
+function setPlaybackPaused(paused, userInitiated = false) {
+    if (userInitiated) userPaused = paused;
+    playbackPaused = paused || userPaused;
+    if (userInitiated) {
+        const channels = previewChannels();
+        const kind = playbackPaused ? null : channels.video ? "video" : channels.audio && !previewMuted ? "audio" : null;
+        waitForPreview(kind, kind === "video" && executionActive);
+    }
     paintTransport();
+    postPreviewSettings();
 }
 
 function setPreviewMuted(muted) {
     previewMuted = muted;
+    if (!muted && !playbackPaused && previewChannels().audio) waitForPreview("audio");
+    if (muted) {
+        for (const id of latentPreviewNodes) {
+            const box = previewBox(id);
+            if (box?.waitingFor === "audio") box.waitingFor = null;
+        }
+    }
     paintTransport();
+    postPreviewSettings();
 }
 
 function placeMute(box, onIcon) {
@@ -402,11 +463,18 @@ function ensurePreviewStyles() {
 .fb-latent-preview{position:relative;width:100%;line-height:0;pointer-events:auto;cursor:pointer;overflow:hidden}
 .fb-latent-preview.still,.fb-latent-preview.audio-only{cursor:default}
 .fb-latent-preview canvas,.fb-latent-preview video{width:100%;display:block;pointer-events:none;background:#000}
-.fb-latent-pause{position:absolute;inset:0;display:none;align-items:center;justify-content:center;pointer-events:none;background:transparent}
+.fb-latent-pause,.fb-latent-refresh{position:absolute;inset:0;display:none;align-items:center;justify-content:center;pointer-events:none;background:transparent}
 .fb-latent-preview.paused .fb-latent-pause{display:flex}
+.fb-latent-preview.waiting .fb-latent-refresh{display:flex;z-index:4}
 .fb-latent-preview.audio-only .fb-latent-pause{display:none}
+.fb-latent-preview.audio-only.paused .fb-latent-pause{display:flex;z-index:4}
+.fb-latent-preview.audio-only.paused .fb-latent-ear{pointer-events:none}
+.fb-latent-preview.audio-only.paused .fb-latent-ear > svg{visibility:hidden}
 .fb-latent-preview.still .fb-latent-pause{display:none}
-.fb-latent-pause svg{width:72px;height:72px;opacity:.55;filter:drop-shadow(0 2px 8px rgba(0,0,0,.45))}
+.fb-latent-pause svg,.fb-latent-refresh svg{width:72px;height:72px;opacity:.55;filter:drop-shadow(0 2px 8px rgba(0,0,0,.45))}
+.fb-latent-preview.waiting-audio .fb-latent-refresh{inset:auto;right:8px;bottom:8px;width:56px;height:56px}
+.fb-latent-preview.waiting-audio .fb-latent-refresh svg{width:44px;height:44px}
+.fb-latent-preview.waiting-audio .fb-latent-mute > svg{visibility:hidden}
 .fb-latent-mute{position:absolute;right:8px;bottom:8px;z-index:2;width:56px;height:56px;padding:0;display:none;align-items:center;justify-content:center;border:none;border-radius:8px;background:transparent;color:#fff;cursor:pointer;pointer-events:auto;opacity:.2}
 .fb-latent-preview.sound .fb-latent-mute{display:flex}
 .fb-latent-preview.audio-only .fb-latent-mute{display:none}
@@ -416,6 +484,7 @@ function ensurePreviewStyles() {
 .fb-latent-ear{display:none;position:absolute;inset:0;z-index:3;align-items:center;justify-content:center;pointer-events:none;color:#fff}
 .fb-latent-preview.audio-only{background:#000;height:100%}
 .fb-latent-preview.audio-only .fb-latent-ear{display:flex;pointer-events:auto;cursor:pointer}
+.fb-latent-preview.audio-only.waiting .fb-latent-ear > svg{visibility:hidden}
 .fb-latent-preview.audio-only video{opacity:0}
 .fb-latent-ear svg{width:96px;height:96px;display:block;opacity:.7}
 .fb-latent-ear:hover svg{opacity:1}
@@ -450,6 +519,11 @@ function ensurePreviewBox(node) {
     const pause = document.createElement("div");
     pause.className = "fb-latent-pause";
     pause.innerHTML = PAUSE_ICON;
+    const refresh = document.createElement("div");
+    refresh.className = "fb-latent-refresh";
+    refresh.setAttribute("role", "status");
+    refresh.setAttribute("aria-label", "Waiting for preview");
+    refresh.innerHTML = REFRESH_ICON;
     const ear = document.createElement("div");
     ear.className = "fb-latent-ear";
     ear.title = "Unmute";
@@ -472,7 +546,7 @@ function ensurePreviewBox(node) {
         audibleId = widget._fb.previewId || String(node.id);
         setPreviewMuted(!previewMuted);
         applyVideoSound(widget._fb.video, previewMuted);
-        if (!previewMuted) widget._fb.video.play()?.catch(() => {});
+        if (!previewMuted && !playbackPaused) widget._fb.video.play()?.catch(() => {});
     });
     wrap.addEventListener("pointerdown", (event) => {
         if (event.target.closest(".fb-latent-mute, .fb-latent-ear")) return;
@@ -480,11 +554,11 @@ function ensurePreviewBox(node) {
     });
     wrap.addEventListener("click", (event) => {
         if (event.target.closest(".fb-latent-mute, .fb-latent-ear")) return;
-        if (wrap.classList.contains("still") || wrap.classList.contains("audio-only")) return;
+        if (wrap.classList.contains("still") || (wrap.classList.contains("audio-only") && !playbackPaused)) return;
         event.stopPropagation();
-        setPlaybackPaused(!playbackPaused);
+        setPlaybackPaused(!playbackPaused, true);
     });
-    wrap.append(canvasEl, video, ear, pause, mute);
+    wrap.append(canvasEl, video, ear, pause, refresh, mute);
 
     widget = node.addDOMWidget("pmlatentpreview", "pmcanvas", wrap, {
         serialize: false,
@@ -514,17 +588,28 @@ function getLatentPreviewCtx(id, width, height) {
     const widget = ensurePreviewBox(node);
     const canvasEl = widget._fb.canvas;
     const video = widget._fb.video;
+    if (stillPreviews.has(id)) {
+        widget._fb.wrap.classList.add("still");
+        widget._fb.wrap.classList.remove("paused", "waiting", "waiting-audio", "sound", "audio-only");
+        widget._fb.wrap.style.display = "";
+    }
     if (video.style.display !== "none") {
         video.pause();
         video.onloadedmetadata = null;
         video.ondurationchange = null;
         video.onplay = null;
-        video.removeAttribute("src");
-        video.dataset.src = "";
         video.style.display = "none";
     }
-    widget._fb.wrap.classList.remove("sound", "audio-only");
+    // Keep the last soundtrack loaded while muted so unmuting can play it
+    // immediately, before the next sampler callback refreshes the clip.
+    const get = (key) => app.ui?.settings?.getSettingValue?.(key);
+    const audioAvailable = Boolean(get("FBnodes.PreviewAudioVae") || get("FBnodes.PreviewLtxAudioVae"));
+    const sound = !stillPreviews.has(id) && previewChannels().audio && audioAvailable;
+    const wasSound = widget._fb.wrap.classList.contains("sound");
+    widget._fb.wrap.classList.remove("audio-only");
+    widget._fb.wrap.classList.toggle("sound", sound);
     placeMute(widget._fb, false);
+    if (sound !== wasSound) paintTransport();
     canvasEl.style.display = "block";
     if (!widget.ctx || canvasEl.width !== width || canvasEl.height !== height) {
         if (width > 0 && height > 0) widget.aspectRatio = width / height;
@@ -545,6 +630,7 @@ function showPreviewClip(id, url, picture = true) {
     const { wrap, canvas, video, mute } = widget._fb;
     widget._fb.previewId = String(id);
     wrap.classList.remove("still");
+    wrap.style.display = "";
     wrap.classList.add("sound");
     wrap.classList.toggle("audio-only", !picture);
     if (!picture) showAudioFrame(node, widget);
@@ -570,6 +656,7 @@ function showPreviewClip(id, url, picture = true) {
         if (playbackPaused) video.pause();
     };
     const swapping = video.dataset.src !== url;
+    const revision = swapping ? ++previewRevision : 0;
     // Keep the playhead. A new step replaces the file but the same moment stays on screen.
     const resumeAt = swapping ? (video.currentTime || 0) : 0;
     video.dataset.holding = swapping && resumeAt > 0.05 ? "1" : "";
@@ -612,14 +699,70 @@ function showPreviewClip(id, url, picture = true) {
             play();
         }
     };
+    const ready = () => {
+        if (picture && video.videoWidth > 0) markPreviewReady(id, "video", revision);
+        markPreviewReady(id, "audio", revision);
+    };
+    video.onloadeddata = ready;
     video.ondurationchange = armLoop;
     if (swapping) {
         video.dataset.src = url;
         video.src = url;
+    } else if (video.readyState >= 2) {
+        ready();
     }
     if (animateIntervals[id]) {
         clearInterval(animateIntervals[id]);
         delete animateIntervals[id];
+    }
+    paintTransport();
+}
+
+function showAudioPlaceholder(id, aspectRatio = null) {
+    const node = getNodeById(id);
+    if (!node) return;
+    latentPreviewNodes.add(id);
+    stillPreviews.delete(id);
+    if (animateIntervals[id]) {
+        clearInterval(animateIntervals[id]);
+        delete animateIntervals[id];
+    }
+    const widget = ensurePreviewBox(node);
+    widget.aspectRatio = Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 1;
+    widget._fb.wrap.style.display = "";
+    if (!widget._fb.audioReady) clearLatentPreview(id);
+    widget._fb.wrap.classList.remove("still");
+    widget._fb.wrap.classList.add("audio-only", "sound");
+    widget._fb.previewId = String(id);
+    showAudioFrame(node, widget);
+    if (!widget._fb.audioReady && !playbackPaused && !previewMuted) widget._fb.waitingFor = "audio";
+    paintTransport();
+}
+
+function showPreviewPlaceholder(id, aspectRatio = null) {
+    const node = getNodeById(id);
+    if (!node) return;
+    const channels = previewChannels();
+    const detectedRatio = Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 1;
+    if (!channels.video) {
+        if (channels.audio) showAudioPlaceholder(id, detectedRatio);
+        return;
+    }
+    latentPreviewNodes.add(id);
+    stillPreviews.delete(id);
+    const widget = ensurePreviewBox(node);
+    const box = widget._fb;
+    box.previewId = String(id);
+    box.wrap.classList.remove("still");
+    box.wrap.style.display = "";
+    if (!box.pictureReady) {
+        box.wrap.classList.remove("still", "audio-only");
+        widget.aspectRatio = detectedRatio;
+        box.canvas.width = 320;
+        box.canvas.height = Math.max(1, Math.round(320 / widget.aspectRatio));
+        box.canvas.style.display = "block";
+        box.waitingFor = "video";
+        fitHeight(node);
     }
     paintTransport();
 }
@@ -635,6 +778,7 @@ function clearLatentPreview(id) {
     box.video.pause();
     box.video.muted = true;
     box.video.onloadedmetadata = null;
+    box.video.onloadeddata = null;
     box.video.ondurationchange = null;
     box.video.onplay = null;
     box.video.removeAttribute("src");
@@ -642,6 +786,7 @@ function clearLatentPreview(id) {
     box.video.load();
     box.video.dataset.src = "";
     box.video.style.display = "none";
+    box.audioReady = false;
     box.wrap.classList.remove("still", "sound", "audio-only");
     placeMute(box, false);
     if (!video && audio) {
@@ -660,10 +805,14 @@ function beginStillPreview(id, frames) {
     const node = getNodeById(id);
     if (node) {
         node.progress = 0;
-        const widget = ensurePreviewBox(node);
-        widget._fb.wrap.classList.add("still");
-        widget._fb.wrap.classList.remove("paused", "sound", "audio-only");
-        placeMute(widget._fb, false);
+        const box = previewBox(id);
+        if (box) {
+            if (!box.wrap.classList.contains("still")) box.wrap.style.display = "none";
+            box.wrap.classList.add("still");
+            box.waitingFor = null;
+            box.wrap.classList.remove("paused", "waiting", "waiting-audio", "sound", "audio-only");
+            placeMute(box, false);
+        }
     }
     if (frames.length <= 1) return;
     let index = 0;
@@ -679,8 +828,6 @@ function beginStillPreview(id, frames) {
             delete animateIntervals[id];
             return;
         }
-        // The sampler finishing, or handing off, sets this. The last frame stays up.
-        if (playbackPaused) return;
         const count = frames.length;
         if (!count) return;
         let frame = frames[index];
@@ -701,13 +848,13 @@ function beginStillPreview(id, frames) {
 }
 
 function drawStillFrame(id, frame, index) {
+    if (!previewChannels().images) return;
     const ctx = getLatentPreviewCtx(id, frame.width, frame.height);
     ctx?.drawImage?.(frame, 0, 0);
     playIndex[id] = index;
 }
 
 function refreshStillPreview(id, frames, index) {
-    if (playbackPaused) return;
     const parts = String(id).split(":");
     for (let i = 1; i <= parts.length; i++) {
         const nodeId = parts.slice(0, i).join(":");
@@ -718,17 +865,42 @@ function refreshStillPreview(id, frames, index) {
     }
 }
 
+function stopStillAnimations() {
+    for (const id of stillPreviews) {
+        if (animateIntervals[id]) {
+            clearInterval(animateIntervals[id]);
+            delete animateIntervals[id];
+        }
+    }
+}
+
 function resetLatentPreviews() {
-    playbackPaused = false;
+    executionActive = true;
+    executingId = null;
+    playbackPaused = userPaused;
     samplingId = null;
     for (const id of latentPreviewNodes) {
         const box = previewBox(id);
+        if (box?.wrap.classList.contains("still")) continue;
         box?.wrap.classList.remove("still", "sound", "audio-only");
-        if (box) placeMute(box, false);
+        if (box) {
+            box.waitingFor = null;
+            box.waitingSince = null;
+            placeMute(box, false);
+        }
     }
     stillPreviews.clear();
     for (const id of Object.keys(playIndex)) delete playIndex[id];
-    for (const id of latentPreviewNodes) clearLatentPreview(id);
+    for (const id of latentPreviewNodes) {
+        const box = previewBox(id);
+        if (box && !box.wrap.classList.contains("still")) {
+            clearLatentPreview(id);
+            box.pictureReady = false;
+            box.canvas.width = 0;
+            box.canvas.height = 0;
+            box.wrap.style.display = "none";
+        }
+    }
     paintTransport();
     for (const id of Object.keys(animateIntervals)) {
         clearInterval(animateIntervals[id]);
@@ -739,6 +911,7 @@ function resetLatentPreviews() {
         for (const frame of frames) frame?.close?.();
     }
     previewImagesDict = {};
+    postPreviewSettings();
 }
 
 /**
@@ -753,6 +926,11 @@ function resetLatentPreviews() {
 function beginLatentPreview(id, previewImages, rate) {
     latentPreviewNodes.add(id);
     stillPreviews.delete(id);
+    const box = previewBox(id);
+    if (box) {
+        box.wrap.classList.remove("still");
+        box.wrap.style.display = "";
+    }
 
     if (animateIntervals[id]) {
         clearInterval(animateIntervals[id]);
@@ -802,7 +980,10 @@ function beginLatentPreview(id, previewImages, rate) {
 
         if (frame) {
             const ctx = getLatentPreviewCtx(id, frame.width, frame.height);
-            ctx?.drawImage?.(frame, 0, 0);
+            if (ctx?.drawImage) {
+                ctx.drawImage(frame, 0, 0);
+                markPreviewReady(id, "video", frameRevisions.get(frame));
+            }
         }
 
         // Always advance - real-time pacing, never slow down waiting for frames.
@@ -941,6 +1122,13 @@ app.registerExtension({
             onChange() { postPreviewSettings(); },
         },
         {
+            id: "FBnodes.PreviewImages",
+            name: "Preview images",
+            type: "hidden",
+            defaultValue: true,
+            onChange() { postPreviewSettings(); },
+        },
+        {
             id: "FBnodes.PreviewVideo",
             name: "Preview the picture",
             type: "hidden",
@@ -1011,6 +1199,7 @@ app.registerExtension({
                 res.workflow.extra['FB_preview_audio_vae'] = app.ui.settings.getSettingValue("FBnodes.PreviewAudioVae") || "";
                 res.workflow.extra['FB_preview_ltx_audio_vae'] = app.ui.settings.getSettingValue("FBnodes.PreviewLtxAudioVae") || "";
                 res.workflow.extra['FB_preview_video'] = app.ui.settings.getSettingValue("FBnodes.PreviewVideo") !== false;
+                res.workflow.extra['FB_preview_images'] = app.ui.settings.getSettingValue("FBnodes.PreviewImages") !== false;
                 res.workflow.extra['FB_preview_audio'] = app.ui.settings.getSettingValue("FBnodes.PreviewAudio") !== false;
                 res.workflow.extra['FB_review_use_preview'] = reviewWantsPreview();
                 res.workflow.extra['FB_review_needs_clip'] = reviewWantsPreview();
@@ -1023,15 +1212,25 @@ app.registerExtension({
     },
     
     async init() {
+        postPreviewSettings(true);
         api.addEventListener('execution_start', resetLatentPreviews);
         window.addEventListener("fbnodes-pause-latent-preview", () => setPlaybackPaused(true));
-        api.addEventListener("execution_error", () => setPlaybackPaused(true));
-        api.addEventListener("execution_interrupted", () => setPlaybackPaused(true));
+        const stopPlayback = () => {
+            executionActive = false;
+            executingId = null;
+            stopStillAnimations();
+            setPlaybackPaused(true);
+        };
+        api.addEventListener("execution_error", stopPlayback);
+        api.addEventListener("execution_interrupted", stopPlayback);
 
         // Pause once the sampler hands off, and when the run itself ends.
         api.addEventListener('executing', ({ detail }) => {
             if (detail === null) {
+                executionActive = false;
+                executingId = null;
                 samplingId = null;
+                stopStillAnimations();
                 setPlaybackPaused(true);
                 for (const id of latentPreviewNodes) {
                     const node = getNodeById(id);
@@ -1039,8 +1238,20 @@ app.registerExtension({
                 }
                 return;
             }
+            executionActive = true;
+            executingId = String(detail);
+            if (latentPreviewNodes.has(executingId)) {
+                const parts = executingId.split(":");
+                for (let i = 1; i <= parts.length; i++) {
+                    const box = previewBox(parts.slice(0, i).join(":"));
+                    if (box && !box.wrap.classList.contains("still")) box.wrap.style.display = "none";
+                }
+            }
             if (!samplingId) return;
-            if (!sameSampler(samplingId, detail)) setPlaybackPaused(true);
+            if (!sameSampler(samplingId, detail)) {
+                stopStillAnimations();
+                setPlaybackPaused(true);
+            }
         });
         
         // Handler for latent preview init events (shared by PM and VHS-compatible sources)
@@ -1080,15 +1291,18 @@ app.registerExtension({
         api.addEventListener('PM_latentpreview', ({ detail }) => handleLatentPreviewInit(detail));
 
         api.addEventListener('PM_latentpreview_clip', ({ detail }) => {
-            if (!detail?.id || !detail.url || isVHSLatentPreviewActive()) return;
+            if (!detail?.id || isVHSLatentPreviewActive()) return;
+            if (!detail.url && detail.picture !== false && !detail.placeholder) return;
             // The full Video Review file is a different clip. It stays off this widget.
-            if (String(detail.url).includes("fb_latent_review")) return;
+            if (String(detail.url || "").includes("fb_latent_review")) return;
             noteSampling(detail.id);
             const idParts = String(detail.id).split(':');
             for (let i = 1; i <= idParts.length; i++) {
                 const id = idParts.slice(0, i).join(':');
                 // One soundtrack: the node you see from outside the subgraph.
-                showPreviewClip(id, detail.url, detail.picture !== false);
+                if (detail.url) showPreviewClip(id, detail.url, detail.picture !== false);
+                else if (detail.placeholder) showPreviewPlaceholder(id, detail.aspect_ratio);
+                else showAudioPlaceholder(id, detail.aspect_ratio);
             }
         });
 
@@ -1112,7 +1326,9 @@ app.registerExtension({
             const idlen = dv.getUint8(8);
             const id = textDecoder.decode(dv.buffer.slice(9, 9 + idlen));
             
+            const revision = ++previewRevision;
             const bitmap = await window.createImageBitmap(e.detail.slice(24));
+            frameRevisions.set(bitmap, revision);
             const slot = previewImagesDict[id];
             if (slot) {
                 slot[index]?.close?.();

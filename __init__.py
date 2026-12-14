@@ -112,7 +112,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "SaveImagePlus": "Save Image+",
     "SaveVideoPlus": "Save Video+",
     "ShowTextPlus": "Show as Text",
-    "SeedPlus": "Seed",
+    "SeedPlus": "Seed+",
     "SwitchAny": "Switch Any",
     "SwitchAnyBool": "If/Else Switch+",
     "VACEStitcher": "VACE Stitcher",

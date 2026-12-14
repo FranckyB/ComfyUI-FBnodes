@@ -1,5 +1,5 @@
 /**
- * Seed: one row. The number takes the space; beside it, two square icon
+ * Seed+: one row. The number takes the space; beside it, two square icon
  * buttons. Random (the die) is blue while it rolls a new seed each queue.
  * New picks one now.
  *
@@ -149,6 +149,7 @@ app.registerExtension({
             if ((Number(node.size?.[0]) || 0) < COMFORTABLE) node.setSize?.([COMFORTABLE, Number(node.size?.[1]) || 0]);
             mountCard(node, {
                 minWidth: FLOOR,
+                margin: 4,
                 rows: [
                     { label: "", widgets: ["seed", "randomize"], control: (n, card) => seedRow(n, card) },
                 ],
@@ -157,8 +158,8 @@ app.registerExtension({
                 pinControl(node);
                 if (!fresh || !seedWidget) return;
                 const width = Number(node.size?.[0]) || 0;
-                const height = Number(node.size?.[1]) || Number(node.computeSize?.()?.[1]) || 0;
-                if (width < COMFORTABLE) node.setSize?.([COMFORTABLE, height]);
+                const height = Number(node.computeSize?.()?.[1]) || Number(node.size?.[1]) || 0;
+                node.setSize?.([Math.max(COMFORTABLE, width), height]);
                 if (Number(seedWidget.value) === 0 && randomOn(findWidget(node, "randomize")?.value)) {
                     commitWidgetValue(node, seedWidget, rollSeed(seedWidget.options));
                 }

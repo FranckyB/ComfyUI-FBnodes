@@ -1,6 +1,7 @@
 """Dependency-free preview routing tests; decoder execution is tested separately."""
 
 import ast
+import asyncio
 from contextlib import nullcontext
 import functools
 import hashlib
@@ -9,11 +10,19 @@ import math
 import os
 from pathlib import Path
 import sys
+import weakref
 from types import ModuleType, SimpleNamespace
 from threading import Lock
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
+
+try:
+    import torch as _torch
+except ModuleNotFoundError as error:
+    if error.name != "torch":
+        raise
+    _torch = None
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'py' / 'latent_preview.py'
@@ -29,13 +38,16 @@ class LatentPreviewTests(unittest.TestCase):
                  'playback_rate', 'preview_is_video', 'channel_on', 'review_clip_due', '_LIVE_KEYS',
                  'preview_rates', 'round_preview_fps', 'frame_picks', '_even_picks', 'preview_window',
                  '_vhs_safe_previewer', '_FrameTaesd', '_FrameTaesdPreviewer',
-                 '_ensure_preview_vae', '_FlatTAEDecoder', '_Flux2TAEDecoder'}
+                 '_ensure_preview_vae', '_FlatTAEDecoder', '_Flux2TAEDecoder', '_TAEHVDecoder',
+                 '_note_prompt', 'update_live_settings', '_shrink_spatial', '_num', '_write_preview_clip',
+                 '_register_routes', '_latent_aspect_ratio', '_preview_client_revision'}
         selected = [node for node in tree.body if
                     isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
                     or isinstance(node, ast.Assign) and any(
                         isinstance(target, ast.Name) and target.id in names
                         for target in node.targets)]
-        self.env = {'_latent_preview_module': SimpleNamespace(LatentPreviewer=object), 'math': math}
+        self.env = {'_latent_preview_module': SimpleNamespace(LatentPreviewer=object), 'math': math,
+                    'weakref': weakref, '_audio_cache': None, '_live_settings': {}}
         exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), self.env)
         self.comfy = ModuleType('comfy')
         self.supported_models = ModuleType('comfy.supported_models')
@@ -80,6 +92,28 @@ class LatentPreviewTests(unittest.TestCase):
 
     def test_older_comfy_without_krea2(self):
         self.env['_register_image_preview_formats']()
+
+    def test_preview_status_reports_startup_default_not_the_running_ui_override(self):
+        handlers = {}
+        def route(path):
+            def register(handler):
+                handlers[path] = handler
+                return handler
+            return register
+        server = ModuleType("server")
+        server.PromptServer = SimpleNamespace(instance=SimpleNamespace(routes=SimpleNamespace(get=route, post=route)))
+        aiohttp = ModuleType("aiohttp")
+        aiohttp.web = SimpleNamespace(json_response=lambda data: data)
+        self.cli_args.args.preview_method = SimpleNamespace(value="latent2rgb")
+        self.env['_latent_preview_module'].default_preview_method = SimpleNamespace(value="auto")
+        self.env['_routes_ready'] = False
+        with patch.dict(sys.modules, {"server": server, "aiohttp": aiohttp}):
+            self.env['_register_routes']()
+            status = asyncio.run(handlers["/fbnodes/latent-preview/status"](None))
+            self.assertEqual(status, {"preview_method": "auto"})
+            del self.env['_latent_preview_module'].default_preview_method
+            status = asyncio.run(handlers["/fbnodes/latent-preview/status"](None))
+            self.assertEqual(status, {"preview_method": "latent2rgb"})
         self.assertFalse(hasattr(self.supported_models, 'Krea2'))
 
     def test_moss_registration_preserves_flux2_and_is_idempotent(self):
@@ -163,12 +197,14 @@ class LatentPreviewTests(unittest.TestCase):
 
     def test_image_steps_decode_entire_batch_without_resolution_or_rate_limits(self):
         for name in ('Krea2PreviewFormat', 'MOSSImagePreviewFormat', 'SDXL'):
-            for rgb in (False, True):
-                with self.subTest(name=name, rgb=rgb):
+            for rgb, paused in ((False, False), (False, True), (True, False), (True, True)):
+                with self.subTest(name=name, rgb=rgb, paused=paused):
                     owner = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
                     owner.model_name = name
                     owner._apply_live = Mock(return_value=True)
-                    owner._show_video = True
+                    owner._paused, owner._muted = paused, False
+                    owner._show_video = False
+                    owner._show_images = True
                     owner._play_audio = True
                     owner._review_use = False
                     owner._review_needs = False
@@ -176,6 +212,7 @@ class LatentPreviewTests(unittest.TestCase):
                     owner._process_taesd_batch = Mock(return_value=['full-size'] * 3)
                     owner._process_latent2rgb_batch = Mock(return_value=['full-size'] * 3)
                     owner._emit_stills = Mock()
+                    owner._announce_video_idle = Mock()
                     owner._opt = Mock(side_effect=AssertionError("images must not read fps"))
                     if rgb:
                         owner.latent_rgb_factors = object()
@@ -191,12 +228,36 @@ class LatentPreviewTests(unittest.TestCase):
                     self.assertEqual(decoder.call_count, 2)
                     decoder.assert_called_with(latent, limit=False)
                     self.assertEqual(owner._emit_stills.call_count, 2)
+                    owner._announce_video_idle.assert_not_called()
                     latent.__getitem__.assert_not_called()
+
+    def test_disabling_images_does_not_disable_video_or_enable_image_audio(self):
+        self.env['_note_prompt'] = Mock()
+        self.env['torch'] = SimpleNamespace(no_grad=nullcontext)
+        for model in ('Krea2PreviewFormat', 'MOSSImagePreviewFormat', 'SDXL'):
+            owner = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
+            owner.model_name = model
+            owner._apply_live = Mock(return_value=True)
+            owner._paused = owner._muted = False
+            owner._show_images = False
+            owner._show_video = True
+            owner._play_audio = True
+            owner._review_use = False
+            owner._review_needs = False
+            owner._process_taesd_batch = Mock()
+            owner._decode_preview_audio = Mock()
+            latent = Mock(ndim=4)
+            self.assertIsNone(owner.decode_latent_to_preview_image('JPEG', latent))
+            owner._process_taesd_batch.assert_not_called()
+            owner._decode_preview_audio.assert_not_called()
+            latent.size.assert_not_called()
 
     def test_video_still_limits_the_window_and_resolution(self):
         owner = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
         owner.model_name = 'Wan21'
+        owner._show_images = False
         owner._apply_live = Mock(return_value=True)
+        owner._paused = owner._muted = False
         owner._show_video = True
         owner._play_audio = False
         owner._review_use = False
@@ -205,6 +266,7 @@ class LatentPreviewTests(unittest.TestCase):
         owner.rate = 4
         owner._process_taesd_batch = Mock(return_value=(['video'], 4))
         owner._emit_jpegs = Mock()
+        owner._announce_video_idle = Mock()
         latent = Mock(ndim=4)
         latent.size.return_value = 10
         window = Mock()
@@ -217,10 +279,68 @@ class LatentPreviewTests(unittest.TestCase):
         owner._process_taesd_batch.assert_called_once_with(window, window_seconds=0.5)
         owner._emit_jpegs.assert_called_once_with(['video'], 4)
 
+    def test_video_placeholder_is_announced_before_first_decode(self):
+        owner = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
+        owner.model_name = 'Wan21'
+        owner._apply_live = Mock(return_value=True)
+        owner._paused = owner._muted = False
+        owner._show_video, owner._play_audio = True, False
+        owner._review_use = owner._review_needs = False
+        owner.max_seconds, owner.rate = 1, 4
+        events = []
+        owner.server = SimpleNamespace(last_node_id="1", client_id="client",
+                                       send_sync=Mock(side_effect=lambda *args: events.append("placeholder")))
+        owner._process_taesd_batch = Mock(side_effect=lambda *args, **kwargs: (events.append("decode") or ['video'], 4))
+        owner._emit_jpegs = Mock()
+        latent = Mock(ndim=4, shape=(2, 4, 16, 16))
+        latent.size.return_value = 2
+        latent.__getitem__ = Mock(return_value=latent)
+        latent.detach.return_value.clone.return_value = latent
+        self.env['_note_prompt'] = Mock()
+        self.env['torch'] = SimpleNamespace(no_grad=nullcontext)
+        owner.decode_latent_to_preview_image('JPEG', latent)
+        owner.decode_latent_to_preview_image('JPEG', latent)
+        self.assertEqual(events, ["placeholder", "decode", "decode"])
+
+    def test_initial_latent_announces_video_ratio_without_decoding(self):
+        owner = self.previewer
+        owner.model_name = 'Wan21'
+        owner._apply_live = Mock(return_value=True)
+        owner._show_video, owner._play_audio = True, False
+        owner._paused, owner._muted = True, True
+        owner.server = SimpleNamespace(last_node_id="1", client_id="client", send_sync=Mock())
+        latent = SimpleNamespace(shape=(1, 16, 8, 64, 128))
+        owner.announce_initial_latent(SimpleNamespace(is_nested=True, unbind=lambda: (latent, object())))
+        owner.server.send_sync.assert_called_once_with(
+            "PM_latentpreview_clip", {"id": "1", "picture": True, "placeholder": True, "aspect_ratio": 2}, "client")
+        self.assertTrue(owner._video_started)
+        owner.model_name = 'Krea2PreviewFormat'
+        owner.announce_initial_latent(latent)
+        self.assertEqual(owner.server.send_sync.call_count, 1)
+
+    def test_guider_starts_only_the_callback_owned_preview_before_sampling(self):
+        tree = ast.parse(SOURCE.read_text())
+        hook = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef) and node.name == 'guider_sample')
+        events = []
+        original = lambda *args: events.append(("sample", args[2])) or "result"
+        guider = type('Guider', (), {'sample': original})
+        self.env.update(functools=functools, comfy=SimpleNamespace(samplers=SimpleNamespace(CFGGuider=guider)))
+        exec(compile(ast.Module(body=[hook], type_ignores=[]), str(SOURCE), 'exec'), self.env)
+        callback = Mock()
+        callback._fb_preview_start = lambda latent: events.append(("preview", latent))
+        latent = object()
+        self.assertEqual(guider().sample(None, latent, None, None, callback=callback), "result")
+        self.assertEqual(events, [("preview", latent), ("sample", latent)])
+        events.clear()
+        guider().sample(None, latent, None, None)
+        self.assertEqual(events, [("sample", latent)])
+
     def test_minimax_ten_seconds_uses_72_latents_not_60_and_matching_audio(self):
         owner = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
         owner.model_name = 'MiniMaxH3AV'
         owner._apply_live = Mock(return_value=True)
+        owner._paused = owner._muted = False
         owner._show_video = True
         owner._play_audio = True
         owner._review_use = False
@@ -230,6 +350,7 @@ class LatentPreviewTests(unittest.TestCase):
         owner._process_taesd_batch = Mock(return_value=(['video'], 6))
         owner._decode_preview_audio = Mock(return_value=None)
         owner._emit_jpegs = Mock()
+        owner._announce_video_idle = Mock()
         latent = Mock(ndim=4)
         latent.size.return_value = 107  # 362 decoded frames at 24 fps.
         window = Mock()
@@ -257,6 +378,434 @@ class LatentPreviewTests(unittest.TestCase):
             rate = self.env['RATES_TABLE'][model]
             self.assertEqual(window(model, rate * 15, 10, rate), (rate * 10, 10, 2 / 3))
             self.assertEqual(window(model, rate * 5, 10, rate), (rate * 5, 5, 1))
+
+    def test_pause_and_mute_skip_preview_work_but_preserve_required_review(self):
+        self.env['_note_prompt'] = Mock()
+        self.env['torch'] = SimpleNamespace(no_grad=nullcontext)
+        for paused, muted, review in ((True, False, False), (True, True, True), (False, True, False)):
+            with self.subTest(paused=paused, muted=muted, review=review):
+                owner = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
+                owner.model_name = 'Wan21'
+                owner._apply_live = Mock(return_value=True)
+                owner._show_video = True
+                owner._play_audio = True
+                owner._paused, owner._muted = paused, muted
+                owner._review_use = False
+                owner._review_needs = review
+                owner.max_seconds, owner.rate = 5, 4
+                owner._process_taesd_batch = Mock(return_value=(['frame'], 4))
+                owner._decode_preview_audio = Mock()
+                owner._emit_jpegs = Mock()
+                owner._save_full_review = Mock()
+                owner.server = SimpleNamespace(last_node_id="1", client_id="client", send_sync=Mock())
+                latent = Mock(ndim=4)
+                latent.size.return_value = 20
+                latent.__getitem__ = Mock(return_value=latent)
+                latent.detach.return_value.clone.return_value = latent
+                owner.decode_latent_to_preview_image('JPEG', latent)
+                owner._decode_preview_audio.assert_not_called()
+                if paused:
+                    owner.server.send_sync.assert_called_once_with(
+                        "PM_latentpreview_clip", {"id": "1", "picture": True, "placeholder": True}, "client")
+                    owner._process_taesd_batch.assert_not_called()
+                    owner._emit_jpegs.assert_not_called()
+                else:
+                    owner._process_taesd_batch.assert_called_once()
+                    owner._emit_jpegs.assert_called_once()
+                if review:
+                    owner._save_full_review.assert_called_once_with(latent, 20)
+                else:
+                    owner._save_full_review.assert_not_called()
+
+    def test_live_user_pause_applies_to_every_sampler_and_max_survives(self):
+        owner = self.previewer
+        owner._queued = {}
+        owner.max_seconds, owner.max_res, owner.rate = 5, 512, 4
+        owner._audio_name = Mock(return_value="")
+        owner._audio_vae_name = ""
+        owner.server = SimpleNamespace(last_node_id="1:2")
+        owner._lowmem_preview_res = 512
+        owner._temporal_oom_res = 768
+        self.env['update_live_settings']({'paused': True, 'muted': True, 'max_res': 0})
+        owner._apply_live()
+        self.assertTrue(owner._paused)
+        self.assertTrue(owner._muted)
+        self.assertEqual(owner.max_res, 0)
+        self.assertIsNone(owner._lowmem_preview_res)
+        self.assertIsNone(owner._temporal_oom_res)
+        # A menu post must not discard the independently posted transport state.
+        self.env['update_live_settings']({'seconds': 10})
+        owner._apply_live()
+        self.assertTrue(owner._paused)
+        owner.server.last_node_id = "3"
+        owner._apply_live()
+        self.assertTrue(owner._paused)
+        self.assertTrue(owner._muted)
+        self.env['update_live_settings']({'paused': False, 'muted': False})
+        owner._apply_live()
+        self.assertFalse(owner._paused)
+        self.assertFalse(owner._muted)
+        owner._jpeg_loop = owner._video_started = owner._video_idle = owner._audio_idle = True
+        self.env['update_live_settings']({'seconds': 5})
+        owner._apply_live()
+        self.assertTrue(owner._jpeg_loop)
+        self.env['update_live_settings']({'client_ready': True})
+        owner._apply_live()
+        self.assertFalse(owner._jpeg_loop)
+        self.assertFalse(owner._video_started)
+        self.assertFalse(owner._video_idle)
+        self.assertFalse(owner._audio_idle)
+
+    def test_paused_sampler_announces_a_clickable_placeholder_once_without_reading_latents(self):
+        owner = self.previewer
+        owner.model_name = 'Wan21'
+        owner._apply_live = Mock(return_value=True)
+        owner._show_video = True
+        owner._play_audio = True
+        owner._paused = owner._muted = True
+        owner._review_use = owner._review_needs = False
+        owner.server = SimpleNamespace(last_node_id="1:2", client_id="client", send_sync=Mock())
+        self.env['_note_prompt'] = Mock()
+        for _ in range(2):
+            owner.decode_latent_to_preview_image("JPEG", object())
+        owner.server.send_sync.assert_called_once_with(
+            "PM_latentpreview_clip", {"id": "1:2", "picture": True, "placeholder": True}, "client")
+        owner.server.send_sync.reset_mock()
+        owner._show_video = False
+        owner._audio_enabled = True
+        owner._audio_idle = False
+        for _ in range(2):
+            owner.decode_latent_to_preview_image("JPEG", object())
+        owner.server.send_sync.assert_called_once_with(
+            "PM_latentpreview_clip", {"id": "1:2", "picture": False}, "client")
+        owner._show_video = True
+        owner.server.send_sync.reset_mock()
+        latent = SimpleNamespace(shape=(1, 4, 3, 64, 128))
+        for _ in range(2):
+            owner.decode_latent_to_preview_image("JPEG", latent)
+        owner.server.send_sync.assert_called_once_with(
+            "PM_latentpreview_clip", {"id": "1:2", "picture": True, "placeholder": True, "aspect_ratio": 2}, "client")
+        latent.shape = (1, 4, 3, 64, 32)
+        owner.decode_latent_to_preview_image("JPEG", latent)
+        self.assertEqual(owner.server.send_sync.call_count, 2)
+        self.assertEqual(owner.server.send_sync.call_args.args[1]["aspect_ratio"], 0.5)
+        owner._show_video = False
+        owner.server.send_sync.reset_mock()
+        for _ in range(2):
+            owner.decode_latent_to_preview_image("JPEG", latent)
+        owner.server.send_sync.assert_called_once_with(
+            "PM_latentpreview_clip", {"id": "1:2", "picture": False, "aspect_ratio": 0.5}, "client")
+
+    def test_new_prompt_discards_audio_cache_but_sampler_handoffs_reuse_it(self):
+        self.env.update(_clip_prompt='run1', _audio_cache={'audio': object()},
+                        _last_clip=object(), _review_full_clip=object())
+        self.env['_current_prompt_id'] = Mock(return_value='run1')
+        cached = self.env['_audio_cache']
+        self.env['_note_prompt']()
+        self.assertIs(self.env['_audio_cache'], cached)
+        self.env['_current_prompt_id'].return_value = 'run2'
+        self.env['_note_prompt']()
+        self.assertIsNone(self.env['_audio_cache'])
+        self.assertIsNone(self.env['_last_clip'])
+
+    def test_audio_cache_compares_contents_and_invalidates_vae_scale_and_window(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise real audio tensors")
+        torch = _torch
+        self.env['torch'] = torch
+        management = ModuleType('comfy.model_management')
+        management.load_models_gpu = Mock()
+        class Vae:
+            pass
+        vae = Vae()
+        vae.patcher, vae.vae_dtype, vae.device = object(), torch.float32, 'cpu'
+        vae.memory_used_decode = Mock(return_value=1)
+        vae.first_stage_model = SimpleNamespace(decode=Mock(return_value=torch.zeros(1, 1, 80)),
+                                               output_sample_rate=32000)
+        vae.process_output = lambda wave: wave
+        self.env['find_workflow_vae'] = Mock(return_value=vae)
+        raw = torch.zeros(2, 32, 2, 20)
+        def owner(name='MiniMaxH3AV', scale=1.0):
+            previewer = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
+            previewer.model_name = name
+            previewer._audio_enabled, previewer._audio_dead = True, False
+            previewer._audio_vae_name = 'audio.safetensors'
+            previewer._audio_latent = raw.clone()
+            previewer._model_patcher = SimpleNamespace(get_model_object=lambda key: SimpleNamespace(audio_scale=scale))
+            return previewer
+        with patch.dict(sys.modules, {'comfy.model_management': management}):
+            first = owner()
+            audio = first._decode_preview_audio(0.5)
+            self.assertIsNotNone(audio)
+            vae.memory_used_decode.assert_called_once_with((1, 32, 2, 10), torch.float32)
+            for _ in range(3):
+                self.assertIs(owner('MiniMaxH3Video')._decode_preview_audio(0.5), audio)
+            vae.first_stage_model.decode.assert_called_once()
+            management.load_models_gpu.assert_called_once()
+            self.assertEqual(self.env['_audio_cache']['latent'].device.type, 'cpu')
+            first._audio_latent[1].fill_(10)  # Ignored batch item must not invalidate.
+            self.assertIs(first._decode_preview_audio(0.5), audio)
+            first._audio_latent[0, 0, 0, 0] = 1
+            self.assertIsNot(first._decode_preview_audio(0.5), audio)
+            self.assertEqual(vae.first_stage_model.decode.call_count, 2)
+            owner(scale=2)._decode_preview_audio(0.5)
+            self.assertEqual(vae.first_stage_model.decode.call_count, 3)
+            owner(scale=2)._decode_preview_audio(1)
+            self.assertEqual(vae.first_stage_model.decode.call_count, 4)
+            other = Vae()
+            other.__dict__.update(vae.__dict__)
+            self.env['find_workflow_vae'].return_value = other
+            owner(scale=2)._decode_preview_audio(1)
+            self.assertEqual(vae.first_stage_model.decode.call_count, 5)
+            self.env['_audio_cache'] = None
+            owner(scale=2)._decode_preview_audio(1)
+            self.assertEqual(vae.first_stage_model.decode.call_count, 6)
+
+    def test_max_bypasses_both_latent_and_picture_downscaling(self):
+        self.previewer.max_res = 0
+        picture = SimpleNamespace(width=1536, height=1024)
+        self.assertIs(self.previewer._resize_preview(picture), picture)
+        latent = object()
+        self.assertIs(self.env['_shrink_spatial'](latent, 16, 0), latent)
+
+    def test_resolution_choices_reduce_real_decode_shapes_and_max_keeps_full_size(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise actual decode dimensions")
+        torch = _torch
+        from PIL import Image
+        self.env.update(torch=torch, F=torch.nn.functional, Image=Image)
+        latent = torch.zeros(2, 4, 96, 160)
+        owner = self.previewer
+        owner.model_name = 'Wan21'
+        owner.is_video_taesd = True
+        decoded_shapes = []
+        def decode(samples, full):
+            decoded_shapes.append(tuple(samples.shape))
+            return torch.zeros(2, samples.shape[-2] * 8, samples.shape[-1] * 8, 3)
+        owner.taesd = SimpleNamespace(upscale_ratio=8, decode_video=decode)
+        for cap in (256, 512, 1024, 0):
+            owner.max_res = cap
+            images = owner._process_taesd_batch(latent)
+            self.assertEqual(len(images), 2)
+            if cap:
+                self.assertEqual(max(images[0].size), cap)
+                self.assertEqual(max(decoded_shapes[-1][-2:]) * 8, min(1280, int(round(cap * 1.5))))
+            else:
+                self.assertEqual(images[0].size, (1280, 768))
+                self.assertEqual(decoded_shapes[-1], (1, 4, 2, 96, 160))
+        owner.max_res = 512
+        images = owner._process_taesd_batch(latent, limit=False)
+        self.assertEqual(images[0].size, (1280, 768))
+        images = owner._process_taesd_batch(latent[:, :, :16, :32])
+        self.assertEqual(images[0].size, (256, 128))
+        self.assertEqual(decoded_shapes[-1], (1, 4, 2, 16, 32))
+
+    def test_larger_preview_decode_oom_falls_back_to_display_budget_without_repeating_larger_attempt(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise actual decoder tensors")
+        from PIL import Image
+        self.env.update(torch=_torch, F=_torch.nn.functional, Image=Image)
+        owner = self.previewer
+        owner.model_name, owner.max_res, owner.is_video_taesd = 'Wan21', 512, True
+        owner._opt = Mock(return_value=8)
+        decoded_sizes = []
+        per_frame_sizes = []
+        fail_all = False
+        def decode(samples, full):
+            decoded_sizes.append(samples.shape[-1] * 16)
+            if samples.shape[-1] * 16 > 512 or fail_all:
+                raise _torch.OutOfMemoryError("simulated decode budget limit")
+            return _torch.zeros(2, samples.shape[-2] * 16, samples.shape[-1] * 16, 3)
+        def frame(samples):
+            per_frame_sizes.append(samples.shape[-1] * 16)
+            return _torch.zeros(1, 3, samples.shape[-2] * 16, samples.shape[-1] * 16)
+        owner.taesd = SimpleNamespace(upscale_ratio=16, decode_video=decode, decode=frame)
+        latent = _torch.zeros(2, 4, 48, 80)
+        for _ in range(3):
+            frames, rate = owner._process_taesd_batch(latent, window_seconds=1)
+            self.assertEqual(len(frames), 2)
+            self.assertEqual(rate, 2)
+            self.assertEqual(max(frames[0].size), 512)
+        self.assertEqual(decoded_sizes, [768, 512, 512])
+        self.assertEqual(per_frame_sizes, [512, 512])
+        fail_all = True
+        for _ in range(2):
+            frames, rate = owner._process_taesd_batch(latent, window_seconds=1)
+            self.assertEqual(len(frames), 2)
+        self.assertEqual(decoded_sizes, [768, 512, 512, 512])
+        self.assertEqual(owner._lowmem_preview_res, 512)
+
+    def test_larger_per_frame_decode_oom_retries_and_remembers_display_budget(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise actual decoder tensors")
+        from PIL import Image
+        self.env.update(torch=_torch, F=_torch.nn.functional, Image=Image)
+        owner = self.previewer
+        owner.model_name, owner.max_res, owner.is_video_taesd = 'Wan21', 512, True
+        owner._opt = Mock(return_value=8)
+        decoded_sizes = []
+        def decode(samples):
+            decoded_sizes.append(samples.shape[-1] * 16)
+            if samples.shape[-1] * 16 > 512:
+                raise _torch.OutOfMemoryError("simulated frame budget limit")
+            return _torch.zeros(1, 3, samples.shape[-2] * 16, samples.shape[-1] * 16)
+        owner.taesd = SimpleNamespace(upscale_ratio=16, decode=decode)
+        for _ in range(2):
+            frames, rate = owner._process_taesd_batch(_torch.zeros(2, 4, 48, 80), window_seconds=1)
+            self.assertEqual(len(frames), 2)
+            self.assertEqual(max(frames[0].size), 512)
+        self.assertEqual(decoded_sizes, [768, 512, 512, 512, 512])
+
+    def test_temporal_oom_fallback_keeps_rgb_and_retries_only_after_resolution_changes(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise actual decoder tensors")
+        from PIL import Image
+        self.env.update(torch=_torch, F=_torch.nn.functional, Image=Image)
+        owner = self.previewer
+        owner.model_name, owner.max_res, owner.is_video_taesd = 'Wan21', 512, True
+        owner._opt = Mock(return_value=8)
+        rgb = _torch.zeros(1, 3, 8, 8)
+        rgb[:, 0] = 1
+        owner.taesd = SimpleNamespace(
+            upscale_ratio=1,
+            decode_video=Mock(side_effect=_torch.OutOfMemoryError("simulated bulk allocation failure")),
+            decode=Mock(return_value=rgb),
+        )
+        latent = _torch.zeros(2, 4, 8, 8)
+        for _ in range(2):
+            frames, rate = owner._process_taesd_batch(latent, window_seconds=1)
+            self.assertEqual(len(frames), 2)
+            self.assertEqual(rate, 2)
+            self.assertEqual(frames[0].mode, "RGB")
+            self.assertEqual(frames[0].getpixel((0, 0)), (255, 0, 0))
+        self.assertEqual(owner.taesd.decode_video.call_count, 1)
+        owner.max_res = 256
+        owner._process_taesd_batch(latent, window_seconds=1)
+        self.assertEqual(owner.taesd.decode_video.call_count, 2)
+        owner._process_taesd_batch(latent, full=True, limit=False)
+        self.assertEqual(owner.taesd.decode_video.call_count, 3)
+
+    def test_per_frame_preview_oom_skips_update_but_does_not_hide_review_failure(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise actual decoder tensors")
+        self.env.update(torch=_torch, F=_torch.nn.functional)
+        owner = self.previewer
+        owner.model_name, owner.max_res, owner.is_video_taesd = 'Wan21', 512, True
+        owner.taesd = SimpleNamespace(
+            upscale_ratio=1,
+            decode_video=Mock(side_effect=_torch.OutOfMemoryError("simulated bulk allocation failure")),
+            decode=Mock(side_effect=_torch.OutOfMemoryError("simulated frame allocation failure")),
+        )
+        latent = _torch.zeros(2, 4, 8, 8)
+        self.assertEqual(owner._process_taesd_batch(latent, window_seconds=1), ([], 1))
+        with self.assertRaises(_torch.OutOfMemoryError):
+            owner._process_taesd_batch(latent, full=True, limit=False)
+
+    def test_video_fallback_encodes_rgb_audio_clip_for_injected_and_core_decoder_shapes(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise actual decoder tensors")
+        try:
+            import av
+        except ModuleNotFoundError as error:
+            if error.name != "av":
+                raise
+            self.skipTest("Run with ComfyUI's Python runtime to exercise real MP4 encoding")
+        import numpy as np
+        from PIL import Image
+        self.env.update(torch=_torch, F=_torch.nn.functional, Image=Image, os=os)
+        owner = self.previewer
+        owner.model_name, owner.max_res, owner.is_video_taesd = 'Wan21', 512, True
+        owner._opt = Mock(return_value=8)
+        rgb = _torch.zeros(1, 3, 16, 16)
+        rgb[:, 0] = 1
+        folder_paths = ModuleType('folder_paths')
+        with TemporaryDirectory() as temp, patch.dict(sys.modules, {'folder_paths': folder_paths}):
+            folder_paths.get_temp_directory = lambda: temp
+            for decoded in (rgb, rgb.movedim(1, -1).unsqueeze(1)):
+                with self.subTest(shape=tuple(decoded.shape)):
+                    owner.taesd = SimpleNamespace(decode=Mock(return_value=decoded))
+                    frames, rate = owner._process_taesd_batch(_torch.zeros(2, 4, 16, 16), window_seconds=1)
+                    audio = (np.zeros((1, 24000), dtype=np.float32), 24000)
+                    path = self.env['_write_preview_clip'](frames, rate, audio)
+                    self.assertIsNotNone(path)
+                    with av.open(path) as clip:
+                        self.assertEqual(len(clip.streams.video), 1)
+                        self.assertEqual(len(clip.streams.audio), 1)
+                        pixels = next(clip.decode(video=0)).to_ndarray(format="rgb24")
+                        self.assertEqual(pixels.shape, (16, 16, 3))
+                        self.assertGreater(int(pixels[0, 0, 0]), 240)
+                        self.assertLess(int(pixels[0, 0, 1]), 10)
+
+    def test_tiny_video_decoders_keep_preview_pixels_on_cpu_instead_of_stacking_on_gpu(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise actual decoder tensors")
+        self.env['torch'] = _torch
+        flat = self.env['_FlatTAEDecoder'].__new__(self.env['_FlatTAEDecoder'])
+        gpu_frame = Mock()
+        gpu_frame.movedim.return_value = gpu_frame
+        gpu_frame.to.return_value = _torch.zeros(8, 8, 3)
+        flat.decode = Mock(return_value=[gpu_frame])
+        frames = flat.decode_video(_torch.zeros(1, 4, 2, 8, 8))
+        self.assertEqual(frames.device.type, "cpu")
+        self.assertEqual(tuple(frames.shape), (2, 8, 8, 3))
+
+        temporal = self.env['_TAEHVDecoder'].__new__(self.env['_TAEHVDecoder'])
+        temporal.device, temporal.dtype = "cuda:0", _torch.float16
+        output = Mock()
+        output.to.return_value = _torch.zeros(1, 3, 2, 8, 8)
+        temporal.model = SimpleNamespace(decode=Mock(return_value=output))
+        latent = Mock(device="cuda:0")
+        frames = temporal._decode(latent)
+        self.assertEqual(frames.device.type, "cpu")
+        output.to.assert_called_once_with(device="cpu", dtype=_torch.float32)
+
+    def test_flat_video_fallback_decodes_a_single_temporal_frame_as_rgb(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise actual decoder tensors")
+        from PIL import Image
+        self.env.update(torch=_torch, Image=Image)
+        flat = self.env['_FlatTAEDecoder'].__new__(self.env['_FlatTAEDecoder'])
+        flat.device, flat.dtype = "cpu", _torch.float32
+        flat.model = _torch.nn.Conv2d(4, 3, 1)
+        with _torch.no_grad():
+            flat.model.weight.zero_()
+            flat.model.bias.copy_(_torch.tensor([1, 0, 0]))
+            self.previewer.taesd, self.previewer.is_video_taesd = flat, True
+            image = self.previewer.decode_single_frame(_torch.zeros(1, 4, 8, 8))
+        self.assertEqual(image.mode, "RGB")
+        self.assertEqual(image.size, (8, 8))
+        self.assertEqual(image.getpixel((0, 0)), (255, 0, 0))
+
+    def test_muted_audio_only_exposes_unmute_control_without_decoding(self):
+        owner = self.previewer
+        owner.model_name = 'MiniMaxH3AV'
+        owner._apply_live = Mock(return_value=True)
+        owner._paused, owner._muted = False, True
+        owner._show_video, owner._play_audio = False, True
+        owner._review_use, owner._review_needs = False, False
+        owner._audio_enabled, owner._audio_idle = True, False
+        owner.server = SimpleNamespace(last_node_id="1", client_id="client", send_sync=Mock())
+        owner._decode_preview_audio = Mock()
+        self.env['_note_prompt'] = Mock()
+        for _ in range(2):
+            owner.decode_latent_to_preview_image('JPEG', Mock())
+        owner._decode_preview_audio.assert_not_called()
+        owner.server.send_sync.assert_called_once_with(
+            "PM_latentpreview_clip", {"id": "1", "picture": False}, "client")
+
+    def test_muting_after_an_audio_clip_restarts_the_jpeg_preview_loop(self):
+        owner = self.previewer
+        owner._suppress_preview = False
+        owner._jpeg_loop = True
+        owner._jpeg_timing = (1, 4)
+        owner.server = SimpleNamespace(last_node_id="1", client_id="client", send_sync=Mock())
+        owner._send_preview_frame = Mock()
+        self.env.update(os=os, time=SimpleNamespace(time=lambda: 1))
+        owner._announce_clip('/tmp/fb_latent_preview.mp4', 4)
+        self.assertFalse(owner._jpeg_loop)
+        owner._emit_jpegs(['frame'], 4)
+        self.assertEqual(owner.server.send_sync.call_args.args[0], 'PM_latentpreview')
+        owner._send_preview_frame.assert_called_once_with('frame', 0, 1)
 
     def test_jpeg_timing_is_resent_when_live_duration_or_rate_changes(self):
         owner = self.previewer
@@ -487,6 +1036,7 @@ class LatentPreviewTests(unittest.TestCase):
         self.assertFalse(on(0))
         keys = self.env['_LIVE_KEYS']
         self.assertIn('preview_video', keys)
+        self.assertIn('preview_images', keys)
         self.assertIn('preview_audio', keys)
 
     def test_review_clip_is_written_on_the_last_step(self):

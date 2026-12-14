@@ -2,11 +2,13 @@
 
 A grab bag of handy ComfyUI nodes I built for my own workflows and figured someone else might enjoy too. Video saving, universal switches, LoRA helpers, animated latent previews, Crop tool and whatever else I end up needing next.
 
-## UI update
+## Appearance
 
-**1.6.0** brings a new look, shared with Prompt Manager and H3 RefMod Picker. Same colours, same buttons, same file browser, so the three add-ons finally feel like one set, on the classic canvas and in Nodes 2.0. Load Image+ changed the most: crop, pad, rotate and scale right on the node. Your old workflows still open. This is a big change, so if something feels off, it will get fixed.
+**UI update in 1.6.0:** FBnodes has a refreshed look across its nodes.
 
-What moved, node by node: [docs/README.md](docs/README.md).
+FBnodes shares its appearance and file browser with Prompt Manager and H3 RefMod Picker on the classic canvas and in Nodes 2.0.
+
+For a quick guide to the nodes, see [docs/README.md](docs/README.md).
 
 ## Canvas Tweaks
 
@@ -40,7 +42,7 @@ Save images with date-token filenames, output/temp switching, an optional Compar
 - **Compare**: hover the preview to wipe between the image and the Compare input; a grid shows a whole batch
 - **Job queue and Assets**: saved images are reported through ComfyUI's standard image output, like the built-in Save Image node. Compare images stay separate.
 - **Filename tokens**: same as Save Video+
-- **Metadata**: Uses ComfyUI's advanced image encoders and metadata writers for the new formats. Requires a ComfyUI version with Save Image (Advanced); the original 8-bit PNG path remains available on older versions.
+- **Metadata**: EXR, AVIF and 16-bit PNG use ComfyUI's advanced image encoders and metadata writers and require a ComfyUI version with Save Image (Advanced); 8-bit PNG remains available on older versions.
 - **Preview**: The temp folder is created if missing for Save off, Review, Compare, and format previews. EXR and AVIF use separate 8-bit PNG input-tensor previews in temp. These are not color-managed HDR previews and do not alter the saved files.
 - **EXR workflow import**: Drop an EXR containing `workflow` or `prompt` header metadata onto ComfyUI to restore it through the normal JSON importer. FBnodes adds this reader because the core file-drop metadata reader does not currently handle EXR.
 
@@ -130,6 +132,7 @@ LoRA loader/applier with the same searchable grouped dropdown UX as the other Lo
 Pick LoRAs by thumbnail image instead of scrolling through filenames.
 
 - **Image browser**: Opens a thumbnail file browser pointing at your LoRA folder; shows matching images (`webp`, `jpg`, `png`) that share the same path/name as the LoRA
+- **Previous / Next**: ‹ › beside LoRA, or ← / → with the pointer over the node, cycle through the current folder
 - **LoRA resolution**: Selecting an image resolves the corresponding `.safetensors` LoRA automatically
 - **Stack friendly**: Accepts an incoming `LORA_STACK` and appends the picked LoRA, or returns a single-entry stack
 - **Numeric strength**: Quick numeric input sets both model and clip strength
@@ -213,7 +216,7 @@ Memory-efficient video inspector/extractor for VIDEO inputs.
 
 - Metadata-first by default (does not decode frames/audio/latent unless those outputs are connected)
 - Internal chunked frame decoding uses a fixed chunk size of 128 to reduce memory needs.
-- Outputs: `images`, `audio`, `fps`, `filepath`, `latent`, `width`, `height`, `frame_count`, `duration`
+- Outputs: `images`, `audio`, `fps`, `filepath`, `latent`, `width`, `height`, `frame_count`, `duration`, `video_info`
 - Automatically loads matching `.latent` file if one exists beside the video
 
 ### Audio Mono to Stereo
@@ -231,12 +234,13 @@ Boolean switch — passes through `on_true` or `on_false` based on a condition t
 
 - Uses a normal boolean `condition` input
 
-### Seed
-Outputs an integer seed. The number and two icon buttons sit on one row.
+### Seed+
+Outputs an integer seed with controls for choosing and randomizing it.
 
-- The number takes the row. **Random** (the die) and **New** are square buttons beside it, icon only. Random turns blue while it picks a new seed before each queue. The number left in the field is the one that ran
+- Existing nodes keep their saved size and can be resized smaller
+- **Random** (the die) picks a new seed before each queue and turns blue when enabled. **New** picks a seed immediately. The field shows the seed that ran
 - A linked seed wins, and both buttons go idle
-- The browser does the rolling, so a saved image and the field show the same seed
+- Saved images and the field show the same seed
 
 ### If Any
 Returns a boolean based on whether an optional any-type input is truthy.
@@ -332,15 +336,48 @@ Rules and limits:
 - Rejects unsafe values (absolute paths or traversal-like paths)
 
 ## Animated Latent Preview
-Provides animated video previews during KSampler execution for video models (Wan, LTX, MiniMax). Compatible with VideoHelperSuite — automatically defers if VHS is installed.
+Provides live sampler previews for video (Wan, LTX, MiniMax), audio and image models (including Krea2 and MOSS Image). Compatible with VideoHelperSuite — automatically defers if VHS is installed.
+
+**At a glance**
+
+- **Small memory footprint**: video previews use tiny preview VAEs, decode only a short leading window at a capped resolution, and keep decoded frames on the CPU. Unchanged audio is reused between samplers instead of being decoded again. If a preview runs out of GPU memory, it reduces its decode size or skips that preview update; it does not abort sampling.
+- **Pause for faster generation**: clicking a video or audio preview pauses it. While paused, FBnodes skips video/audio preview decoding and transmission, so sampling continues with less preview overhead. Muting skips audio decoding and audio/video clip encoding. The pause applies to video/audio previews across samplers and runs until you click to resume.
+- **Image previews at full speed**: images ignore video/audio pause, seconds, resolution and frame-rate limits. They decode at full size on every step, without a black placeholder or pause overlay.
+- **Clear status**: a new run clears old video previews. Standard samplers show a blank area matching the input latent's aspect ratio before the first sampling step, including when paused; other samplers show it on their first preview callback. A rotating icon indicates that a fresh preview or sound is being prepared.
+- **Preview-method warning**: if ComfyUI's **Live preview method** is **None** or **Latent2RGB**, the menu shows a yellow warning and badges its icon. Choose **TAESD** or **Auto** in **Settings > Execution > Live preview method** for fast-VAE, true-color previews.
+- **Automatic preview VAEs**: missing default MiniMax, LTX, Krea2 and MOSS Image preview VAEs are downloaded to `vae_approx` on first use.
+
+Pausing or muting only affects previews. It does not pause sampling or prevent Video Review from receiving a clip it needs. The memory and speed savings depend on your model, resolution and hardware.
+
+### Details
 
 The preview shows a configurable leading slice of the video, re-decoded every sampling step so you watch that segment progressively sharpen as denoising progresses.
 
 Seconds are capped at the available clip length. MiniMax uses its native 17-frame/5-latent timing grid, and playback preserves the selected duration even if a tiny VAE produces fewer frames. Changes to seconds or frame rate take effect on the next sampling step.
 
-The preview menu's seconds, resolution and frame-rate limits apply **only to video**. Image models (including Krea2 and MOSS Image) decode at the full latent size on every sampling step, without frame-rate throttling or dropping images from the batch. Image batches cycle independently of the video frame-rate setting.
+The preview menu's seconds, resolution and frame-rate limits apply **only to video**. Image models (including Krea2 and MOSS Image) decode at the full latent size on every sampling step, without frame-rate throttling or dropping images from the batch. Image batches cycle independently of the video frame-rate setting, stopping on sampler handoff or when the run ends.
+
+The menu has independent **Images**, **Video** and **Audio** toggles. Turning off Video no longer disables image previews; Images defaults to on, including for older workflows.
+
+Video resolution uses **Max / 1024 / 512 / 256** (default 512). The selected size caps the displayed long side. Tiny VAEs decode up to 50% larger first (768 for a 512 preview), without upscaling the original latent, then downsample the decoded pixels for better detail. This uses more decoding memory; Max still decodes at full size without resizing. Existing custom resolutions are preserved until you choose a preset. Image previews remain full-size.
+
+**Pause** skips video/audio sampler-preview decoding and transmission; **mute** skips audio decoding and audio/video MP4 encoding while video previews continue. Image previews are unaffected. The last preview stays available, and resume/unmute refreshes on the next sampling callback. Previously loaded sound can play immediately; without it, unmuting waits for the next callback and decode. These controls do not stop sampling or prevent a clip required by Video Review from being generated.
+
+A user pause applies to video/audio previews across samplers and remains active across new runs until you click a video/audio preview to resume (or reload the browser). Automatic pauses during sampler handoffs and Video Review do not override that choice.
+
+At the start of a new run, old video previews are cleared. Standard video samplers open a blank preview area using the input latent's aspect ratio before the first sampling step, including when paused; other sampler paths open it at their first preview callback. Paused audio-only previews also show the pause mark and can be clicked to resume. Existing previews remain available across sampler stages within the same run. Image samplers display their first image without a placeholder or pause controls.
+
+The initial unknown-size black frame is square, with no workflow-based ratio guesses. It updates to the actual latent's spatial aspect ratio without decoding. An unpaused empty preview shows a continuously rotating refresh icon until content arrives.
+
+Resuming video during sampling shows a rotating refresh icon until a newly received frame or clip is displayed, even while the cached preview continues playing. Replaying cached frames does not clear it. Resuming a cached video after the run has finished needs no refresh indicator. Unmuting without cached audio also shows the icon; when video is already visible, waiting for audio replaces the speaker icon instead of covering the picture.
+
+Unchanged audio is reused across samplers within the same generation using an exact comparison of the selected audio-latent window. A single CPU cache holds the comparison snapshot and waveform, with no cached GPU tensors; changes to the latent, selected VAE, audio scaling or window trigger decoding again. A new generation clears the cache. Audio is sliced to the requested window and first batch item before cloning, and video tiny-VAE latents are downscaled before cloning.
+
+Decoded tiny-VAE video frames stay on the CPU instead of accumulating on the GPU. If the larger temporal decode runs out of memory, that sampler returns to the selected display-size decode budget, with a warning. Its fallback clones only one latent frame at a time; the next callback can retry temporal decoding at the reduced size. If that also fails, subsequent callbacks use per-frame previews without repeatedly attempting the failed bulk decode. Changing the resolution retries the larger decode. If even a single-frame sampler preview cannot fit, that update is skipped with a warning rather than stopping sampling. Full Video Review decoding remains separate; lowering video resolution to 512 or 256 can help when GPU memory is nearly exhausted.
 
 Enable in ComfyUI Settings: **FBnodes > Video Sampling > Animated Latent Preview**
+
+ComfyUI's **Settings > Execution > Live preview method** must also allow previews. The menu shows a yellow warning and an exclamation badge when previews are disabled (with a ghosted icon) or Latent2RGB is selected. Choose **TAESD** or **Auto** for fast-VAE, true-color previews; Latent2RGB remains supported as a faster, lower-quality alternative. The warning respects the UI's live preview method override and the server's startup default.
 
 Audio/video sampler callbacks keep their own preview state, including when multiple samplers are prepared before execution. Switching from a still preview to a sound clip restores video playback and the speaker control. Audio previews require selecting an audio VAE in the preview menu and loading that VAE in the workflow. If that VAE is not available on the first step, the preview retries on later steps instead of disabling audio for the entire sampler.
 

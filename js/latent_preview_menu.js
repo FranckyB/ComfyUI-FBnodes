@@ -21,6 +21,7 @@ const SETTINGS = {
     seconds: "FBnodes.LatentPreviewSeconds",
     maxRes: "FBnodes.PreviewMaxRes",
     fps: "FBnodes.PreviewFps",
+    images: "FBnodes.PreviewImages",
     video: "FBnodes.PreviewVideo",
     audio: "FBnodes.PreviewAudio",
 };
@@ -56,6 +57,48 @@ function folderOf(path, values) {
 }
 
 let panelClose = null;
+let defaultPreviewMethod = null;
+let previewStatusError = false;
+
+function previewMethod() {
+    const selected = read("Comfy.Execution.PreviewMethod");
+    return ["none", "auto", "taesd", "latent2rgb"].includes(selected) ? selected : defaultPreviewMethod;
+}
+
+function previewWarning() {
+    const method = previewMethod();
+    if (method === "none") return "ComfyUI previews are disabled. Enable TAESD (or Auto) in ComfyUI Settings > Execution > Live preview method, then run again.";
+    if (method === "latent2rgb") return "Latent2RGB is active. Enable TAESD (or Auto) in ComfyUI Settings > Execution > Live preview method for fast-VAE, true-color previews.";
+    if (!method && previewStatusError) return "Could not check ComfyUI's preview method. Check Settings > Execution > Live preview method; TAESD or Auto enables fast-VAE previews.";
+    return "";
+}
+
+function paintPreviewWarning() {
+    const text = previewWarning();
+    for (const warning of document.querySelectorAll(".fb-preview-panel .preview-warning")) {
+        warning.textContent = text;
+        warning.hidden = !text;
+    }
+    for (const button of previewButtons()) paintMenuButton(button);
+}
+
+async function refreshPreviewStatus() {
+    try {
+        const response = await api.fetchApi("/fbnodes/latent-preview/status");
+        if (!response.ok) throw new Error(`Preview status request failed (${response.status})`);
+        const data = await response.json();
+        if (!["none", "auto", "taesd", "latent2rgb"].includes(data.preview_method)) {
+            throw new Error("Invalid preview method in server response");
+        }
+        defaultPreviewMethod = data.preview_method;
+        previewStatusError = false;
+    } catch (error) {
+        defaultPreviewMethod = null;
+        previewStatusError = true;
+        console.warn("[FBnodes] Could not check the ComfyUI preview method:", error);
+    }
+    paintPreviewWarning();
+}
 
 function read(id) {
     return app.ui?.settings?.getSettingValue?.(id);
@@ -77,6 +120,7 @@ function post() {
             audio_vae: read("FBnodes.PreviewAudioVae") || "",
             ltx_audio_vae: read("FBnodes.PreviewLtxAudioVae") || "",
             preview_video: read(SETTINGS.video) !== false,
+            preview_images: read(SETTINGS.images) !== false,
             preview_audio: read(SETTINGS.audio) !== false,
         }),
     }).catch(() => {});
@@ -149,7 +193,7 @@ function ensureStyles() {
     const style = document.createElement("style");
     style.id = "fbnodes-preview-menu-css";
     style.textContent = `
-.fb-preview-panel{position:fixed;z-index:${Z_MENU};width:320px;padding:16px 16px 18px;border-radius:10px;background:${T.panel};box-shadow:0 8px 28px rgba(0,0,0,.55);color:${T.inkSoft};font:12px ${FONT}}
+.fb-preview-panel{position:fixed;z-index:${Z_MENU};width:320px;max-height:calc(100vh - 50px);overflow-y:auto;padding:16px 16px 18px;border-radius:10px;background:${T.panel};box-shadow:0 8px 28px rgba(0,0,0,.55);color:${T.inkSoft};font:12px ${FONT}}
 .fb-preview-panel h3{margin:0 0 14px;font:600 13px ${FONT};color:${T.ink}}
 .fb-preview-panel h3.section{margin:0 0 14px}
 .fb-preview-panel .rule{height:1px;margin:16px 0;background:${T.rule}}
@@ -158,6 +202,7 @@ function ensureStyles() {
 .fb-preview-panel .info{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;margin-left:6px;padding:0;border:1px solid ${T.label};border-radius:50%;background:transparent;color:${T.label};font:600 9px/1 ${FONT};cursor:pointer;vertical-align:middle}
 .fb-preview-panel .info:hover{color:${T.ink};border-color:${T.ink}}
 .fb-preview-panel .note{margin:-2px 0 8px;color:${T.label};font:11px/1.45 ${FONT}}
+.fb-preview-panel .preview-warning{margin:-2px 0 12px;color:${T.warnInk};font:11px/1.45 ${FONT}}
 .fb-preview-panel .model .row span{flex:none;width:52px}
 .fb-preview-panel input[type="number"],.fb-preview-panel select{width:112px;box-sizing:border-box;border:none;border-radius:6px;background:${T.fill};color:${T.ink};font:inherit;padding:6px 8px}
 .fb-preview-panel .model .row select{width:auto;flex:1;min-width:0}
@@ -229,10 +274,12 @@ function styleButton(button) {
     button.style.alignSelf = "center";
     button.style.cursor = "pointer";
     button.style.overflow = "hidden";
+    button.style.position = "relative";
 }
 
 function channels() {
     return {
+        images: read(SETTINGS.images) !== false,
         video: read(SETTINGS.video) !== false,
         audio: read(SETTINGS.audio) !== false,
     };
@@ -241,15 +288,23 @@ function channels() {
 function paintMenuButton(button) {
     const target = button || document.getElementById(BUTTON_ID);
     if (!target) return;
-    const { video, audio } = channels();
-    const mode = video && audio ? "both" : video ? "video" : audio ? "audio" : "off";
+    const { images, video, audio } = channels();
+    const picture = images || video;
+    const mode = picture && audio ? "both" : images && video ? "picture" : images ? "images" : video ? "video" : audio ? "audio" : "off";
+    const warning = previewWarning();
     target.title = mode === "off" ? "Latent preview is off"
-        : mode === "video" ? "Latent preview, picture only"
+        : mode === "video" ? "Latent preview, video only"
+        : mode === "images" ? "Latent preview, images only"
+        : mode === "picture" ? "Latent preview, images and video"
         : mode === "audio" ? "Latent preview, sound only"
         : "Latent preview";
-    if (target.dataset.mode === mode) return;
+    if (warning) target.title += `\n${warning}`;
+    if (target.dataset.mode === mode && target.dataset.warning === warning) return;
     target.dataset.mode = mode;
-    target.innerHTML = mode === "video" ? EYE : mode === "audio" ? EAR : mode === "off" ? OFF_ICON : ICON;
+    target.dataset.warning = warning;
+    const icon = picture && !audio ? EYE : mode === "audio" ? EAR : mode === "off" ? OFF_ICON : ICON;
+    target.innerHTML = `<span style="width:100%;height:100%;opacity:${previewMethod() === "none" ? ".4" : "1"}">${icon}</span>`
+        + (warning ? `<span aria-hidden="true" style="position:absolute;top:1px;right:1px;width:12px;height:12px;border-radius:50%;background:${T.warnSoft};color:${T.warnInk};font:bold 11px/12px sans-serif;text-align:center">!</span>` : "");
 }
 
 function channelButton(label, glyph, on, settingId) {
@@ -269,8 +324,12 @@ function channelButton(label, glyph, on, settingId) {
 
 function channelToggles() {
     const row = el("div", "toggles");
-    const { video, audio } = channels();
-    row.append(channelButton("Video", CHIP_EYE, video, SETTINGS.video), channelButton("Audio", CHIP_EAR, audio, SETTINGS.audio));
+    const { images, video, audio } = channels();
+    row.append(
+        channelButton("Images", CHIP_EYE, images, SETTINGS.images),
+        channelButton("Video", CHIP_EYE, video, SETTINGS.video),
+        channelButton("Audio", CHIP_EAR, audio, SETTINGS.audio),
+    );
     return row;
 }
 
@@ -316,6 +375,24 @@ function numberRow(label, settingId, min, max, step, hint) {
     const field = el("div");
     field.append(row, note);
     return field;
+}
+
+function resolutionRow() {
+    const select = el("select");
+    const current = Number(read(SETTINGS.maxRes) ?? 512);
+    const choices = [[0, "Max"], [1024, "1024"], [512, "512"], [256, "256"]];
+    if (current > 0 && !choices.some(([value]) => value === current)) {
+        choices.push([current, `Custom (${current})`]);
+    }
+    for (const [value, label] of choices) {
+        const option = el("option", "", label);
+        option.value = String(value);
+        select.append(option);
+    }
+    select.value = String(current);
+    select.title = "Longest displayed side in pixels. Tiny VAEs decode up to 50% larger, then resize pixels for better detail; memory failures fall back to this size. Max decodes at full size. Video only.";
+    select.addEventListener("change", () => write(SETTINGS.maxRes, Number(select.value)));
+    return labeledRow("Resolution", select);
 }
 
 function groupedSelect(current, files, leading) {
@@ -401,15 +478,19 @@ async function openPanel(anchor) {
     if (!featureEnabled()) return;
     panelClose?.();
     ensureKitCss();
-    const lists = await vaeLists();
+    const [lists] = await Promise.all([vaeLists(), refreshPreviewStatus()]);
     const panel = el("div", "fb-preview-panel");
     panel.append(el("h3", "", "Latent preview"));
+    const warning = el("div", "preview-warning", previewWarning());
+    warning.hidden = !previewWarning();
+    warning.setAttribute("role", "status");
+    panel.append(warning);
     panel.append(channelToggles());
     panel.append(el("div", "rule"));
     panel.append(el("h3", "section", "Video limits"));
     panel.append(el("div", "note", "Images decode at full size on every sampling step. These limits apply only to video."));
     panel.append(numberRow("Seconds", SETTINGS.seconds, 1, 30, 1));
-    panel.append(numberRow("Resolution", SETTINGS.maxRes, 128, 2048, 16));
+    panel.append(resolutionRow());
     panel.append(numberRow("Frame rate", SETTINGS.fps, 1, 30, 1, FRAME_RATE_HINT));
     panel.append(el("div", "rule"));
     panel.append(el("h3", "section", "Preview VAE"));
@@ -420,7 +501,7 @@ async function openPanel(anchor) {
     });
     document.body.append(panel);
     const rect = anchor.getBoundingClientRect();
-    panel.style.top = `${Math.min(rect.bottom + 6, window.innerHeight - panel.offsetHeight - 8)}px`;
+    panel.style.top = `${Math.max(8, Math.min(rect.bottom + 6, window.innerHeight - panel.offsetHeight - 8))}px`;
     panel.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - panel.offsetWidth - 8))}px`;
 
     const close = () => {
@@ -498,6 +579,7 @@ app.registerExtension({
             ensureStyles();
             ensureKitCss();
             post();
+            refreshPreviewStatus();
             const refresh = () => {
                 const buttons = previewButtons();
                 const repath = document.getElementById(REPATH_ID);
@@ -509,6 +591,7 @@ app.registerExtension({
             const observer = new MutationObserver(refresh);
             if (document.body) observer.observe(document.body, { childList: true, subtree: true });
             app.ui?.settings?.addEventListener?.(`${COMFY_MENU_MODE_KEY}.change`, attach);
+            app.ui?.settings?.addEventListener?.("Comfy.Execution.PreviewMethod.change", paintPreviewWarning);
             setInterval(refresh, 1500);
         }
         attach();

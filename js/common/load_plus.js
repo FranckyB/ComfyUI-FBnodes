@@ -231,8 +231,7 @@ export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = ()
     const sourceButtons = [
         { text: "", icon: ICONS.chevronLeft, title: "Previous file (or press ← with the pointer over the node)", onClick: (node) => step(node, -1) },
         { text: "", icon: ICONS.chevronRight, title: "Next file (or press → with the pointer over the node)", onClick: (node) => step(node, 1) },
-        // The way in for most files: the suite's blue action button, named.
-        { text: "Browse", icon: ICONS.folder, soft: true, title: "Browse files anywhere on disk", onClick: (node) => openBrowser(node) },
+        { text: "", icon: ICONS.folder, primary: true, title: "Browse files anywhere on disk", onClick: (node) => openBrowser(node) },
     ];
 
     return { isFile, sourceFolder, current, refreshOptions, seal, setFile, openBrowser, step, upload, absolutePath, track, hoveredNode, sourceButtons, openPreview };

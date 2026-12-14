@@ -175,14 +175,16 @@ _FORMAT_TO_INJECTION = {
 _hook_installed = False
 _original_get_previewer = None
 _original_prepare_callback = None
+_original_guider_sample = None
 _routes_ready = False
 
 # Settings the top-bar menu posts. A queued prompt's workflow extra is the
 # fallback until the page has posted, and a later post wins on the next step.
 _live_settings = {}
+_preview_client_revision = 0
 _download_lock = Lock()
 _download_attempted = set()
-_LIVE_KEYS = ("enabled", "seconds", "max_res", "fps", "audio_vae", "ltx_audio_vae", "preview_video", "preview_audio")
+_LIVE_KEYS = ("enabled", "seconds", "max_res", "fps", "audio_vae", "ltx_audio_vae", "preview_images", "preview_video", "preview_audio", "paused", "muted")
 
 # filename -> weakref of the VAE the workflow loader already built.
 _workflow_vaes = {}
@@ -190,12 +192,15 @@ _active_previewer = None
 _last_clip = None
 _review_full_clip = None
 _clip_prompt = None
+_audio_cache = None
 
 
 def update_live_settings(data):
-    global _live_settings
+    global _live_settings, _preview_client_revision
     if not isinstance(data, dict):
         return
+    if data.get("client_ready") is True:
+        _preview_client_revision += 1
     merged = dict(_live_settings)
     for key in _LIVE_KEYS:
         if key in data:
@@ -409,13 +414,14 @@ def _current_prompt_id():
 
 def _note_prompt():
     """Drop the previous run's clip when a new prompt starts sampling."""
-    global _clip_prompt, _last_clip, _review_full_clip
+    global _clip_prompt, _last_clip, _review_full_clip, _audio_cache
     prompt_id = _current_prompt_id()
     if prompt_id is None or prompt_id == _clip_prompt:
         return
     _clip_prompt = prompt_id
     _last_clip = None
     _review_full_clip = None
+    _audio_cache = None
 
 
 def playback_rate(frame_count, nominal, sample_rate=0, sample_count=0):
@@ -526,6 +532,13 @@ import latent_preview as _latent_preview_module
 import nodes
 
 
+def _latent_aspect_ratio(latent):
+    shape = getattr(latent, "shape", ())
+    if isinstance(shape, (tuple, list)) and len(shape) >= 4 and shape[-2] > 0 and shape[-1] > 0:
+        return int(shape[-1]) / int(shape[-2])
+    return None
+
+
 class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
     """
     Wraps the standard latent previewer to provide animated video previews.
@@ -533,7 +546,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
     instead of static images.
     """
 
-    def __init__(self, previewer, rate=8, server_instance=None, model_name=None, max_seconds=5, injection_file=None, inject_enabled=True, max_res=512, playback_fps=8, audio_vae="", ltx_audio_vae="", review_use_preview=False, review_needs_clip=False, preview_video=True, preview_audio=True):
+    def __init__(self, previewer, rate=8, server_instance=None, model_name=None, max_seconds=5, injection_file=None, inject_enabled=True, max_res=512, playback_fps=8, audio_vae="", ltx_audio_vae="", review_use_preview=False, review_needs_clip=False, preview_video=True, preview_audio=True, preview_images=True):
         # Don't call super().__init__() as we're wrapping an existing previewer
         self.first_preview = True
         self.last_time = 0
@@ -547,7 +560,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         # Whether TAESD injection is enabled for this model (per-model toggle).
         self._inject_enabled = inject_enabled
         # Video-only limit, applied to both the latent decode and displayed image.
-        self.max_res = int(max_res) if max_res else 512
+        self.max_res = int(_num(max_res, 512, 0, 2048))
         # The same leading time window is re-decoded every sampling step.
         self.max_seconds = max(0.5, float(max_seconds))
         # Values captured when the prompt was queued. A menu post overrides them
@@ -561,6 +574,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             "ltx_audio_vae": ltx_audio_vae or "",
             "review_use_preview": bool(review_use_preview),
             "preview_video": channel_on(preview_video),
+            "preview_images": channel_on(preview_images),
             "preview_audio": channel_on(preview_audio),
         }
         self._audio_latent = None
@@ -569,6 +583,8 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         self._audio_dead = False
         self._audio_waiting = False
         self._audio_enabled = False
+        self._audio_idle = False
+        self._video_idle = False
         self._review_use = False
         # A Video Review node with an open VAE socket needs the file even when
         # the menu option is off. Live settings do not override this.
@@ -646,9 +662,19 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
 
     def _apply_live(self):
         """Pull the menu's latest values. Returns False when animated preview is off."""
+        if getattr(self, "_client_revision", None) != _preview_client_revision:
+            self._client_revision = _preview_client_revision
+            self._jpeg_loop = False
+            self._video_started = False
+            self._video_idle = False
+            self._audio_idle = False
         seconds = _num(self._opt("seconds", self.max_seconds), self.max_seconds, 0.5, 120)
         self.max_seconds = seconds
-        self.max_res = int(_num(self._opt("max_res", self.max_res), self.max_res, 32, 2048))
+        max_res = int(_num(self._opt("max_res", self.max_res), self.max_res, 0, 2048))
+        if max_res != self.max_res:
+            self._lowmem_preview_res = None
+            self._temporal_oom_res = None
+        self.max_res = max_res
         name = self._audio_name()
         if name != self._audio_vae_name:
             self._audio_vae_name = name
@@ -658,7 +684,10 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         # The Video Review node sends this with the prompt. The menu no longer owns it.
         self._review_use = bool(self._queued.get("review_use_preview", False))
         self._show_video = channel_on(self._opt("preview_video", True))
+        self._show_images = channel_on(self._opt("preview_images", True))
         self._play_audio = channel_on(self._opt("preview_audio", True))
+        self._paused = bool(self._opt("paused", False))
+        self._muted = bool(self._opt("muted", False))
         enabled = self._opt("enabled", True)
         return enabled is not False and enabled != 0
 
@@ -672,10 +701,25 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             return None
 
         video = preview_is_video(self.model_name)
-        show = self._show_video
-        hear = self._play_audio and video
+        show = self._show_video and not self._paused if video else self._show_images
+        hear = self._play_audio and video and not self._paused and not self._muted
+        if video and show and not getattr(self, "_video_started", False):
+            self._announce_video_idle(x0)
+            self._video_started = True
+        if video and self._paused:
+            if self._show_video:
+                self._announce_video_idle(x0)
+                self._video_started = True
+            elif self._play_audio and self._audio_enabled:
+                self._announce_audio_idle(x0)
+        elif video:
+            self._video_idle = False
+        if show or hear:
+            self._audio_idle = False
         for_review = bool(self._review_use or self._review_needs)
         if not show and not hear and not for_review:
+            if video and not self._paused and self._play_audio and self._muted and self._audio_enabled:
+                self._announce_audio_idle(x0)
             return None
         if x0.ndim == 5:
             # Keep batch major for video tensors
@@ -704,8 +748,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             # for backward". Users who find the decode cost too high can lower the
             # preview length or disable TAESD injection / animated previews in Settings.
             with torch.no_grad():
-                x0 = x0.detach().clone()
-                frames = self._process_latent2rgb_batch(x0, limit=video) if hasattr(self, 'latent_rgb_factors') else None
+                frames = self._process_latent2rgb_batch(x0.detach().clone(), limit=video) if hasattr(self, 'latent_rgb_factors') else None
                 audio = self._decode_preview_audio(audio_fraction) if hear else None
             if not video:
                 if frames is None:
@@ -730,6 +773,8 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                 pending = (frames, playback, audio) if frames else None
         elif hear:
             self._announce_audio_only(audio_fraction, seconds)
+        elif video and not self._paused and self._play_audio and self._muted and self._audio_enabled:
+            self._announce_audio_idle(x0)
 
         # The full clip is only for Video Review. Publish the sampler window after it,
         # so this decode cannot replace what the KSampler is playing.
@@ -748,6 +793,40 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             else:
                 self._emit_jpegs(frames, playback)
         return None
+
+    def announce_initial_latent(self, latent):
+        if not preview_is_video(self.model_name) or not self._apply_live():
+            return
+        if getattr(latent, "is_nested", False):
+            latent = latent.unbind()[0]
+        if self._show_video:
+            self._announce_video_idle(latent)
+            self._video_started = True
+        elif self._play_audio and self._audio_enabled and (self._paused or self._muted):
+            self._announce_audio_idle(latent)
+
+    def _announce_audio_idle(self, latent=None):
+        ratio = _latent_aspect_ratio(latent)
+        if self._audio_idle and getattr(self, "_audio_idle_ratio", None) == ratio:
+            return
+        self._audio_idle = True
+        self._audio_idle_ratio = ratio
+        self._jpeg_loop = False
+        payload = {"id": self.server.last_node_id, "picture": False}
+        if ratio is not None:
+            payload["aspect_ratio"] = ratio
+        self.server.send_sync("PM_latentpreview_clip", payload, self.server.client_id)
+
+    def _announce_video_idle(self, latent=None):
+        ratio = _latent_aspect_ratio(latent)
+        if getattr(self, "_video_idle", False) and getattr(self, "_video_idle_ratio", None) == ratio:
+            return
+        self._video_idle = True
+        self._video_idle_ratio = ratio
+        payload = {"id": self.server.last_node_id, "picture": True, "placeholder": True}
+        if ratio is not None:
+            payload["aspect_ratio"] = ratio
+        self.server.send_sync("PM_latentpreview_clip", payload, self.server.client_id)
 
     def _announce_audio_only(self, fraction, max_seconds):
         with torch.no_grad():
@@ -772,9 +851,8 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
 
     def _decode_frames(self, latent, full=False, limit=True):
         with torch.no_grad():
-            latent = latent.detach().clone()
             if hasattr(self, "latent_rgb_factors"):
-                return self._process_latent2rgb_batch(latent, limit=limit)
+                return self._process_latent2rgb_batch(latent.detach().clone(), limit=limit)
             return self._process_taesd_batch(latent, full=full, limit=limit)
 
     def _save_full_review(self, whole, total_frames):
@@ -803,6 +881,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
 
     def _decode_preview_audio(self, fraction):
         """Waveform for the preview window from the workflow's already-loaded audio VAE."""
+        global _audio_cache
         if not self._audio_enabled or self._audio_dead:
             return None
         latent = self._audio_latent
@@ -828,12 +907,18 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             found = getattr(sampling, "audio_scale", None)
             if found is not None:
                 scale = float(found) or 1.0
-            z = latent.detach().clone()
+            # Compare only the requested window and first batch item. The single
+            # CPU cache is shared by this prompt's samplers, never retaining a GPU latent.
+            z = slice_audio_latent(latent, fraction)[:1].detach()
+            snapshot = z.to(device="cpu", copy=True)
+            key = (_FORMAT_TO_INJECTION.get(self.model_name, self.model_name), name, scale, z.dtype)
+            cached = _audio_cache
+            if (cached is not None and cached["vae"]() is vae and cached["key"] == key
+                    and torch.equal(snapshot, cached["latent"])):
+                return cached["audio"]
+            z = z.clone()
             if scale != 1.0:
                 z = z / scale
-            z = slice_audio_latent(z, fraction)
-            if z.shape[0] > 1:
-                z = z[:1]
             import comfy.model_management as model_management
             model_management.load_models_gpu(
                 [vae.patcher],
@@ -853,7 +938,9 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             rate = int(getattr(vae, "audio_sample_rate_output", 0) or getattr(vae, "audio_sample_rate", 0) or getattr(getattr(vae, "first_stage_model", None), "output_sample_rate", 0) or 0)
             if rate <= 0 or wave.numel() == 0:
                 return None
-            return wave.numpy(), rate
+            audio = wave.numpy(), rate
+            _audio_cache = {"vae": weakref.ref(vae), "key": key, "latent": snapshot, "audio": audio}
+            return audio
         except Exception as exc:
             self._audio_dead = True
             print(f"[FBnodes] Audio preview failed: {exc}")
@@ -862,6 +949,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
     def _announce_clip(self, path, playback, picture=True):
         if self._suppress_preview or os.path.basename(path) != "fb_latent_preview.mp4":
             return
+        self._jpeg_loop = False
         payload = {
             "id": self.server.last_node_id,
             "url": f"/view?filename={os.path.basename(path)}&type=temp&t={time.time()}",
@@ -907,24 +995,34 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
     def _process_taesd_batch(self, latent_frames, full=False, window_seconds=None, limit=True):
         """Decode the preview window to PIL frames.
 
-        latent_frames: (N, C, H, W), already cloned out of inference mode.
+        latent_frames: (N, C, H, W), cloned after optional spatial downscaling.
         window_seconds keeps a temporal decode and returns (frames, playback fps)
         at a rate preserving that window's duration.
-        limit scales the latent down to the preview resolution. The review clip leaves it off.
+        limit decodes above the display resolution when memory permits, then resizes pixels.
+        The review clip leaves it off.
         """
+        native_frames = latent_frames.detach()
+        ratio = getattr(self.taesd, "upscale_ratio", None) if hasattr(self, "taesd") else None
+        cap = self.max_res if limit else 0
+        larger_decode = (cap > 0 and isinstance(ratio, (int, float)) and ratio > 1
+                         and max(native_frames.shape[-2:]) * ratio > cap)
+        if larger_decode and getattr(self, "_lowmem_preview_res", None) != self.max_res:
+            cap = int(round(cap * 1.5))
+        latent_frames = native_frames
         if limit:
-            ratio = getattr(self.taesd, "upscale_ratio", None) if hasattr(self, "taesd") else None
-            latent_frames = _shrink_spatial(latent_frames, ratio, self.max_res)
+            latent_frames = _shrink_spatial(native_frames, ratio, cap)
         images = []
         playback = None
         with torch.no_grad():
             # Tiny-VAE decoders (built-in TAEHV variants / flat TAE) expose decode_video
             # which handles MemBlock temporal state correctly. Use it for the whole
             # batch of frames instead of decoding one at a time.
-            if self.is_video_taesd and hasattr(self.taesd, 'decode_video'):
+            temporal_oom = not full and getattr(self, "_temporal_oom_res", None) == cap
+            if self.is_video_taesd and hasattr(self.taesd, 'decode_video') and not temporal_oom:
+                frames = None
                 try:
                     # latent_frames is (N, C, H, W) - restack to (1, C, T, H, W)
-                    x0_5d = latent_frames.movedim(0, 1).unsqueeze(0)  # (N,C,H,W) -> (1,C,N,H,W)
+                    x0_5d = latent_frames.clone().movedim(0, 1).unsqueeze(0)  # (N,C,H,W) -> (1,C,N,H,W)
                     keep_temporal = full or window_seconds is not None
                     frames = self.taesd.decode_video(x0_5d, full=keep_temporal)  # -> (T, H, W, 3) in 0-1
                     if frames.ndim == 4:
@@ -939,12 +1037,44 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                             images.append(self._resize_preview(preview_image) if limit else preview_image)
                         return (images, playback) if window_seconds is not None else images
                 except Exception as e:
+                    frames = None
+                    x0_5d = None
+                    images.clear()
+                    if isinstance(e, torch.OutOfMemoryError) and not full:
+                        self._temporal_oom_res = cap
+                        if limit and cap > self.max_res:
+                            self._lowmem_preview_res = self.max_res
+                            print(f"[FBnodes] Reducing preview decode budget to {self.max_res}px after an out-of-memory failure")
                     print(f"[FBnodes] decode_video preview failed, falling back to per-frame: {e}")
+
+            if limit and cap > self.max_res and getattr(self, "_lowmem_preview_res", None) == self.max_res:
+                latent_frames = _shrink_spatial(native_frames, ratio, self.max_res)
+                cap = self.max_res
 
             # For TAESD, decode each frame (don't change this - it works)
             for i in range(latent_frames.size(0)):
                 frame_latent = latent_frames[i:i + 1]  # Keep batch dim: (1, C, H, W)
-                preview_image = self.decode_single_frame(frame_latent)
+                retry_smaller = False
+                try:
+                    preview_image = self.decode_single_frame(frame_latent.clone())
+                except torch.OutOfMemoryError as e:
+                    if full or not limit:
+                        raise
+                    if cap > self.max_res:
+                        self._lowmem_preview_res = self.max_res
+                        retry_smaller = True
+                        print(f"[FBnodes] Reducing per-frame preview decode budget to {self.max_res}px after an out-of-memory failure: {e}")
+                    else:
+                        print(f"[FBnodes] Per-frame preview ran out of memory; skipping this sampling step: {e}")
+                        return ([], 1) if window_seconds is not None else []
+                if retry_smaller:
+                    latent_frames = _shrink_spatial(native_frames, ratio, self.max_res)
+                    cap = self.max_res
+                    try:
+                        preview_image = self.decode_single_frame(latent_frames[i:i + 1].clone())
+                    except torch.OutOfMemoryError as e:
+                        print(f"[FBnodes] Per-frame preview ran out of memory; skipping this sampling step: {e}")
+                        return ([], 1) if window_seconds is not None else []
                 if preview_image is None:
                     continue
                 images.append(self._resize_preview(preview_image) if limit else preview_image)
@@ -1025,11 +1155,17 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             PIL.Image
         """
         if self.is_video_taesd:
-            # TAEHVPreviewerImpl style: x0[:1, :, :1] then [0][0]
             if x0.ndim == 4:
                 x0 = x0.unsqueeze(2)  # (1, C, H, W) -> (1, C, 1, H, W)
 
-            x_sample = self.taesd.decode(x0[:1, :, :1])[0][0]
+            decoded = self.taesd.decode(x0[:1, :, :1])
+            if decoded.ndim == 4:
+                # Our injected decoders return BCHW; ComfyUI's video VAE returns BTHWC.
+                x_sample = decoded[0, :3].movedim(0, -1)
+            elif decoded.ndim == 5 and decoded.shape[-1] == 3:
+                x_sample = decoded[0, 0]
+            else:
+                raise ValueError(f"Unexpected video preview decode shape: {tuple(decoded.shape)}")
 
             # # Apply contrast boost for Wan models (TAESD looks washed out)
             # if self.model_name and self.model_name.startswith('Wan'):
@@ -1153,7 +1289,9 @@ class _FlatTAEDecoder:
         self.upscale_ratio = 2 ** sum(isinstance(m, nn.Upsample) for m in self.model)
 
     def decode(self, latent):
-        """[B, C, H, W] -> [B, 3, H*ratio, W*ratio], float32 on the input device."""
+        """Decode BCHW or the first frame of BCTHW to BCHW, float32 on the input device."""
+        if latent.ndim == 5:
+            latent = latent[:, :, 0]
         out = self.model(latent.to(device=self.device, dtype=self.dtype))
         return out.to(device=latent.device, dtype=torch.float32)
 
@@ -1161,7 +1299,7 @@ class _FlatTAEDecoder:
         """[B, C, T, H, W] -> [T, H*ratio, W*ratio, 3]. Decodes one frame at a time."""
         x = latent[0]
         indices = range(x.shape[1]) if frame_indices is None else frame_indices
-        frames = [self.decode(x[:, t].unsqueeze(0))[0].movedim(0, -1) for t in indices]
+        frames = [self.decode(x[:, t].unsqueeze(0))[0].movedim(0, -1).to(device="cpu") for t in indices]
         return torch.stack(frames, dim=0)
 
 
@@ -1224,9 +1362,9 @@ class _TAEHVDecoder:
             isinstance(m, nn.Upsample) for m in self.model.decoder)
 
     def _decode(self, latent):
-        """[B, C, T, H, W] -> [B, 3, T*t_upscale - trim, H*ratio, W*ratio]"""
+        """[B, C, T, H, W] -> CPU [B, 3, T*t_upscale - trim, H*ratio, W*ratio]."""
         out = self.model.decode(latent.to(device=self.device, dtype=self.dtype))
-        return out.to(device=latent.device, dtype=torch.float32)
+        return out.to(device="cpu", dtype=torch.float32)
 
     def decode(self, latent):
         """Decode to image. Accepts [B, C, H, W] (adds a T dim) or [B, C, T, H, W]
@@ -1554,6 +1692,12 @@ def _register_routes():
             "vaes": audio,
         })
 
+    @instance.routes.get("/fbnodes/latent-preview/status")
+    async def fb_preview_status(request):
+        from comfy.cli_args import args
+        method = getattr(_latent_preview_module, "default_preview_method", args.preview_method)
+        return web.json_response({"preview_method": method.value})
+
     _routes_ready = True
 
 
@@ -1563,7 +1707,7 @@ def install_latent_preview_hook():
     1. It's not already installed by us
     2. VideoHelperSuite hasn't already installed it
     """
-    global _hook_installed, _original_get_previewer, _original_prepare_callback
+    global _hook_installed, _original_get_previewer, _original_prepare_callback, _original_guider_sample
 
     _register_routes()
     _install_vae_memory()
@@ -1579,6 +1723,7 @@ def install_latent_preview_hook():
 
     try:
         import server
+        import comfy.samplers
         serv = server.PromptServer.instance
 
         _register_image_preview_formats()
@@ -1634,6 +1779,7 @@ def install_latent_preview_hook():
                 review_use_preview=extra_info.get('FB_review_use_preview', False),
                 review_needs_clip=extra_info.get('FB_review_needs_clip', False),
                 preview_video=extra_info.get('FB_preview_video', True),
+                preview_images=extra_info.get('FB_preview_images', True),
                 preview_audio=extra_info.get('FB_preview_audio', True),
             )
             _active_previewer = wrapped
@@ -1656,7 +1802,18 @@ def install_latent_preview_hook():
                     previewer._preview_total = total_steps
                 return callback(step, x0, x, total_steps)
 
+            if isinstance(previewer, WrappedPreviewer):
+                wrapped._fb_preview_start = previewer.announce_initial_latent
             return wrapped
+
+        _original_guider_sample = comfy.samplers.CFGGuider.sample
+
+        @hook(comfy.samplers.CFGGuider, 'sample')
+        def guider_sample(self, noise, latent_image, sampler, sigmas, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
+            start_preview = getattr(callback, "_fb_preview_start", None)
+            if start_preview is not None:
+                start_preview(latent_image)
+            return guider_sample.__wrapped__(self, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed)
 
         _hook_installed = True
         print("[FBnodes] Latent preview hook installed successfully")
@@ -1669,7 +1826,7 @@ def install_latent_preview_hook():
 
 def uninstall_latent_preview_hook():
     """Restore the original previewer hooks."""
-    global _hook_installed, _original_get_previewer, _original_prepare_callback, _active_previewer
+    global _hook_installed, _original_get_previewer, _original_prepare_callback, _original_guider_sample, _active_previewer
 
     if not _hook_installed or _original_get_previewer is None:
         return
@@ -1678,9 +1835,13 @@ def uninstall_latent_preview_hook():
         _latent_preview_module.get_previewer = _original_get_previewer
         if _original_prepare_callback is not None:
             _latent_preview_module.prepare_callback = _original_prepare_callback
+        if _original_guider_sample is not None:
+            import comfy.samplers
+            comfy.samplers.CFGGuider.sample = _original_guider_sample
         _hook_installed = False
         _original_get_previewer = None
         _original_prepare_callback = None
+        _original_guider_sample = None
         _active_previewer = None
         print("[FBnodes] Latent preview hook uninstalled")
     except Exception as e:
