@@ -40,7 +40,7 @@ class LatentPreviewTests(unittest.TestCase):
                  '_vhs_safe_previewer', '_FrameTaesd', '_FrameTaesdPreviewer',
                  '_ensure_preview_vae', '_FlatTAEDecoder', '_Flux2TAEDecoder', '_TAEHVDecoder',
                  '_note_prompt', 'update_live_settings', '_shrink_spatial', '_num', '_write_preview_clip',
-                 '_register_routes', '_latent_aspect_ratio', '_preview_client_revision'}
+                 '_register_routes', '_latent_aspect_ratio', '_starting_latent', '_starting_audio', '_sampling_of', '_refining', '_preview_client_revision'}
         selected = [node for node in tree.body if
                     isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
                     or isinstance(node, ast.Assign) and any(
@@ -318,20 +318,110 @@ class LatentPreviewTests(unittest.TestCase):
         owner.announce_initial_latent(latent)
         self.assertEqual(owner.server.send_sync.call_count, 1)
 
+    def test_initial_latent_shows_the_starting_noise_instead_of_a_black_placeholder(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise actual latent tensors")
+        self.env.update(torch=_torch, math=math)
+        owner = self.previewer
+        owner.model_name, owner.max_seconds, owner.rate = 'Wan21', 1, 4
+        owner._apply_live = Mock(return_value=True)
+        owner._show_video, owner._play_audio, owner._audio_enabled = True, True, True
+        owner._paused = owner._muted = False
+        owner.server = SimpleNamespace(last_node_id="1", client_id="client", send_sync=Mock())
+        decoded = []
+        def decode(fmt, start):
+            decoded.append((start, owner._starting, owner._audio_latent, owner._start_audio_fraction))
+            owner.first_preview = False
+        owner.decode_latent_to_preview_image = decode
+        class CONST:
+            sigma_max = 1.0
+            audio_scale = 4.0
+            def noise_scaling(self, sigma, noise, latent_image, max_denoise=False):
+                return sigma.reshape(-1, 1, 1, 1, 1) * noise + (1 - sigma.reshape(-1, 1, 1, 1, 1)) * latent_image
+        patcher = SimpleNamespace(get_model_object=lambda name: CONST(), model=None, load_device="cpu")
+        latent = _torch.zeros(1, 16, 8, 4, 6)
+        noise = _torch.randn(1, 16, 8, 4, 6)
+        owner._audio_latent = None
+        owner.announce_initial_latent(latent, noise, _torch.tensor([1.0, 0.5, 0.0]), patcher)
+        owner.server.send_sync.assert_not_called()
+        start, starting, audio, fraction = decoded[0]
+        self.assertTrue(starting)
+        self.assertIsNone(audio)
+        self.assertEqual(fraction, 0.5)
+        self.assertFalse(owner._starting)
+        self.assertTrue(owner._video_started)
+        # One second of Wan at four latents per second; the rest of the clip is never touched.
+        self.assertTrue(_torch.equal(start, noise[:, :, :4]))
+
+        # A refine pass hears its kept soundtrack at the scale the sampler's callback uses.
+        sound = _torch.ones(1, 8, 10, 16)
+        nested = lambda video, extra: SimpleNamespace(is_nested=True, unbind=lambda: (video, extra))
+        owner._audio_latent = None
+        owner.announce_initial_latent(nested(latent + 1, sound), nested(noise, _torch.randn_like(sound)),
+                                      _torch.tensor([0.9, 0.0]), patcher)
+        self.assertTrue(_torch.equal(decoded[-1][2], sound * 4))
+        self.assertIs(owner._model_patcher, patcher)
+        # Generating from scratch keeps the start silent unless the audio is masked as kept.
+        for mask, expected in ((_torch.ones(1, 8, 10, 16), None), (_torch.zeros(1, 8, 10, 16), sound * 4)):
+            owner._audio_latent = None
+            owner.announce_initial_latent(nested(latent, sound), nested(noise, sound), _torch.tensor([1.0, 0.0]),
+                                          patcher, nested(_torch.ones(1, 1, 8, 4, 6), mask))
+            self.assertEqual(decoded[-1][2] is None, expected is None)
+
+        owner.decode_latent_to_preview_image = Mock()
+        owner._jpeg_loop = owner._video_idle = False
+        owner.announce_initial_latent(latent, noise, _torch.tensor([1.0, 0.0]), patcher)
+        owner.server.send_sync.assert_called_once_with(
+            "PM_latentpreview_clip", {"id": "1", "picture": True, "placeholder": True, "aspect_ratio": 1.5}, "client")
+
+    def test_starting_latent_matches_sampler_partial_denoise_and_kept_frames(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise actual latent tensors")
+        self.env.update(torch=_torch, math=math)
+        start_of = self.env['_starting_latent']
+        class CONST:
+            sigma_max = 1.0
+            def noise_scaling(self, sigma, noise, latent_image, max_denoise=False):
+                return sigma.reshape(-1, 1, 1, 1, 1) * noise + (1 - sigma.reshape(-1, 1, 1, 1, 1)) * latent_image
+        model = SimpleNamespace(process_latent_in=lambda x: x * 2)
+        flow = SimpleNamespace(get_model_object=lambda name: CONST(), model=model, load_device="cpu")
+        latent = _torch.ones(1, 2, 3, 2, 2)
+        noise = _torch.full((1, 2, 3, 2, 2), 4.0)
+        # An upscale pass shows its input, not the sigma-shifted noise it really starts from.
+        start = start_of(latent, noise, _torch.tensor([0.97, 0.0]), flow, None, 3)
+        self.assertTrue(_torch.equal(start, _torch.full_like(start, 2.0)))
+        start = start_of(_torch.zeros(1, 2, 3, 2, 2), noise, _torch.tensor([0.5, 0.0]), flow, None, 3)
+        self.assertTrue(_torch.allclose(start, _torch.full_like(start, 2.0)))
+        mask = _torch.ones(1, 1, 3, 2, 2)
+        mask[:, :, 0] = 0
+        start = start_of(latent, noise, _torch.tensor([1.0, 0.0]), flow, mask, 2)
+        self.assertEqual(tuple(start.shape), (1, 2, 2, 2, 2))
+        self.assertTrue(_torch.equal(start[:, :, 0], _torch.full((1, 2, 2, 2), 2.0)))
+        self.assertTrue(_torch.equal(start[:, :, 1], _torch.full((1, 2, 2, 2), 4.0)))
+        # A non-flow sampler starts at sigma_max; show it at the model's input scale instead.
+        eps = SimpleNamespace(get_model_object=lambda name: object(), model=model, load_device="cpu")
+        start = start_of(_torch.zeros(1, 2, 1, 2, 2), noise[:, :, :1], _torch.tensor([14.6, 0.0]), eps, None, 1)
+        self.assertTrue(_torch.allclose(start, noise[:, :, :1] * 14.6 / math.sqrt(14.6 ** 2 + 1)))
+        self.assertIsNone(start_of(latent, noise, _torch.tensor([]), flow, None, 1))
+
     def test_guider_starts_only_the_callback_owned_preview_before_sampling(self):
         tree = ast.parse(SOURCE.read_text())
         hook = next(node for node in ast.walk(tree)
                     if isinstance(node, ast.FunctionDef) and node.name == 'guider_sample')
         events = []
         original = lambda *args: events.append(("sample", args[2])) or "result"
-        guider = type('Guider', (), {'sample': original})
+        guider = type('Guider', (), {'sample': original, 'model_patcher': 'patcher'})
         self.env.update(functools=functools, comfy=SimpleNamespace(samplers=SimpleNamespace(CFGGuider=guider)))
         exec(compile(ast.Module(body=[hook], type_ignores=[]), str(SOURCE), 'exec'), self.env)
         callback = Mock()
-        callback._fb_preview_start = lambda latent: events.append(("preview", latent))
+        callback._fb_preview_start = lambda latent, *rest: events.append(("preview", latent, rest))
         latent = object()
-        self.assertEqual(guider().sample(None, latent, None, None, callback=callback), "result")
-        self.assertEqual(events, [("preview", latent), ("sample", latent)])
+        self.assertEqual(guider().sample('noise', latent, None, 'sigmas', 'mask', callback=callback), "result")
+        self.assertEqual(events, [("preview", latent, ('noise', 'sigmas', 'patcher', 'mask')), ("sample", latent)])
+        events.clear()
+        callback._fb_preview_start = Mock(side_effect=RuntimeError("decoder missing"))
+        self.assertEqual(guider().sample('noise', latent, None, 'sigmas', callback=callback), "result")
+        self.assertEqual(events, [("sample", latent)])
         events.clear()
         guider().sample(None, latent, None, None)
         self.assertEqual(events, [("sample", latent)])
@@ -508,7 +598,7 @@ class LatentPreviewTests(unittest.TestCase):
         self.assertIsNone(self.env['_audio_cache'])
         self.assertIsNone(self.env['_last_clip'])
 
-    def test_audio_cache_compares_contents_and_invalidates_vae_scale_and_window(self):
+    def test_audio_cache_compares_unscaled_contents_and_invalidates_vae_and_window(self):
         if _torch is None:
             self.skipTest("Run with ComfyUI's Python runtime to exercise real audio tensors")
         torch = _torch
@@ -560,6 +650,13 @@ class LatentPreviewTests(unittest.TestCase):
             self.env['_audio_cache'] = None
             owner(scale=2)._decode_preview_audio(1)
             self.assertEqual(vae.first_stage_model.decode.call_count, 6)
+            # The next stage carries the same sound at its own shift's scale, after a rescale round trip.
+            raw.normal_()
+            cached = owner(scale=2)._decode_preview_audio(1)
+            self.assertEqual(vae.first_stage_model.decode.call_count, 7)
+            raw.mul_(3 / 2).add_(1e-7)
+            self.assertIs(owner(scale=3)._decode_preview_audio(1), cached)
+            self.assertEqual(vae.first_stage_model.decode.call_count, 7)
 
     def test_max_bypasses_both_latent_and_picture_downscaling(self):
         self.previewer.max_res = 0
@@ -579,7 +676,7 @@ class LatentPreviewTests(unittest.TestCase):
         owner.model_name = 'Wan21'
         owner.is_video_taesd = True
         decoded_shapes = []
-        def decode(samples, full):
+        def decode(samples, full, select=None):
             decoded_shapes.append(tuple(samples.shape))
             return torch.zeros(2, samples.shape[-2] * 8, samples.shape[-1] * 8, 3)
         owner.taesd = SimpleNamespace(upscale_ratio=8, decode_video=decode)
@@ -611,7 +708,7 @@ class LatentPreviewTests(unittest.TestCase):
         decoded_sizes = []
         per_frame_sizes = []
         fail_all = False
-        def decode(samples, full):
+        def decode(samples, full, select=None):
             decoded_sizes.append(samples.shape[-1] * 16)
             if samples.shape[-1] * 16 > 512 or fail_all:
                 raise _torch.OutOfMemoryError("simulated decode budget limit")
@@ -691,6 +788,7 @@ class LatentPreviewTests(unittest.TestCase):
         self.env.update(torch=_torch, F=_torch.nn.functional)
         owner = self.previewer
         owner.model_name, owner.max_res, owner.is_video_taesd = 'Wan21', 512, True
+        owner._opt = Mock(return_value=8)
         owner.taesd = SimpleNamespace(
             upscale_ratio=1,
             decode_video=Mock(side_effect=_torch.OutOfMemoryError("simulated bulk allocation failure")),
@@ -758,6 +856,26 @@ class LatentPreviewTests(unittest.TestCase):
         frames = temporal._decode(latent)
         self.assertEqual(frames.device.type, "cpu")
         output.to.assert_called_once_with(device="cpu", dtype=_torch.float32)
+
+    def test_tiny_video_decoders_drop_unplayed_frames_before_they_reach_the_host(self):
+        if _torch is None:
+            self.skipTest("Run with ComfyUI's Python runtime to exercise actual decoder tensors")
+        self.env['torch'] = _torch
+        temporal = self.env['_TAEHVDecoder'].__new__(self.env['_TAEHVDecoder'])
+        temporal.device, temporal.dtype = "cpu", _torch.float16
+        decoded = _torch.arange(5, dtype=_torch.float16).reshape(1, 1, 5, 1, 1).expand(1, 3, 5, 2, 2)
+        temporal.model = SimpleNamespace(decode=Mock(return_value=decoded))
+        frames = temporal.decode_video(_torch.zeros(1, 4, 2, 1, 1), full=True, select=lambda count: [0, 4])
+        self.assertEqual(frames.dtype, _torch.float16)
+        self.assertEqual(tuple(frames.shape), (2, 2, 2, 3))
+        self.assertEqual(frames[:, 0, 0, 0].tolist(), [0, 4])
+
+        flat = self.env['_FlatTAEDecoder'].__new__(self.env['_FlatTAEDecoder'])
+        flat.decode = Mock(side_effect=lambda x: x[:, :3])
+        latent = _torch.arange(4, dtype=_torch.float32).reshape(1, 1, 4, 1, 1).expand(1, 3, 4, 2, 2)
+        frames = flat.decode_video(latent, select=lambda count: [1, 3])
+        self.assertEqual(flat.decode.call_count, 2)
+        self.assertEqual(frames[:, 0, 0, 0].tolist(), [1, 3])
 
     def test_flat_video_fallback_decodes_a_single_temporal_frame_as_rgb(self):
         if _torch is None:

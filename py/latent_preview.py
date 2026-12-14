@@ -539,6 +539,88 @@ def _latent_aspect_ratio(latent):
     return None
 
 
+def _sampling_of(model_patcher):
+    getter = getattr(model_patcher, "get_model_object", None)
+    if getter is None:
+        return None
+    try:
+        return getter("model_sampling")
+    except Exception:
+        return None
+
+
+def _refining(sigma, sampling, flow):
+    """A pass that starts below the schedule's top refines its input instead of generating."""
+    try:
+        sigma_max = float(getattr(sampling, "sigma_max", 1.0 if flow else sigma))
+    except (TypeError, ValueError):
+        sigma_max = sigma
+    return sigma < sigma_max * 0.999
+
+
+def _starting_audio(streams, sigmas, model_patcher, denoise_mask):
+    """The input soundtrack at the scale the sampler hands previews, when the pass keeps it.
+
+    Matching that scale lets the audio preview reuse the previous stage's decode.
+    """
+    audio = _nested_audio(streams)
+    if audio is None or sigmas is None or sigmas.numel() == 0 or torch.count_nonzero(audio) == 0:
+        return None
+    sampling = _sampling_of(model_patcher)
+    flow = any(cls.__name__ == "CONST" for cls in type(sampling).__mro__)
+    mask = _nested_audio(denoise_mask)
+    kept = isinstance(mask, torch.Tensor) and mask.numel() > 0 and float(mask.max()) == 0.0
+    if not kept and not _refining(float(sigmas.reshape(-1)[0]), sampling, flow):
+        return None
+    try:
+        scale = float(getattr(sampling, "audio_scale", 1.0)) or 1.0
+    except (TypeError, ValueError):
+        scale = 1.0
+    return audio.float() * scale
+
+
+def _starting_latent(latent, noise, sigmas, model_patcher, denoise_mask, frames):
+    """What the sampler starts from for the leading preview frames, in model space.
+
+    A partial denoise of an existing latent (an upscale or refine pass) shows that latent,
+    since sigma shifts make its real first input almost pure noise. A full denoise shows the
+    starting noise: flow models exactly as the sampler builds it, others at the model's input scale.
+    """
+    if getattr(noise, "is_nested", False):
+        noise = noise.unbind()[0]
+    if getattr(denoise_mask, "is_nested", False):
+        denoise_mask = denoise_mask.unbind()[0]
+    if sigmas is None or sigmas.numel() == 0 or getattr(noise, "shape", None) != getattr(latent, "shape", None):
+        return None
+    if latent.ndim != 5:
+        return None
+    sigma = float(sigmas.reshape(-1)[0])
+    noise = noise[:1, :, :frames].float()
+    window = latent[:1, :, :frames].float()
+    mask = None
+    if (isinstance(denoise_mask, torch.Tensor) and denoise_mask.ndim == 5
+            and denoise_mask.shape[-2:] == latent.shape[-2:] and denoise_mask.shape[2] in (1, latent.shape[2])):
+        mask = denoise_mask[:1, :, :frames].to(window)
+    sampling = _sampling_of(model_patcher)
+    flow = any(cls.__name__ == "CONST" for cls in type(sampling).__mro__)
+    filled = torch.count_nonzero(latent) > 0
+    model = getattr(model_patcher, "model", None)
+    # Core shifts a non-empty latent into model space; the empty one stays at zero.
+    if filled and model is not None:
+        window = model.process_latent_in(window)
+    device = getattr(model_patcher, "load_device", None)
+    if filled and _refining(sigma, sampling, flow):
+        return window.to(device) if device is not None else window
+    if flow:
+        start = sampling.noise_scaling(sigmas.reshape(-1)[:1].to(noise.device), noise, window)
+    else:
+        start = (noise * sigma + window) / math.sqrt(sigma * sigma + 1.0)
+    if mask is not None:
+        # Image-to-video keeps its unmasked frames from the first step on.
+        start = start * mask + window * (1.0 - mask)
+    return start.to(device) if device is not None else start
+
+
 class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
     """
     Wraps the standard latent previewer to provide animated video previews.
@@ -716,7 +798,11 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             self._video_idle = False
         if show or hear:
             self._audio_idle = False
-        for_review = bool(self._review_use or self._review_needs)
+        starting = getattr(self, "_starting", False)
+        if starting:
+            # Only a kept soundtrack is played before the first step. Video Review wants the result.
+            hear = hear and getattr(self, "_audio_latent", None) is not None
+        for_review = bool(self._review_use or self._review_needs) and not starting
         if not show and not hear and not for_review:
             if video and not self._paused and self._play_audio and self._muted and self._audio_enabled:
                 self._announce_audio_idle(x0)
@@ -735,6 +821,9 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             # Use the model's temporal grid, capped at the available clip length.
             num_previews, seconds, audio_fraction = preview_window(
                 self.model_name, num_images, self.max_seconds, self.rate)
+            if starting:
+                # The start decodes only the window, but its soundtrack is the whole clip's.
+                audio_fraction = getattr(self, "_start_audio_fraction", audio_fraction)
             x0 = whole[:num_previews]
         else:
             # A still model has no timeline. Every latent in the batch is shown.
@@ -748,28 +837,32 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             # for backward". Users who find the decode cost too high can lower the
             # preview length or disable TAESD injection / animated previews in Settings.
             with torch.no_grad():
-                frames = self._process_latent2rgb_batch(x0.detach().clone(), limit=video) if hasattr(self, 'latent_rgb_factors') else None
                 audio = self._decode_preview_audio(audio_fraction) if hear else None
+                if not video:
+                    if hasattr(self, 'latent_rgb_factors'):
+                        frames = self._process_latent2rgb_batch(x0.detach().clone(), limit=False)
+                    else:
+                        frames = self._process_taesd_batch(x0, limit=False)
+                else:
+                    if audio is not None:
+                        wave, sample_rate = audio
+                        if sample_rate:
+                            wave = wave[..., :max(1, int(round(seconds * sample_rate)))]
+                            audio = wave, sample_rate
+                        samples = int(wave.shape[-1]) if getattr(wave, "ndim", 0) else 0
+                        if sample_rate and samples:
+                            seconds = samples / float(sample_rate)
+                    if hasattr(self, 'latent_rgb_factors'):
+                        # Only the frames that will play are converted. Indexing copies them.
+                        asked = _num(self._opt("fps", 8), 8, 1, 60)
+                        picks, playback = frame_picks(num_previews, seconds, self.model_name, asked)
+                        frames = self._process_latent2rgb_batch(x0[picks], limit=True)
+                    else:
+                        frames, playback = self._process_taesd_batch(x0, window_seconds=seconds)
             if not video:
-                if frames is None:
-                    frames = self._process_taesd_batch(x0, limit=False)
                 if frames:
                     self._emit_stills(frames)
             else:
-                if audio is not None:
-                    wave, sample_rate = audio
-                    if sample_rate:
-                        wave = wave[..., :max(1, int(round(seconds * sample_rate)))]
-                        audio = wave, sample_rate
-                    samples = int(wave.shape[-1]) if getattr(wave, "ndim", 0) else 0
-                    if sample_rate and samples:
-                        seconds = samples / float(sample_rate)
-                if hasattr(self, 'latent_rgb_factors'):
-                    asked = _num(self._opt("fps", 8), 8, 1, 60)
-                    picks, playback = frame_picks(len(frames), seconds, self.model_name, asked)
-                    frames = [frames[i] for i in picks]
-                else:
-                    frames, playback = self._process_taesd_batch(x0, window_seconds=seconds)
                 pending = (frames, playback, audio) if frames else None
         elif hear:
             self._announce_audio_only(audio_fraction, seconds)
@@ -794,16 +887,50 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                 self._emit_jpegs(frames, playback)
         return None
 
-    def announce_initial_latent(self, latent):
+    def announce_initial_latent(self, latent, noise=None, sigmas=None, model_patcher=None, denoise_mask=None):
         if not preview_is_video(self.model_name) or not self._apply_live():
             return
+        streams = latent
         if getattr(latent, "is_nested", False):
             latent = latent.unbind()[0]
+        if self._show_video and not self._paused and noise is not None:
+            if self._preview_start(latent, noise, sigmas, model_patcher, denoise_mask, streams):
+                return
         if self._show_video:
             self._announce_video_idle(latent)
             self._video_started = True
         elif self._play_audio and self._audio_enabled and (self._paused or self._muted):
             self._announce_audio_idle(latent)
+
+    def _preview_start(self, latent, noise, sigmas, model_patcher, denoise_mask, streams=None):
+        """Show the sampler's starting point before the first step. False leaves the placeholder."""
+        try:
+            count = int(latent.shape[2]) if getattr(latent, "ndim", 0) == 5 else 0
+            if count <= 0:
+                return False
+            want, _, fraction = preview_window(self.model_name, count, self.max_seconds, self.rate)
+            start = _starting_latent(latent, noise, sigmas, model_patcher, denoise_mask, want)
+            if start is None:
+                return False
+            if getattr(self, "_audio_latent", None) is None:
+                self._audio_latent = _starting_audio(streams, sigmas, model_patcher, denoise_mask)
+                if self._audio_latent is not None:
+                    self._model_patcher = model_patcher
+            self._start_audio_fraction = fraction
+            self._video_started = True
+            self._jpeg_loop = False
+            self.first_preview = True
+            self._starting = True
+            try:
+                self.decode_latent_to_preview_image("JPEG", start)
+            finally:
+                self._starting = False
+            if not self.first_preview:
+                return True
+        except Exception as exc:
+            print(f"[FBnodes] Starting noise preview failed: {exc}")
+        self._video_started = False
+        return False
 
     def _announce_audio_idle(self, latent=None):
         ratio = _latent_aspect_ratio(latent)
@@ -907,18 +1034,21 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             found = getattr(sampling, "audio_scale", None)
             if found is not None:
                 scale = float(found) or 1.0
-            # Compare only the requested window and first batch item. The single
-            # CPU cache is shared by this prompt's samplers, never retaining a GPU latent.
+            # Compare only the requested window and first batch item, unscaled, so a later
+            # stage with another sigma shift still matches. The single CPU cache is shared by
+            # this prompt's samplers, never retaining a GPU latent.
             z = slice_audio_latent(latent, fraction)[:1].detach()
-            snapshot = z.to(device="cpu", copy=True)
-            key = (_FORMAT_TO_INJECTION.get(self.model_name, self.model_name), name, scale, z.dtype)
-            cached = _audio_cache
-            if (cached is not None and cached["vae"]() is vae and cached["key"] == key
-                    and torch.equal(snapshot, cached["latent"])):
-                return cached["audio"]
-            z = z.clone()
             if scale != 1.0:
                 z = z / scale
+            snapshot = z.to(device="cpu", dtype=torch.float32, copy=True)
+            key = (_FORMAT_TO_INJECTION.get(self.model_name, self.model_name), name)
+            cached = _audio_cache
+            # A stage handoff rescales the latent and back, so allow float rounding.
+            if (cached is not None and cached["vae"]() is vae and cached["key"] == key
+                    and snapshot.shape == cached["latent"].shape
+                    and torch.allclose(snapshot, cached["latent"], rtol=1e-4, atol=1e-5)):
+                return cached["audio"]
+            z = z.clone()
             import comfy.model_management as model_management
             model_management.load_models_gpu(
                 [vae.patcher],
@@ -1024,18 +1154,28 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                     # latent_frames is (N, C, H, W) - restack to (1, C, T, H, W)
                     x0_5d = latent_frames.clone().movedim(0, 1).unsqueeze(0)  # (N,C,H,W) -> (1,C,N,H,W)
                     keep_temporal = full or window_seconds is not None
-                    frames = self.taesd.decode_video(x0_5d, full=keep_temporal)  # -> (T, H, W, 3) in 0-1
-                    if frames.ndim == 4:
-                        if window_seconds is not None:
+                    select = None
+                    if window_seconds is not None:
+                        def select(count):
+                            # Runs on the decoder's device, so unplayed frames never reach the host.
+                            nonlocal playback
                             if self.model_name in ('MiniMaxH3Video', 'MiniMaxH3AV'):
-                                frames = frames[:max(1, int(round(window_seconds * _VIDEO_RATE[self.model_name][0])))]
+                                count = min(count, max(1, int(round(window_seconds * _VIDEO_RATE[self.model_name][0]))))
                             asked = _num(self._opt("fps", 8), 8, 1, 60)
-                            picks, playback = frame_picks(int(frames.shape[0]), window_seconds, self.model_name, asked)
+                            picks, playback = frame_picks(count, window_seconds, self.model_name, asked)
+                            return picks
+                    frames = self.taesd.decode_video(x0_5d, full=keep_temporal, select=select)  # -> (T, H, W, 3) in 0-1
+                    if frames.ndim == 4:
+                        if select is not None and playback is None:
+                            picks = select(int(frames.shape[0]))
                             frames = frames[picks] if picks else frames[:0]
+                        # Per frame, so the full Video Review clip is never widened to float32 at once.
                         for i in range(frames.shape[0]):
-                            preview_image = self._tensor_to_image(frames[i], do_scale=False)
+                            pixels = frames[i].float().clamp(0, 1).mul_(0xFF).to(device="cpu", dtype=torch.uint8)
+                            preview_image = Image.fromarray(pixels.contiguous().numpy())
                             images.append(self._resize_preview(preview_image) if limit else preview_image)
-                        return (images, playback) if window_seconds is not None else images
+                        frames = None
+                        return (images, playback if playback is not None else 1) if window_seconds is not None else images
                 except Exception as e:
                     frames = None
                     x0_5d = None
@@ -1051,8 +1191,13 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                 latent_frames = _shrink_spatial(native_frames, ratio, self.max_res)
                 cap = self.max_res
 
-            # For TAESD, decode each frame (don't change this - it works)
-            for i in range(latent_frames.size(0)):
+            # For TAESD, decode each frame (don't change this - it works).
+            # Frames without temporal state are picked first, so skipped ones are never decoded.
+            indices = range(latent_frames.size(0))
+            if window_seconds is not None:
+                asked = _num(self._opt("fps", 8), 8, 1, 60)
+                indices, playback = frame_picks(latent_frames.size(0), window_seconds, self.model_name, asked)
+            for i in indices:
                 frame_latent = latent_frames[i:i + 1]  # Keep batch dim: (1, C, H, W)
                 retry_smaller = False
                 try:
@@ -1078,10 +1223,6 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                 if preview_image is None:
                     continue
                 images.append(self._resize_preview(preview_image) if limit else preview_image)
-            if window_seconds is not None:
-                asked = _num(self._opt("fps", 8), 8, 1, 60)
-                picks, playback = frame_picks(len(images), window_seconds, self.model_name, asked)
-                images = [images[i] for i in picks]
         if window_seconds is not None:
             return images, playback if playback is not None else 1
         return images
@@ -1295,10 +1436,13 @@ class _FlatTAEDecoder:
         out = self.model(latent.to(device=self.device, dtype=self.dtype))
         return out.to(device=latent.device, dtype=torch.float32)
 
-    def decode_video(self, latent, frame_indices=None, full=False):
-        """[B, C, T, H, W] -> [T, H*ratio, W*ratio, 3]. Decodes one frame at a time."""
+    def decode_video(self, latent, frame_indices=None, full=False, select=None):
+        """[B, C, T, H, W] -> [T, H*ratio, W*ratio, 3]. Decodes one frame at a time.
+        select(count) returns the frames to keep; the others are not decoded."""
         x = latent[0]
         indices = range(x.shape[1]) if frame_indices is None else frame_indices
+        if select is not None:
+            indices = [indices[i] for i in select(len(indices))]
         frames = [self.decode(x[:, t].unsqueeze(0))[0].movedim(0, -1).to(device="cpu") for t in indices]
         return torch.stack(frames, dim=0)
 
@@ -1374,17 +1518,23 @@ class _TAEHVDecoder:
         # latent is now [B, C, T, H, W]; decode and take the first temporal frame
         return self._decode(latent)[:, :, 0]
 
-    def decode_video(self, latent, frame_indices=None, full=False):
-        """[B, C, T, H, W] -> [n, H*ratio, W*ratio, 3], contiguous."""
+    def decode_video(self, latent, frame_indices=None, full=False, select=None):
+        """[B, C, T, H, W] -> CPU [n, H*ratio, W*ratio, 3] in the decoder's dtype.
+        select(count) picks decoded frames on the device, so only those are copied to the host."""
         t_total = latent.shape[2]
         n = t_total if frame_indices is None else max(1, min(len(frame_indices), t_total))
         # MemBlock state chains forward, so frames can't be sampled across the clip
         # without decoding everything before them - take a prefix to keep cost bounded
-        out = self._decode(latent[:1, :, :n])[0].movedim(0, -1)
+        out = self.model.decode(latent[:1, :, :n].to(device=self.device, dtype=self.dtype))[0]
+        count = int(out.shape[1])
+        if select is not None:
+            picks = select(count)
+            if list(picks) != list(range(count)):
+                out = out[:, torch.as_tensor(picks, dtype=torch.long, device=out.device)]
         # The sampler window keeps one frame per latent. Video Review keeps every decoded frame.
-        if not full and out.shape[0] > n:
-            out = out[torch.linspace(0, out.shape[0] - 1, n).round().long()]
-        return out.contiguous()
+        elif not full and count > n:
+            out = out[:, torch.linspace(0, count - 1, n, device=out.device).round().long()]
+        return out.to(device="cpu").movedim(0, -1)
 
 
 def _preview_vae_path(name):
@@ -1812,7 +1962,10 @@ def install_latent_preview_hook():
         def guider_sample(self, noise, latent_image, sampler, sigmas, denoise_mask=None, callback=None, disable_pbar=False, seed=None):
             start_preview = getattr(callback, "_fb_preview_start", None)
             if start_preview is not None:
-                start_preview(latent_image)
+                try:
+                    start_preview(latent_image, noise, sigmas, self.model_patcher, denoise_mask)
+                except Exception as exc:
+                    print(f"[FBnodes] Starting preview failed: {exc}")
             return guider_sample.__wrapped__(self, noise, latent_image, sampler, sigmas, denoise_mask, callback, disable_pbar, seed)
 
         _hook_installed = True
