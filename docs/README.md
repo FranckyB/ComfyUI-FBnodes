@@ -41,9 +41,12 @@ The run pauses and the clip fills the screen. Proceed continues, or the timer de
 - **Visual LoRA Picker+** picks a LoRA from its picture, in the same browser; use ‹ › or the arrow keys to step through the folder
 - **If/Else Switch+** is the old Switch Any Bool, renamed. Right-click a core Load or Save Image or Video node and choose **Replace with …+** to swap in the FBnodes version
 
-## Latent preview
+## Toolbar tools
 
-The animated preview works on the classic canvas and in Nodes 2.0. For sound, pick an audio VAE in the preview menu and load that VAE in the workflow.
+FBnodes also adds two buttons to ComfyUI's top bar:
+
+- **Animated Latent Preview** (film strip) shows a looping clip of your video, with sound, while it renders. It works on the classic canvas and in Nodes 2.0. See [latent_preview.md](latent_preview.md)
+- **Remap Missing Models** (magnifier) points a workflow's missing models at your local copies. See [remap_missing_models.md](remap_missing_models.md)
 
 ## More tools
 
