@@ -131,15 +131,25 @@ export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = ()
                 if (root) selectedAbsPath = `${String(root).replace(/[\\/]+$/, "")}/${String(value).replace(/^[\\/]+/, "")}`;
             }
         }
-        selectedAbsPath ||= node.properties._browseSelectedAbsPath || "";
-        createFileBrowserModal(value, (selected, meta) => {
+        if (isFile(value)) selectedAbsPath ||= node.properties._browseSelectedAbsPath || "";
+        const selectSpecial = (special, meta) => {
+            node.properties._browsePath = meta.dir;
+            setFile(node, special);
+            refreshForBrowsePath(node, meta.dir, special);
+        };
+        createFileBrowserModal(isFile(value) ? value : "", (selected, meta) => {
             const picked = classifySelection(meta.absPath, meta.roots);
             node.properties._browsePath = meta.dir;
             node.properties._browseSelectedAbsPath = meta.absPath;
             setSourceFolder(node, picked.sourceFolder);
             setFile(node, picked.value);
             refreshForBrowsePath(node, meta.dir, picked.value);
-        }, source, { initialPath, selectedAbsPath, navKind, allowedTypes });
+        }, source, {
+            initialPath, selectedAbsPath, navKind, allowedTypes, showUpTile: true,
+            selectedSpecial: value === BLANK ? "blank" : !isFile(value) ? "none" : "",
+            onSelectNone: sentinels.includes(NONE) ? (meta) => selectSpecial(NONE, meta) : undefined,
+            onSelectBlank: sentinels.includes(BLANK) ? (meta) => selectSpecial(BLANK, meta) : undefined,
+        });
     }
 
     function step(node, direction) {

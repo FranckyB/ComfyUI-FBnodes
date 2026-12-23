@@ -15,6 +15,7 @@ test("LoRA buttons cycle the current folder and retain the compact browse action
         findWidget: (node) => node.widget,
         stripAnnotation: (value) => value,
     });
+
     vm.runInContext(source, context);
     const node = {
         widget: { value: "(none)" },
@@ -39,4 +40,27 @@ test("LoRA buttons cycle the current folder and retain the compact browse action
     node._fb.loras = ["/a.safetensors"];
     next.onClick();
     assert.equal(node.widget.value, "/b.safetensors");
+});
+
+test("browser none selection uses the same value as the LoRA dropdown", async () => {
+    let browser;
+    const context = vm.createContext({
+        app: { registerExtension() {} },
+        createFileBrowserModal: (...args) => { browser = args; },
+        findWidget: (node) => node.widget,
+        stripAnnotation: (value) => value,
+    });
+    vm.runInContext(source, context);
+    const node = {
+        widget: { value: "/loras/a.safetensors" },
+        properties: { _vlpImageDir: "/loras" },
+        _fb: { card: { setWidget(_name, value) { node.widget.value = value; } } },
+    };
+    await context.openBrowser(node);
+    assert.equal(browser[3].showUpTile, true);
+    browser[3].onSelectNone();
+    assert.equal(node.widget.value, "(none)");
+    await context.openBrowser(node);
+    assert.equal(browser[0], "");
+    assert.equal(browser[3].selectedAbsPath, "");
 });

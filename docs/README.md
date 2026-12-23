@@ -13,6 +13,7 @@ Each tools has options under the **Options** menu, and each tool has its own res
 - **Mask** painted on the preview. It joins the file's own transparency and anything a turn or a pad adds
 - **Video**: the frame you see is the frame that loads, and you can play it on the node
 - **Previous / next** with the arrows beside Source, or the keyboard arrows while the pointer is over the node. The big preview steps through the folder the same way
+- The browser offers **Back**, **(none)**, and **(blank)** tiles for navigating up, clearing the source, or choosing the existing blank source
 - You get the edited picture, its mask, and the file as it was loaded
 
 ## Load Video+ and Load Audio+

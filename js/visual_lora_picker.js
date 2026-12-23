@@ -96,13 +96,16 @@ function pick(node, path) {
 
 async function openBrowser(node) {
     const value = current(node);
-    const initialPath = node.properties._vlpImageDir || (value ? dirOf(value) : "") || (await lorasRoot());
-    createFileBrowserModal(value, (selected, meta) => {
+    const selectedValue = value === NONE ? "" : value;
+    const initialPath = node.properties._vlpImageDir || (selectedValue ? dirOf(selectedValue) : "") || (await lorasRoot());
+    createFileBrowserModal(selectedValue, (selected, meta) => {
         pick(node, meta.absPath);
         openFolder(node, meta.dir);
     }, "input", {
         initialPath,
-        selectedAbsPath: value,
+        selectedAbsPath: selectedValue,
+        onSelectNone: () => pick(node, NONE),
+        showUpTile: true,
         navKind: "lora",
         allowedTypes: ["other"],
         filterTypeOptions: ["all", "other"],

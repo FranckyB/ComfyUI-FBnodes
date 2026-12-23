@@ -139,7 +139,7 @@ register(`data:text/javascript,${encodeURIComponent(`
 const { createFileBrowserModal } = await import("../js/file_browser.js");
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
-async function open({ multi = true, view = "grid", listing, saveDestination, navKind } = {}) {
+async function open({ multi = true, view = "grid", listing, saveDestination, navKind, onSelectNone, onSelectBlank, selectedSpecial, showUpTile, current = "", initialPath = "/files" } = {}) {
     const window = globalThis.window = new Element();
     const document = globalThis.document = new Element();
     document.parent = window;
@@ -156,9 +156,9 @@ async function open({ multi = true, view = "grid", listing, saveDestination, nav
     };
     harness.listing = listing ?? defaultListing;
     const picked = [];
-    createFileBrowserModal("", (...args) => picked.push(args), "input", {
-        initialPath: "/files", custom: null, multiSelect: multi,
-        navKind,
+    createFileBrowserModal(current, (...args) => picked.push(args), "input", {
+        initialPath, custom: null, multiSelect: multi,
+        navKind, onSelectNone, onSelectBlank, selectedSpecial, showUpTile,
         onMultiSelect: (items) => picked.push(items),
         saveDestination,
     });
@@ -175,6 +175,57 @@ async function open({ multi = true, view = "grid", listing, saveDestination, nav
 }
 
 for (const view of ["grid", "icon", "list"]) {
+    test(`${view}: back precedes none, navigates up, and disappears at the root`, async () => {
+        const listing = (path) => ({
+            ...defaultListing(path),
+            parent_path: path === "/files/sub" ? "/files" : null,
+            dirs: path === "/files" ? [{ name: "sub", path: "/files/sub" }] : [],
+        });
+        const ui = await open({ multi: false, view, listing, initialPath: "/files/sub", showUpTile: true, onSelectNone() {} });
+        const entries = ui.items.children.filter((item) => item.querySelector(".name"));
+        assert.deepEqual(entries.slice(0, 2).map((item) => item.querySelector(".name").textContent), [view === "list" ? ".." : "Back", "(none)"]);
+        ui.click(entries[0]);
+        await settle();
+        assert.equal(ui.root.querySelector("input").value, "/files");
+        assert.equal(ui.items.children.some((item) => ["Back", ".."].includes(item.querySelector(".name")?.textContent)), false);
+        assert.notEqual(harness.modal.closed, true);
+        await ui.close();
+    });
+
+    test(`${view}: blank is selected, stays visible during search, and invokes its callback`, async () => {
+        const chosen = [];
+        const ui = await open({ multi: false, view, selectedSpecial: "blank", onSelectNone() {}, onSelectBlank: (meta) => chosen.push(meta) });
+        const find = (name) => ui.items.children.find((item) => item.querySelector(".name")?.textContent === name);
+        assert.ok(ui.items.children.indexOf(find("(none)")) < ui.items.children.indexOf(find("(blank)")));
+        assert.equal(find("(blank)").classList.contains("selected"), true);
+        assert.equal(find("(none)").classList.contains("selected"), false);
+        const search = ui.root.querySelector(".fbnodes-browser-search").querySelector("input");
+        search.value = "no match";
+        search.emit("input");
+        assert.equal(find("(blank)").hidden, false);
+        ui.click(find("(blank)"));
+        assert.deepEqual(chosen, [{ dir: "/files", roots: { input: "/files", output: "/output" } }]);
+        assert.equal(harness.modal.closed, true);
+        await settle();
+    });
+
+    test(`${view}: optional none entry clears the selection and remains available while filtering`, async () => {
+        let clears = 0;
+        const ui = await open({ multi: false, view, current: "/files/a.pt", onSelectNone: () => clears++ });
+        const none = ui.items.children.find((item) => item.querySelector(".name")?.textContent === "(none)");
+        assert.ok(none);
+        assert.equal(none.classList.contains("selected"), false);
+        const search = ui.root.querySelector(".fbnodes-browser-search").querySelector("input");
+        search.value = "no matching file";
+        search.emit("input");
+        assert.equal(none.hidden, false);
+        ui.click(none);
+        assert.equal(clears, 1);
+        assert.deepEqual(ui.picked, []);
+        assert.equal(harness.modal.closed, true);
+        await settle();
+    });
+
     test(`${view}: LoRA double-click submits the clicked file and existing picks once`, async () => {
         const ui = await open({ view, navKind: "lora" });
         ui.click(ui.files()[2]);
@@ -203,6 +254,60 @@ for (const view of ["grid", "icon", "list"]) {
         await ui.close();
     });
 }
+
+test("none entry is selected when empty and supports keyboard selection", async () => {
+    let clears = 0;
+    const ui = await open({ multi: false, onSelectNone: () => clears++ });
+    const none = ui.items.children.find((item) => item.querySelector(".name")?.textContent === "(none)");
+    assert.equal(none.classList.contains("selected"), true);
+    ui.document.emit("keydown", { key: "Enter" });
+    assert.equal(clears, 1);
+    assert.equal(harness.modal.closed, true);
+    await settle();
+});
+
+test("blank and back entries support keyboard activation", async () => {
+    let blanks = 0;
+    const ui = await open({
+        multi: false, showUpTile: true, selectedSpecial: "blank", onSelectBlank: () => blanks++,
+        listing: (path) => ({ ...defaultListing(path), parent_path: path === "/files" ? "/" : null }),
+    });
+    ui.document.emit("keydown", { key: "Home" });
+    ui.document.emit("keydown", { key: "Enter" });
+    await settle();
+    assert.equal(ui.root.querySelector("input").value, "/");
+    ui.document.emit("keydown", { key: "Home" });
+    ui.document.emit("keydown", { key: "Enter" });
+    assert.equal(blanks, 1);
+    assert.equal(harness.modal.closed, true);
+    await settle();
+});
+
+test("none entry remains available after navigating to an empty folder", async () => {
+    let clears = 0;
+    const ui = await open({
+        multi: false,
+        onSelectNone: () => clears++,
+        listing: (path) => path === "/files" ? defaultListing(path) : { ...defaultListing(path), dirs: [], files: [] },
+    });
+    const folder = ui.items.children.find((item) => item.querySelector(".name")?.textContent === "sub");
+    ui.click(folder);
+    await settle();
+    const none = ui.items.children.find((item) => item.querySelector(".name")?.textContent === "(none)");
+    assert.ok(none);
+    ui.click(none);
+    assert.equal(clears, 1);
+    await settle();
+});
+
+test("none and blank entries are opt-in and unavailable in multi-select", async () => {
+    for (const options of [{ multi: false }, { multi: true, onSelectNone() {}, onSelectBlank() {} }]) {
+        const ui = await open(options);
+        assert.equal(ui.items.children.some((item) => item.querySelector(".name")?.textContent === "(none)"), false);
+        assert.equal(ui.items.children.some((item) => item.querySelector(".name")?.textContent === "(blank)"), false);
+        await ui.close();
+    }
+});
 
 test("LoRA double-click loads an otherwise unselected file", async () => {
     const ui = await open({ navKind: "lora" });

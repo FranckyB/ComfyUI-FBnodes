@@ -28,6 +28,9 @@
  *                                      by default the pack's own; null: no Custom button
  *     canDelete                        false: no "Delete file…" (a file that is more than
  *                                      one file on disk)
+ *     showUpTile                       show a Back tile in thumbnail views
+ *     onSelectNone, onSelectBlank      show special entries invoking these callbacks
+ *     selectedSpecial                  "none" | "blank": highlight a special entry
  */
 
 import { api } from "../../scripts/api.js";
@@ -253,7 +256,7 @@ function clearThumbCache() {
 
 function iconFor(type) {
     const holder = el("span", "glyph");
-    holder.innerHTML = { folder: ICONS.folder, up: ICONS.up, video: ICONS.film, audio: ICONS.music }[type] ?? ICONS.file;
+    holder.innerHTML = { folder: ICONS.folder, up: ICONS.up, video: ICONS.film, audio: ICONS.music, none: ICONS.close }[type] ?? ICONS.file;
     return holder;
 }
 
@@ -404,6 +407,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         .filter((type, index, list) => FILTER_LABELS[type] && list.indexOf(type) === index);
 
     let current = isAbsolute(options.selectedAbsPath) ? options.selectedAbsPath : currentFile || "";
+    const selectedSpecial = options.selectedSpecial || (!current && options.onSelectNone ? "none" : "");
     const state = {
         dir: options.initialPath || (isAbsolute(current) ? parentOf(current) : ""),
         parent: null,
@@ -748,6 +752,12 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
     function openItem(item) {
         if (item.kind === "dir") return go(item.entry.path);
         if (item.kind === "up") return goUp();
+        if (item.kind === "none" || item.kind === "blank") {
+            const callback = item.kind === "none" ? options.onSelectNone : options.onSelectBlank;
+            callback({ dir: state.dir, roots: { ...state.roots } });
+            modal.close();
+            return;
+        }
         const path = item.entry.path;
         if (saving) {
             filenameField.value = item.entry.name;
@@ -830,10 +840,10 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
             const time = (entry.type === "video" || entry.type === "audio") && formatDuration(entry.duration);
             if (time) thumb.append(el("span", "chip-time", time));
             if (entry.type === "video") playOnHover(thumb, entry.path);
-        } else {
-            thumb.append(iconFor(kind === "up" ? "up" : "folder"));
+        } else if (kind !== "blank") {
+            thumb.append(iconFor(kind === "none" ? "none" : kind === "up" ? "up" : "folder"));
         }
-        const name = el("div", "name", kind === "up" ? "Up" : entry.name);
+        const name = el("div", "name", kind === "up" ? (options.showUpTile ? "Back" : "Up") : entry.name);
         name.title = entry.path || "";
         card.append(thumb, name);
         return card;
@@ -847,8 +857,8 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
             if (entry.type === "image") showImage(thumb, mediaFileUrl(entry.path));
             else if (entry.type === "video") showVideoThumb(thumb, entry.path);
             else thumb.append(iconFor(entry.type));
-        } else {
-            thumb.append(iconFor(kind === "up" ? "up" : "folder"));
+        } else if (kind !== "blank") {
+            thumb.append(iconFor(kind === "none" ? "none" : kind === "up" ? "up" : "folder"));
         }
         const name = el("span", "name", kind === "up" ? ".." : entry.name);
         name.title = entry.path || "";
@@ -856,7 +866,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         row.append(
             thumb,
             name,
-            el("span", "", isFile ? TYPE_LABELS[entry.type] : kind === "up" ? "Parent" : "Folder"),
+            el("span", "", isFile ? TYPE_LABELS[entry.type] : kind === "up" ? "Parent" : kind === "none" ? "None" : kind === "blank" ? "Blank" : "Folder"),
             el("span", "", isFile ? fileDetails(entry) : "—"),
             el("span", "size", isFile ? formatSize(entry.size) : "—"),
             el("span", "", isFile ? formatDate(entry.modified) : "—"),
@@ -912,7 +922,9 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
             state.items.push(item);
             items.append(item.element);
         };
-        if (state.parent && list) add({ kind: "up", entry: { path: state.parent, name: ".." } });
+        if (state.parent && (list || options.showUpTile)) add({ kind: "up", entry: { path: state.parent, name: ".." } });
+        if (!multi && !saving && typeof options.onSelectNone === "function") add({ kind: "none", entry: { name: "(none)" } });
+        if (!multi && !saving && typeof options.onSelectBlank === "function") add({ kind: "blank", entry: { name: "(blank)" } });
         for (const dir of state.dirs) add({ kind: "dir", entry: dir });
         for (const file of [...state.files].sort(compareFiles)) add({ kind: "file", entry: file });
         applyFilter();
@@ -921,6 +933,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
     function wire(item) {
         const element = item.element;
         if (item.kind === "dir" && samePath(item.entry.path, state.cameFrom)) element.classList.add("came-from");
+        if (item.kind === "none" || item.kind === "blank") element.classList.toggle("selected", item.kind === selectedSpecial);
         if (item.kind !== "file") {
             element.addEventListener("click", () => openItem(item));
             return;
@@ -1068,7 +1081,8 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
 
     // Scroll to the file the node holds, or to the folder we just came up from.
     function revealCurrent() {
-        const target = state.items.find((item) => item.kind === "file" && samePath(item.entry.path, current))
+        const target = state.items.find((item) => item.kind === selectedSpecial)
+            ?? state.items.find((item) => item.kind === "file" && samePath(item.entry.path, current))
             ?? state.items.find((item) => item.kind === "dir" && samePath(item.entry.path, state.cameFrom));
         if (!target) return;
         setCursor(target);

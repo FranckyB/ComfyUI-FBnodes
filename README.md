@@ -123,6 +123,8 @@ Model loaders built for large libraries.
 Pick LoRAs by their preview image instead of scrolling through filenames.
 
 - Opens your LoRA folder as thumbnails, using the images saved beside each LoRA (`webp`, `jpg`, `png`)
+- Select the **(none)** thumbnail to clear the LoRA
+- Use the **Back** thumbnail to go to the parent folder
 - **Previous / Next**: ‹ › beside LoRA, or ← / → with the pointer over the node
 - One strength value for model and clip
 - Adds to an incoming `LORA_STACK`, or starts a new one
