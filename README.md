@@ -40,32 +40,9 @@ Turn it on in **Settings > FBnodes > Video Sampling > Animated Latent Preview**,
 
 [Full guide: menu, sound, memory and offline downloads](docs/latent_preview.md)
 
-## Nodes
+## Nodes :
 
-Screenshots below use the default **Midnight Harbor** look.
-
-<table>
-  <tr>
-    <td align="center" valign="top"><img src="docs/images/nodes/load_image_plus.png" alt="Load Image+" width="220"><br><sub><b>Load Image+</b></sub></td>
-    <td align="center" valign="top"><img src="docs/images/nodes/load_video_plus.png" alt="Load Video+" width="200"><br><sub><b>Load Video+</b></sub></td>
-    <td align="center" valign="top"><img src="docs/images/nodes/load_audio_plus.png" alt="Load Audio+" width="200"><br><sub><b>Load Audio+</b></sub></td>
-  </tr>
-  <tr>
-    <td align="center" valign="top"><img src="docs/images/nodes/save_image_plus.png" alt="Save Image+" width="220"><br><sub><b>Save Image+</b></sub></td>
-    <td align="center" valign="top"><img src="docs/images/nodes/save_video_plus.png" alt="Save Video+" width="220"><br><sub><b>Save Video+</b></sub></td>
-    <td align="center" valign="top"><img src="docs/images/nodes/video_review.png" alt="Video Review" width="200"><br><sub><b>Video Review</b></sub></td>
-  </tr>
-  <tr>
-    <td align="center" valign="top"><img src="docs/images/nodes/visual_lora_picker.png" alt="Visual LoRA Picker+" width="200"><br><sub><b>Visual LoRA Picker+</b></sub></td>
-    <td align="center" valign="top"><img src="docs/images/nodes/lora_list_plus.png" alt="LoRA List+" width="220"><br><sub><b>LoRA List+</b></sub></td>
-    <td align="center" valign="top"><img src="docs/images/nodes/merge_lora_plus.png" alt="Merge LoRA+" width="220"><br><sub><b>Merge LoRA+</b></sub></td>
-  </tr>
-  <tr>
-    <td align="center" valign="top"><img src="docs/images/nodes/clip_stitcher.png" alt="Clip Stitcher" width="280"><br><sub><b>Clip Stitcher</b></sub></td>
-    <td align="center" valign="top"><img src="docs/images/nodes/vace_stitcher.png" alt="VACE Stitcher" width="200"><br><sub><b>VACE Stitcher</b></sub></td>
-    <td align="center" valign="top"><img src="docs/images/nodes/crop_image_plus.png" alt="Crop Image+" width="220"><br><sub><b>Crop Image+</b></sub></td>
-  </tr>
-</table>
+(Screenshots below use the default **Midnight Harbor** look.)
 
 ### Load Image+
 
