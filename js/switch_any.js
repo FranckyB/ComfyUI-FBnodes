@@ -1,11 +1,13 @@
 /**
  * SwitchAny Extension for ComfyUI
  * - Parses the "names" widget (comma/semicolon separated) to populate the "select" dropdown
- * - Shows/hides input slots based on "num_inputs" slider
+ * - Keeps one connection per Inputs value, adding and removing the sockets
  * - Strips non-selected inputs from the execution payload so upstream nodes are never evaluated
  */
 
 import { app } from "../../scripts/app.js";
+import { mountCard } from "./fbui/card.js";
+import { hideInputsInDef } from "./fbui/widgets.js";
 
 const MAX_INPUTS = 10;
 
@@ -21,8 +23,40 @@ function parseNames(namesStr, count) {
     return result;
 }
 
+function switchInputNumber(slot) {
+    const match = /^input_(\d+)$/.exec(slot?.name ?? "");
+    return match ? Number(match[1]) : 0;
+}
+
+// The node is defined with 10 sockets. The canvas draws every one of them,
+// so the count has to add and remove sockets. Removing from the end leaves
+// the links on the sockets that stay.
+function syncSwitchInputs(node, count, names) {
+    if (!node.inputs) return;
+    const drop = [];
+    for (let i = 0; i < node.inputs.length; i++) {
+        if (switchInputNumber(node.inputs[i]) > count) drop.push(i);
+    }
+    for (let i = drop.length - 1; i >= 0; i--) node.removeInput(drop[i]);
+
+    const shape = node.inputs.find((slot) => switchInputNumber(slot))?.shape;
+    let changed = drop.length > 0;
+    for (let n = 1; n <= count; n++) {
+        let slot = node.inputs.find((input) => input.name === `input_${n}`);
+        if (!slot) {
+            slot = node.addInput(`input_${n}`, "*", shape == null ? undefined : { shape });
+            changed = true;
+        }
+        if (slot) slot.label = names[n - 1];
+    }
+    if (!changed || !node.computeSize || !node.setSize) return;
+    const width = Math.max(node.size?.[0] ?? 0, 260);
+    const height = node.computeSize([width, 0])[1];
+    if (height) node.setSize([width, height]);
+}
+
 app.registerExtension({
-    name: "SwitchAny",
+    name: "FBnodes.SwitchAny",
 
     setup() {
         // Strip non-selected inputs from execution payload so ComfyUI never
@@ -60,9 +94,9 @@ app.registerExtension({
 
     async beforeRegisterNodeDef(nodeType, nodeData, app) {
         if (nodeData.name !== "SwitchAny") return;
+        hideInputsInDef(nodeData, ["select", "num_inputs", "names"]);
 
-        // Synchronous relabel: populate the select dropdown from `names` and set each input slot's label + visibility.
-        // that keeps ComfyUI's native link handling and subgraph widget connection intact.
+        // Names fill the Use list, and Inputs decides how many sockets are on the node.
         function refreshSwitchAny(node) {
             const selectWidget = node.widgets?.find(w => w.name === "select");
             const numWidget = node.widgets?.find(w => w.name === "num_inputs");
@@ -82,16 +116,9 @@ app.registerExtension({
                 }
             }
 
-            // Relabel + show/hide the dynamic input slots in place (no destruction).
-            if (node.inputs) {
-                for (let i = 0; i < MAX_INPUTS; i++) {
-                    const slot = node.inputs.find(inp => inp.name === `input_${i + 1}`);
-                    if (!slot) continue;
-                    slot.label = i < count ? names[i] : `input_${i + 1}`;
-                    slot.hidden = i >= count;
-                }
-            }
+            syncSwitchInputs(node, count, names);
 
+            node._switchCard?.refresh();
             node.setDirtyCanvas(true, true);
         }
 
@@ -100,8 +127,15 @@ app.registerExtension({
             const result = onNodeCreated?.apply(this, arguments);
             const node = this;
 
-            node.setSize([260, node.size[1]]);
             node._refreshSwitchAny = () => refreshSwitchAny(node);
+            node._switchCard = mountCard(node, {
+                minWidth: 260,
+                rows: [
+                    { widget: "select", label: "Use", kind: "select" },
+                    { widget: "num_inputs", label: "Inputs" },
+                    { widget: "names", label: "Names", kind: "text", title: "Names for the inputs, separated by commas or semicolons (e.g. WAN; FLUX; SDXL)" },
+                ],
+            });
 
             const numWidget = node.widgets.find(w => w.name === "num_inputs");
             const namesWidget = node.widgets.find(w => w.name === "names");

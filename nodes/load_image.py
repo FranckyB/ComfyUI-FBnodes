@@ -4,13 +4,14 @@ LoadImagePlus - A streamlined image/video loader with file browser and preview.
 import os
 import re
 import json
-import time
 import base64
 import io
 
 import folder_paths
 import torch
 import server
+
+from ..py.image_transform import transform
 
 try:
     import numpy as np
@@ -20,44 +21,9 @@ except ImportError:
     IMAGE_SUPPORT = False
     print("[FBnodes] Warning: PIL/numpy not available, LoadImagePlus disabled")
 
-# Cache for video frames extracted by JavaScript
-_video_frames_cache = {}
-
 # Shared file-browser extension sets
 LIST_FILES_MEDIA_EXTENSIONS = ['.png', '.jpg', '.jpeg', '.webp', '.mp4', '.webm', '.mov', '.avi']
-LIST_FILES_AUDIO_EXTENSIONS = ['.wav', '.flac', '.mp3', '.m4a']
-LIST_FILES_VIDEO_EXTENSIONS = ['.mp4', '.webm', '.mov', '.avi']
-
-# Cache of probed media metadata keyed by (path, mtime, size)
-_media_meta_cache = {}
 _SOURCE_ANNOTATION_RE = re.compile(r"^(.*)\s+\[(input|output|temp)\]$")
-
-
-def _load_hidden_names(directory: str) -> set[str]:
-    hidden_names: set[str] = set()
-    hidden_file = os.path.join(directory, '.hidden')
-
-    try:
-        with open(hidden_file, 'r', encoding='utf-8') as handle:
-            for raw_line in handle:
-                line = raw_line.strip()
-                if not line or line.startswith('#'):
-                    continue
-
-                normalized = line.replace('\\', '/')
-                while normalized.startswith('./'):
-                    normalized = normalized[2:]
-                normalized = normalized.strip('/')
-                if not normalized:
-                    continue
-
-                direct_child = normalized.split('/', 1)[0]
-                if direct_child and direct_child not in {'.', '..'}:
-                    hidden_names.add(direct_child)
-    except OSError:
-        pass
-
-    return hidden_names
 
 
 def _strip_source_annotation(path: str) -> str:
@@ -68,149 +34,69 @@ def _strip_source_annotation(path: str) -> str:
     return match.group(1) if match else path
 
 
-def _probe_media_meta(file_path: str, ext: str) -> dict:
-    """Probe media metadata (duration, width, height) for audio/video files."""
-    if ext not in LIST_FILES_VIDEO_EXTENSIONS and ext not in LIST_FILES_AUDIO_EXTENSIONS:
-        return {"duration": None, "width": None, "height": None}
-
-    try:
-        st = os.stat(file_path)
-        cache_key = (file_path, int(st.st_mtime), int(st.st_size))
-    except OSError:
-        return {"duration": None, "width": None, "height": None}
-
-    cached = _media_meta_cache.get(cache_key)
-    if cached is not None:
-        return cached
-
-    meta = {"duration": None, "width": None, "height": None}
-
-    try:
-        import av
-
-        container = av.open(file_path)
-        try:
-            # Container duration is often the fastest available value.
-            if container.duration:
-                meta["duration"] = float(container.duration) / 1_000_000.0
-
-            if ext in LIST_FILES_VIDEO_EXTENSIONS:
-                stream = next((s for s in container.streams if s.type == "video"), None)
-                if stream is not None:
-                    if stream.width:
-                        meta["width"] = int(stream.width)
-                    if stream.height:
-                        meta["height"] = int(stream.height)
-
-                    if stream.duration is not None and stream.time_base is not None:
-                        meta["duration"] = float(stream.duration * stream.time_base)
-                    elif stream.frames and stream.average_rate:
-                        fps = float(stream.average_rate)
-                        if fps > 0:
-                            meta["duration"] = float(stream.frames) / fps
-            else:
-                stream = next((s for s in container.streams if s.type == "audio"), None)
-                if stream is not None and stream.duration is not None and stream.time_base is not None:
-                    meta["duration"] = float(stream.duration * stream.time_base)
-        finally:
-            container.close()
-    except Exception:
-        # Best-effort metadata probing; silently fall back when unavailable.
-        pass
-
-    if meta["duration"] is not None and meta["duration"] < 0:
-        meta["duration"] = None
-
-    _media_meta_cache[cache_key] = meta
-    return meta
-
-
 # ---------------------------------------------------------------------------
-# PyAV-based video frame extraction (for H265/yuv444 that browsers can't decode)
+# PyAV video frames. The preview and the node output both come from here, so
+# the frame shown is the frame loaded.
+#
+# frame_position (0..1) picks frame round(frame_position * frame_count); the
+# frontend stores frame n as n / frame_count. Frame i sits i / fps after the
+# stream's first frame (as in ComfyUI-AusBoss): a file's own timestamps can
+# start later (edit lists, transport streams), so decoded times are measured
+# from the stream's start_time.
 # ---------------------------------------------------------------------------
+
+def video_clock(container, stream):
+    """(fps, frame_count, origin seconds) of a video stream. webm/mkv streams
+    often carry no frame count; it is estimated from the duration."""
+    fps = float(stream.average_rate or stream.guessed_rate or 0)
+    if stream.duration is not None and stream.time_base is not None:
+        duration = float(stream.duration * stream.time_base)
+    else:
+        duration = float(container.duration or 0) / 1_000_000.0
+    count = int(stream.frames or 0) or (int(round(duration * fps)) if duration > 0 and fps > 0 else 0)
+    origin = float(stream.start_time * stream.time_base) if stream.start_time is not None and stream.time_base else 0.0
+    return fps, count, origin
+
+
+def frame_index_for(frame_position, frame_count):
+    if frame_count <= 0:
+        return 0
+    return max(0, min(frame_count - 1, int(round(float(frame_position) * frame_count))))
+
 
 def extract_video_frame_av(file_path, frame_position=0.0):
-    """
-    Extract a video frame using PyAV. Works with H265, yuv444, and other codecs
-    that browsers cannot decode.
-
-    Seeks to the nearest keyframe before the target position, then decodes forward
-    to the exact target frame for frame-accurate extraction.
-
-    Args:
-        file_path: Absolute path to the video file
-        frame_position: float from 0.0 to 1.0 representing position in video
-
-    Returns:
-        PIL Image or None on failure
-    """
-    try:
-        import av
-    except ImportError:
-        print("[FBnodes] PyAV not available, cannot extract frame server-side")
-        return None
+    """The frame frame_position picks, as a PIL image, or None on failure."""
+    import av
 
     try:
-        frame_position = max(0.0, min(1.0, float(frame_position)))
-        container = av.open(file_path)
-        try:
+        with av.open(file_path) as container:
             stream = container.streams.video[0]
-
-            # For position 0.0, return first decodable frame quickly.
-            if frame_position <= 0.0:
-                for frame in container.decode(video=0):
+            fps, count, origin = video_clock(container, stream)
+            index = frame_index_for(frame_position, count)
+            if fps <= 0 or index == 0:
+                for frame in container.decode(stream):
                     return frame.to_image()
                 return None
 
-            target_ts = None
-            target_frame_index = None
+            target = index / fps
+            # Seek to the keyframe before the target, then decode forward to
+            # the first frame whose time reaches it (half a frame of slack
+            # for rounded timestamps).
+            container.seek(int((origin + target) / stream.time_base), stream=stream, backward=True)
+            last = None
+            for frame in container.decode(stream):
+                last = frame
+                if frame.time is not None and frame.time - origin + 0.5 / fps >= target:
+                    return frame.to_image()
+            if last is not None:
+                return last.to_image()
 
-            duration_sec = None
-            if stream.duration is not None and stream.time_base is not None:
-                duration_sec = float(stream.duration * stream.time_base)
-            elif container.duration:
-                duration_sec = float(container.duration) / 1_000_000.0
-            elif stream.frames and stream.average_rate:
-                fps = float(stream.average_rate)
-                if fps > 0:
-                    duration_sec = float(stream.frames) / fps
-
-            if duration_sec and duration_sec > 0 and stream.time_base is not None:
-                target_sec = frame_position * duration_sec
-                target_ts = int(target_sec / float(stream.time_base))
-
-            if stream.frames and stream.frames > 0:
-                target_frame_index = int(round(frame_position * max(0, stream.frames - 1)))
-
-            if target_ts is not None:
-                # Seek to the nearest keyframe before target, then decode forward.
-                container.seek(target_ts, stream=stream, backward=True)
-
-                best_frame = None
-                for frame in container.decode(video=0):
-                    best_frame = frame
-                    pts = frame.pts
-                    if pts is not None and pts >= target_ts:
-                        break
-
-                if best_frame is not None:
-                    return best_frame.to_image()
-
-            # Timestamp seek can fail for some containers (notably some webm files).
-            # Fall back to frame-index stepping when frame count is available.
-            if target_frame_index is not None:
-                container.seek(0, stream=stream, backward=True)
-                for idx, frame in enumerate(container.decode(video=0)):
-                    if idx >= target_frame_index:
-                        return frame.to_image()
-
-            # Final fallback: first frame.
+            # No usable timestamps: count frames from the start.
             container.seek(0, stream=stream, backward=True)
-            for frame in container.decode(video=0):
-                return frame.to_image()
+            for i, frame in enumerate(container.decode(stream)):
+                if i >= index:
+                    return frame.to_image()
             return None
-        finally:
-            container.close()
     except Exception as e:
         print(f"[FBnodes] PyAV frame extraction error: {e}")
         return None
@@ -245,30 +131,6 @@ def extract_video_frame_av_to_tensor(file_path, frame_position=0.0):
 # API routes (using /fbnodes/ prefix to avoid conflicts with Prompt Manager)
 # ---------------------------------------------------------------------------
 
-@server.PromptServer.instance.routes.post("/fbnodes/cache-video-frame")
-async def cache_video_frame(request):
-    """Cache a single video frame extracted by JavaScript."""
-    try:
-        data = await request.json()
-        filename = data.get('filename')
-        frame = data.get('frame')
-        frame_position = data.get('frame_position', 0.0)
-        if frame_position is None:
-            frame_position = 0.0
-
-        if not filename:
-            return server.web.json_response({"success": False, "error": "Missing filename"}, status=400)
-
-        if frame:
-            path_key = filename.replace('\\', '/').replace('/', '_')
-            _video_frames_cache[path_key] = frame
-
-        return server.web.json_response({"success": True})
-    except Exception as e:
-        print(f"[FBnodes] Error caching video frame: {e}")
-        return server.web.json_response({"success": False, "error": str(e)}, status=500)
-
-
 @server.PromptServer.instance.routes.get("/fbnodes/video-frame")
 async def extract_video_frame_api(request):
     """Extract a video frame server-side for videos the browser can't decode (H265, yuv444)"""
@@ -276,6 +138,8 @@ async def extract_video_frame_api(request):
         filename = request.rel_url.query.get('filename', '')
         source = request.rel_url.query.get('source', 'input')
         position = float(request.rel_url.query.get('position', '0.0'))
+        # A reduced frame (longest side in pixels) for playback and scrubbing; 0 is full size.
+        size = int(request.rel_url.query.get('size', '0') or 0)
 
         if not filename:
             return server.web.json_response({"error": "Missing filename"}, status=400)
@@ -310,6 +174,8 @@ async def extract_video_frame_api(request):
         img = extract_video_frame_av(file_path, position)
         if img is None:
             return server.web.json_response({"error": "Failed to extract frame"}, status=500)
+        if size > 0:
+            img.thumbnail((size, size))
 
         # Return as JPEG image
         buf = io.BytesIO()
@@ -369,6 +235,9 @@ async def video_info_api(request):
         stream = container.streams.video[0]
         codec_name = stream.codec_context.name or ""
         pix_fmt = stream.codec_context.pix_fmt or ""
+        # The frame count the frontend stores frame n against (n / frames).
+        fps, frames, _origin = video_clock(container, stream)
+        duration = frames / fps if fps > 0 else 0.0
         container.close()
 
         needs_preview = codec_name in ("hevc", "h265") or "444" in pix_fmt
@@ -377,6 +246,9 @@ async def video_info_api(request):
             "codec": codec_name,
             "pix_fmt": pix_fmt,
             "needs_preview": needs_preview,
+            "frames": frames,
+            "fps": fps,
+            "duration": duration,
         })
     except Exception as e:
         return server.web.json_response({"error": str(e)}, status=500)
@@ -510,154 +382,9 @@ async def extract_video_frame_clip_api(request):
         return server.web.json_response({"error": str(e)}, status=500)
 
 
-@server.PromptServer.instance.routes.get("/fbnodes/list-files")
-async def list_files(request):
-    """List supported files in input or output directory, including subfolders."""
-    try:
-        source = request.rel_url.query.get('source', 'input')
-        kind = request.rel_url.query.get('kind', 'media')
-        include_meta = request.rel_url.query.get('include_meta', '0').lower() in ('1', 'true', 'yes')
-        if source == 'output':
-            base_dir = folder_paths.get_output_directory()
-        else:
-            base_dir = folder_paths.get_input_directory()
-
-        files = []
-        if kind == 'audio':
-            supported_extensions = LIST_FILES_AUDIO_EXTENSIONS
-        elif kind == 'all':
-            supported_extensions = list(set(LIST_FILES_MEDIA_EXTENSIONS + LIST_FILES_AUDIO_EXTENSIONS))
-        else:
-            # Keep current default behavior for existing nodes.
-            supported_extensions = LIST_FILES_MEDIA_EXTENSIONS
-
-        if os.path.exists(base_dir):
-            for root, dirs, filenames in os.walk(base_dir):
-                hidden_names = _load_hidden_names(root)
-                dirs[:] = [d for d in dirs if not d.startswith('.') and d not in hidden_names]
-                for filename in filenames:
-                    if filename.startswith('.') or filename in hidden_names:
-                        continue
-                    ext = os.path.splitext(filename)[1].lower()
-                    if ext in supported_extensions:
-                        full_path = os.path.join(root, filename)
-                        rel_path = os.path.relpath(full_path, base_dir)
-                        rel_path = rel_path.replace('\\', '/')
-                        if include_meta:
-                            size = None
-                            modified = None
-                            duration = None
-                            width = None
-                            height = None
-                            try:
-                                st = os.stat(full_path)
-                                size = int(st.st_size)
-                                modified = float(st.st_mtime)
-                            except OSError:
-                                pass
-
-                            media_meta = _probe_media_meta(full_path, ext)
-                            duration = media_meta.get("duration")
-                            width = media_meta.get("width")
-                            height = media_meta.get("height")
-
-                            files.append(
-                                {
-                                    "path": rel_path,
-                                    "name": filename,
-                                    "size": size,
-                                    "modified": modified,
-                                    "duration": duration,
-                                    "width": width,
-                                    "height": height,
-                                }
-                            )
-                        else:
-                            files.append(rel_path)
-
-        if include_meta:
-            files.sort(key=lambda x: str(x.get('path', '')).lower())
-        else:
-            files.sort()
-        return server.web.json_response({"files": files})
-    except Exception as e:
-        print(f"[FBnodes] Error listing files: {e}")
-        return server.web.json_response({"files": [], "error": str(e)}, status=500)
-
-
 # ---------------------------------------------------------------------------
 # Helper functions
 # ---------------------------------------------------------------------------
-
-def base64_to_tensor(base64_data):
-    """Convert base64 data URL to ComfyUI tensor format."""
-    try:
-        if ',' in base64_data:
-            base64_data = base64_data.split(',', 1)[1]
-
-        img_bytes = base64.b64decode(base64_data)
-        img = Image.open(io.BytesIO(img_bytes))
-
-        if img.mode != 'RGB':
-            img = img.convert('RGB')
-
-        img_array = np.array(img).astype(np.float32) / 255.0
-        img_tensor = torch.from_numpy(img_array).unsqueeze(0)
-        return img_tensor
-    except Exception as e:
-        print(f"[FBnodes] Error converting base64 to tensor: {e}")
-        return None
-
-
-def get_cached_video_frame(relative_path, frame_position):
-    """
-    Retrieve cached video frame extracted by JavaScript at the specified position.
-    """
-    if frame_position is None:
-        frame_position = 0.01
-
-    path_key = relative_path.replace('\\', '/').replace('/', '_')
-
-    if path_key not in _video_frames_cache:
-        print(f"[FBnodes] Cache missing for: {relative_path} at position {frame_position}, requesting extraction...")
-
-        try:
-            server.PromptServer.instance.send_sync("better-image-loader-extract-frame", {
-                "filename": relative_path,
-                "frame_position": frame_position
-            })
-
-            max_wait = 5
-            start_time = time.time()
-            while path_key not in _video_frames_cache and (time.time() - start_time) < max_wait:
-                time.sleep(0.1)
-
-            if path_key in _video_frames_cache:
-                print(f"[FBnodes] Frame cached successfully for: {relative_path}")
-            else:
-                print(f"[FBnodes] Timeout waiting for frame extraction: {relative_path}")
-                return None
-        except Exception as e:
-            print(f"[FBnodes] Error requesting frame extraction: {e}")
-            return None
-
-    frame_data = _video_frames_cache[path_key]
-    return base64_to_tensor(frame_data)
-
-
-def get_cached_video_frame_if_present(*path_candidates):
-    """Best-effort, non-blocking lookup of already-cached video frames."""
-    for candidate in path_candidates:
-        if not candidate:
-            continue
-        key = str(candidate).replace('\\', '/').replace('/', '_')
-        frame_data = _video_frames_cache.get(key)
-        if frame_data:
-            tensor = base64_to_tensor(frame_data)
-            if tensor is not None:
-                return tensor
-    return None
-
 
 def load_image_as_tensor(file_path):
     """Load an image file and convert to ComfyUI tensor format (B, H, W, C).
@@ -845,81 +572,6 @@ def _coerce_bool(value):
     return bool(value)
 
 
-def _parse_crop_data(crop_data):
-    default = {
-        "enabled": False,
-        "left_pct": 0.0,
-        "right_pct": 100.0,
-        "top_pct": 0.0,
-        "bottom_pct": 100.0,
-    }
-
-    if not crop_data or not isinstance(crop_data, str):
-        return default
-
-    try:
-        parsed = json.loads(crop_data)
-    except Exception:
-        return default
-
-    state = {
-        "enabled": _coerce_bool(parsed.get("enabled")),
-        "left_pct": float(parsed.get("left_pct", 0.0)),
-        "right_pct": float(parsed.get("right_pct", 100.0)),
-        "top_pct": float(parsed.get("top_pct", 0.0)),
-        "bottom_pct": float(parsed.get("bottom_pct", 100.0)),
-    }
-
-    state["left_pct"] = max(0.0, min(100.0, state["left_pct"]))
-    state["right_pct"] = max(0.0, min(100.0, state["right_pct"]))
-    state["top_pct"] = max(0.0, min(100.0, state["top_pct"]))
-    state["bottom_pct"] = max(0.0, min(100.0, state["bottom_pct"]))
-
-    if state["right_pct"] <= state["left_pct"]:
-        state["right_pct"] = min(100.0, state["left_pct"] + 1.0)
-    if state["bottom_pct"] <= state["top_pct"]:
-        state["bottom_pct"] = min(100.0, state["top_pct"] + 1.0)
-
-    return state
-
-
-def _apply_crop_and_flip(image_tensor, mask_tensor, crop_data="", flip_x=False, flip_y=False):
-    if image_tensor is None or not hasattr(image_tensor, 'shape') or len(image_tensor.shape) < 4:
-        return image_tensor, mask_tensor
-
-    crop_state = _parse_crop_data(crop_data)
-    image_height = int(image_tensor.shape[1])
-    image_width = int(image_tensor.shape[2])
-
-    if crop_state.get("enabled"):
-        left = int(round((crop_state["left_pct"] / 100.0) * image_width))
-        right = int(round((crop_state["right_pct"] / 100.0) * image_width))
-        top = int(round((crop_state["top_pct"] / 100.0) * image_height))
-        bottom = int(round((crop_state["bottom_pct"] / 100.0) * image_height))
-
-        left = max(0, min(left, image_width - 1))
-        right = max(left + 1, min(right, image_width))
-        top = max(0, min(top, image_height - 1))
-        bottom = max(top + 1, min(bottom, image_height))
-
-        image_tensor = image_tensor[:, top:bottom, left:right, :]
-
-        if mask_tensor is not None and hasattr(mask_tensor, 'shape') and len(mask_tensor.shape) >= 3:
-            mask_tensor = mask_tensor[:, top:bottom, left:right]
-
-    if _coerce_bool(flip_x):
-        image_tensor = torch.flip(image_tensor, dims=[2])
-        if mask_tensor is not None and hasattr(mask_tensor, 'shape') and len(mask_tensor.shape) >= 3:
-            mask_tensor = torch.flip(mask_tensor, dims=[2])
-
-    if _coerce_bool(flip_y):
-        image_tensor = torch.flip(image_tensor, dims=[1])
-        if mask_tensor is not None and hasattr(mask_tensor, 'shape') and len(mask_tensor.shape) >= 3:
-            mask_tensor = torch.flip(mask_tensor, dims=[1])
-
-    return image_tensor, mask_tensor
-
-
 def get_placeholder_image_tensor():
     """Return a small black square tensor for missing/failed image loads."""
     return torch.zeros((1, 64, 64, 3), dtype=torch.float32)
@@ -941,7 +593,8 @@ def get_full_mask_tensor(image_tensor=None):
 
 class LoadImagePlus:
     """
-    A streamlined image loader with file browser, preview, and input/output folder switching.
+    A streamlined image loader with file browser, preview, and input/output folder switching; what comes out is
+    what the node shows, every edit applied, and the file as loaded beside it.
     """
 
     def __init__(self):
@@ -981,16 +634,25 @@ class LoadImagePlus:
                 "crop_data": ("STRING", {"default": "", "multiline": False}),
                 "flip_x": ("BOOLEAN", {"default": False}),
                 "flip_y": ("BOOLEAN", {"default": False}),
+                "pad_data": ("STRING", {"default": "", "multiline": False}),
+                "rotate_data": ("STRING", {"default": "", "multiline": False}),
+                "scale_data": ("STRING", {"default": "", "multiline": False}),
+                "step": ("INT", {"default": 1, "min": 1, "max": 512, "tooltip": "Snap the output size to a multiple of this; 1 is off."}),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
             },
         }
 
-    CATEGORY = "FBnodes"
-    DESCRIPTION = "A better image/video loader with file browser, preview, and input/output folder switching."
-    RETURN_TYPES = ("IMAGE", "MASK")
-    RETURN_NAMES = ("image", "mask")
+    CATEGORY = "FBnodes/Image"
+    DESCRIPTION = "Load an image or a video frame, then mask, crop, pad, rotate, flip and scale it on the node; image is the result."
+    RETURN_TYPES = ("IMAGE", "MASK", "IMAGE")
+    RETURN_NAMES = ("image", "mask", "original")
+    OUTPUT_TOOLTIPS = (
+        "The picture with every edit applied: turned, cropped, flipped, scaled and padded.",
+        "The image's mask: what you painted (or the file's alpha), and the areas a turn or Pad adds, to paint in.",
+        "The picture as loaded, before any edit. Shown while an edit is on.",
+    )
     FUNCTION = "load"
     OUTPUT_NODE = False
 
@@ -998,7 +660,8 @@ class LoadImagePlus:
     def VALIDATE_INPUTS(cls, **kwargs):
         return True
 
-    def load(self, image="", source_folder="input", frame_position=0.0, mask_data="", crop_data="", flip_x=False, flip_y=False, unique_id=None):
+    def load(self, image="", source_folder="input", frame_position=0.0, mask_data="", crop_data="", flip_x=False, flip_y=False, pad_data="",
+             rotate_data="", scale_data="", step=1, unique_id=None):
         if frame_position is None:
             frame_position = 0.0
 
@@ -1006,7 +669,7 @@ class LoadImagePlus:
             image = ""
 
         if image == "(none)":
-            return {"ui": {"images": []}, "result": (None, None)}
+            return {"ui": {"images": []}, "result": (None, None, None)}
 
         is_blank = (image == "(blank)")
         if is_blank:
@@ -1049,38 +712,13 @@ class LoadImagePlus:
                 preview_images = self._direct_preview_images(resolved_path, source_folder)
 
             elif ext in ['.mp4', '.webm', '.mov', '.avi']:
-                if source_folder == "output":
-                    base_dir = folder_paths.get_output_directory()
-                else:
-                    base_dir = folder_paths.get_input_directory()
-                if resolved_path.startswith(base_dir):
-                    relative_path = os.path.relpath(resolved_path, base_dir)
-                    relative_path = relative_path.replace('\\', '/')
-                else:
-                    relative_path = os.path.basename(resolved_path)
-
-                image_tensor = get_cached_video_frame_if_present(
-                    file_path,
-                    resolved_path,
-                    relative_path,
-                    os.path.basename(resolved_path),
-                )
-
-                # Prefer PyAV when cache is empty (headless execution or no preview yet).
-                if image_tensor is None:
-                    image_tensor = extract_video_frame_av_to_tensor(resolved_path, frame_position)
-
-                # Fall back to JS-cached frame if PyAV unavailable
-                if image_tensor is None:
-                    image_tensor = get_cached_video_frame(relative_path, frame_position)
-
-                # Last resort: placeholder
+                # The same PyAV decode the preview shows, so the frame picked is the frame loaded.
+                image_tensor = extract_video_frame_av_to_tensor(resolved_path, frame_position)
                 if image_tensor is None:
                     image_tensor = get_placeholder_image_tensor()
 
                 # Video preview is an extracted frame tensor, so this still needs a temp image.
-                if image_tensor is not None:
-                    preview_images = self._save_preview_images(image_tensor, mask_tensor)
+                preview_images = self._save_preview_images(image_tensor, mask_tensor)
 
         if image_tensor is None:
             image_tensor = get_placeholder_image_tensor()
@@ -1094,12 +732,10 @@ class LoadImagePlus:
             if rendered_mask is not None:
                 mask_tensor = rendered_mask
 
-        image_tensor, mask_tensor = _apply_crop_and_flip(
-            image_tensor,
-            mask_tensor,
-            crop_data=crop_data,
-            flip_x=flip_x,
-            flip_y=flip_y,
+        source_tensor = image_tensor
+        image_tensor, mask_tensor, canvas_tensor = transform(
+            image_tensor, mask_tensor, crop_data=crop_data, flip_x=_coerce_bool(flip_x), flip_y=_coerce_bool(flip_y),
+            pad_data=pad_data, rotate_data=rotate_data, scale_data=scale_data, step=step,
         )
 
         if is_blank and not preview_images:
@@ -1107,7 +743,7 @@ class LoadImagePlus:
 
         return {
             "ui": {"images": preview_images},
-            "result": (image_tensor, mask_tensor)
+            "result": (canvas_tensor, mask_tensor, source_tensor),
         }
 
     def _direct_preview_images(self, resolved_path, source_folder="input"):
@@ -1207,11 +843,11 @@ class LoadImagePlus:
         return results
 
     @classmethod
-    def IS_CHANGED(cls, image, source_folder="input", frame_position=0.0, mask_data="", crop_data="", flip_x=False, flip_y=False, **kwargs):
+    def IS_CHANGED(cls, image, source_folder="input", frame_position=0.0, mask_data="", crop_data="", flip_x=False, flip_y=False, pad_data="", **kwargs):
         if image == "(none)":
-            return ("no_file", source_folder, frame_position, mask_data, crop_data, flip_x, flip_y)
+            return ("no_file", source_folder, frame_position, mask_data, crop_data, flip_x, flip_y, pad_data)
         if image == "(blank)":
-            return ("blank", source_folder, frame_position, mask_data, crop_data, flip_x, flip_y)
+            return ("blank", source_folder, frame_position, mask_data, crop_data, flip_x, flip_y, pad_data)
 
         mtime = "no_file"
         if image:
@@ -1227,4 +863,4 @@ class LoadImagePlus:
             elif os.path.exists(file_path):
                 mtime = os.path.getmtime(file_path)
 
-        return (mtime, source_folder, frame_position, mask_data, crop_data, flip_x, flip_y)
+        return (mtime, source_folder, frame_position, mask_data, crop_data, flip_x, flip_y, pad_data)

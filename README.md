@@ -1,291 +1,291 @@
 # ComfyUI-FBnodes
 
-A grab bag of handy ComfyUI nodes I built for my own workflows and figured someone else might enjoy too. Video saving, universal switches, LoRA helpers, animated latent previews, Crop tool and whatever else I end up needing next.
+A grab bag of handy ComfyUI nodes I built for my own workflows and figured someone else might enjoy too: saving and loading video, image and audio, LoRA helpers, switches, outpainting, clip stitching, and live animated previews while your video renders.
 
-## Nodes
+For a quick guide to the nodes, see [docs/README.md](docs/README.md).
 
-### Save Video+
-Save video with H.264 or H.265 (HEVC) codec and quality control. Includes audio muxing and workflow metadata embedding.
-If yuv444 is selected, will generate a preview clip, so it can still be seen in browser. (Saved in temp)
+## Appearance
 
-- **Codec**: H.264 (8-bit, max compatibility) or H.265/HEVC (10-bit, better compression)
-- **Chroma**: yuv420 / yuv422 / yuv444
-- **CRF**: Constant Rate Factor quality control (0=lossless, 18-23=high quality)
-- **Preview mode**: Toggle save off for fast preview-only encoding
-- **Latent saving**: Optionally save the latent alongside the video for easy re-generation
+**UI update in 1.6.0:** FBnodes has a refreshed look, shared with Prompt Manager and H3 RefMod Picker, on the classic canvas and in Nodes 2.0.
 
-### Save Image+
-Save images with date-token filenames, output/temp switching, and an optional Compare image input. Settings are hidden by default under **Controls**, matching Save Video+.
+Pick a look under **FBnodes > Appearance > Node appearance**: **Midnight Harbor** (the default), **Porcelain** (light), **Quiet Graphite**, **Ember Workshop** or **Twilight Garden**. **Theme default** follows ComfyUI's own colors. The choice applies to all three packs, on existing and new nodes, and leaves outlines you colored yourself alone.
 
-- **PNG**: 8-bit (default) or 16-bit, sRGB input
-- **EXR**: 16-bit or 32-bit float; sRGB, HDR (HLG), or linear input. Files are stored scene-linear.
-- **AVIF**: Auto, 8-bit YUV420, or 10-bit YUV420; sRGB, HDR (HLG), or HDR PQ input, with CRF quality control. Saves one still image per batch item; RGBA inputs have alpha stripped for saving and preview, without compositing.
-- **Metadata**: Uses ComfyUI's advanced image encoders and metadata writers for the new formats. Requires a ComfyUI version with Save Image (Advanced); the original 8-bit PNG path remains available on older versions.
-- **Preview**: EXR and AVIF use separate 8-bit PNG input-tensor previews in temp. These are not color-managed HDR previews and do not alter the saved files.
-- **Workflow compatibility**: Existing filename/save widget positions and PNG defaults are unchanged. New settings are appended, with the nonserialized Controls toggle last.
-- **EXR workflow import**: Drop an EXR containing `workflow` or `prompt` header metadata onto ComfyUI to restore it through the normal JSON importer. FBnodes adds this reader because the core file-drop metadata reader does not currently handle EXR.
+## Canvas Tweaks
 
-### Load Image+:
-- **Image/Video Screenshot Loading**: Image loader, based on Prompt Extractor from [Prompt Manager](https://github.com/FranckyB/ComfyUI-Prompt-Manager)
-- **Input/Output Folder Switching**: Toggle between browsing your input or output folder directly from the node
-- **File Browser**: Same thumbnail browser as Prompt Extractor with subfolder navigation
-- **Video Frame Scrubbing**: Load any frame from a video using the frame position slider
-- **Drag-and-Drop Support**: Drop images or videos directly onto the node
-- **Image Preview**: Built-in preview with click-to-enlarge modal for images and videos
-- **Mask Editor Support**: Painted masks can be drawn directly in-node and are displayed live in the preview
-- **Quick Crop + Flip Controls**: Optional in-node crop box plus Flip X / Flip Y toggles for fast framing adjustments without leaving the loader.  For more advanced controls use the Crop + node.
-- **IMAGE + MASK Output**: Outputs both IMAGE and MASK tensors, with alpha channel extraction from images
+Optional touches for the classic canvas, all off by default, in the top menu under **FBnodes > Canvas Tweaks**:
+
+- **Fix node selection outline**: selection, running and error outlines stay inside the node instead of spilling onto its neighbors
+- **FBnodes-style controls**: gives ComfyUI's built-in controls and text boxes the FBnodes shape, without changing their colors
+- **Selected FBnodes colors for new nodes**: new nodes you add take your FBnodes appearance's colors. Existing nodes and loaded workflows are unchanged
+
+## Toolbar Tools
+Besides its nodes, FBnodes adds two buttons to ComfyUI's top bar.
+
+### 🔍 Remap Missing Models
+Opened a workflow made on another machine and the models show as missing? Click the magnifier: FBnodes finds your local copies and points the nodes at them, even when they sit in a different subfolder or are another precision (fp8 / fp16 / bf16) of the same model. It covers checkpoints, diffusion models, LoRAs, text encoders, VAEs, ControlNets and upscale models, and only changes the open workflow, so save it if you like the result.
+
+[How it finds matches](docs/remap_missing_models.md)
+
+### 🎞️ Animated Latent Preview
+Watch your video take shape while it renders, with sound. Instead of a single still, each sampler shows a short looping clip of the start of your video that sharpens with every step. Works with Wan, LTX, MiniMax H3, Hunyuan and other video models, and gives live previews for image models too (including Krea2 and MOSS Image). Click the film strip to choose what to preview, how long, and at what size.
+
+Turn it on in **Settings > FBnodes > Video Sampling > Animated Latent Preview**, and set ComfyUI's **Settings > Execution > Live preview method** to **TAESD** or **Auto**. The film strip shows a yellow warning until that's set.
+
+- **Starts right away**: a new video shows its starting noise; an upscale or refine pass shows the video it's improving, with its sound
+- **Hear it**: pick your model's audio VAE in the menu (and load it in your workflow) to hear the soundtrack take shape
+- **Click to pause**: pausing skips preview work, so your render runs a little faster. Mute keeps the picture and skips the sound
+- **True-color previews** for MiniMax, LTX, Krea2 and MOSS Image, downloaded automatically the first time you use them
+- **Light on your render**: if memory gets tight, the preview shrinks or skips an update; it never stops your render
+- **Video Review** can play the preview's clip directly, with nothing extra to decode
+
+[Full guide: menu, sound, memory and offline downloads](docs/latent_preview.md)
+
+## Nodes :
+
+(Screenshots below use the default **Midnight Harbor** look.)
+
+### Load Image+
+
+<p align="center"><img src="docs/images/nodes/load_image_plus.png" alt="Load Image+" width="420"></p>
+
+An image loader with a built-in editor.
+
+- **Browse input or output**: switch folders on the node, with a thumbnail browser and subfolders
+- **Drag-and-Drop / Paste**: Drop or paste images or videos onto the node, supports pasting paths as well
+- **Previous / Next**: ‹ › beside Source, or ← / → with the pointer over the node
+- **Pick a frame from a video**: load the exact frame you see; ▶ plays the video on the node
+- **Drag-and-drop or paste** images and videos onto the node
+- **Full-screen preview**: ‹ › (and ← / → on pictures) step through the folder
+- **Paint masks** right on the node
+- **Crop and flip**: free, source or fixed aspect ratio, exact pixel values, Flip X / Flip Y
+- **Pad for outpainting**: drag any edge outward or type exact pixels. The new area comes out gray, with a soft-edged mask ready for an outpaint workflow
+- **Rotate** by any angle (Shift snaps to 15°) or by 90°; opened corners are filled and masked like padding
+- **Scale and Step**: resize to a megapixel budget or by a factor, and snap the size to a multiple of 8 to 64
+- **Slide and centre**: in Crop and Pad, drag a side's label to slide the crop or canvas, or press its centre button
+- **Options**: each tool's settings fold away, with a reset per tool and one to clear every edit
+- **Outputs**: `image` (with all edits), `mask`, and `original` (the file as loaded)
+
 
 ### Load Video+
-Video loader with the same file browser and UX as Load Image+, but for videos. Outputs a VIDEO type for use with **Get Video Components+**.
 
-- **Input/Output Folder Switching**: Toggle between browsing your input or output folder
-- **File Browser**: Thumbnail browser with video-first filtering and subfolder navigation
-- **Video Preview**: Click-to-enlarge modal with playback controls
+<p align="center"><img src="docs/images/nodes/load_video_plus.png" alt="Load Video+" width="360"></p>
+
+The same browser and handling as Load Image+, for videos. Pair it with **Get Video Components+** to get frames, audio and more.
+
+- **Browse input or output**: Thumbnail browser with subfolder navigation
+- **Previous / Next**: ‹ › beside Source, or ← / → with the pointer over the node
+- **Trim**: set In and Out under Edit > Trim; you see the exact edge frame while you move it
+- **Full-screen player**: ‹ › step through the folder. Formats the browser can't play open in your system player
 - **Drag-and-Drop Support**: Drop video files directly onto the node
 - **VIDEO Output**: Outputs a VIDEO, ready to pipe into Get Video Components+
 
 ### Load Audio+
-Audio loader with the same file browser and UX as Load Image+/Video+, plus in/out trimming.
 
-- **Input/Output Folder Switching**: Toggle between browsing your input or output folder
-- **File Browser**: Thumbnail browser with audio-first filtering and subfolder navigation
+<p align="center"><img src="docs/images/nodes/load_audio_plus.png" alt="Load Audio+" width="360"></p>
+
+The same browser and handling as Load Image+ and Load Video+, for audio.
+
+- **Browse input or output**: Thumbnail browser with subfolder navigation
 - **Drag-and-Drop Support**: Drop audio files directly onto the node
-- **Trim timeline**: Draggable in/out handles with playhead, scrubbing, and clip looping
-- **Outputs**: `AUDIO` (trimmed) and `duration` (seconds)
+- **Previous / Next**: ‹ › beside Source, or ← / → with the pointer over the node
+- **Trim**: drag in/out handles on the waveform; playback loops inside your selection
+- **Outputs**: the trimmed `AUDIO` and its `duration` in seconds
 
-### LTX Review
-Review gate node for 2-pass LTX-style workflows. It pauses execution, decodes video/audio latents internally, opens a review popup with playback, and continues only when you proceed (or timeout policy allows it).
+### Save Video+
 
-- **Inputs**: `video_latent`, `audio_latent`, `video_vae`, `audio_vae`, `fps`, `timeout`, `on_timeout`, `enable`
-- **Popup controls**: Proceed, Cancel, Requeue
-- **Audio + video playback**: Always generates a browser-compatible H.264/yuv420 preview in temp from decoded latents
-- **Timeout behavior**: Auto-proceeds or auto-cancels based on `on_timeout`
-- **Enable switch**: When OFF, passes through latents immediately and skips both VAE decodes/review popup
-- **Preview passthrough when disabled**: Optional `preview_video` preserves `review_path` output for preview workflows without running decode
-- **Outputs**: `video_latent`, `audio_latent`, `review_path`
-- **review_path**: Path to the generated temp preview clip
+<p align="center"><img src="docs/images/nodes/save_video_plus.png" alt="Save Video+" width="420"></p>
 
-### LTX Review Preview
-Minimal companion preview node for displaying a video from a path, useful with `LTX Review`'s `review_path` output.
+Save video with its workflow, date-stamped filenames, and a player right on the node. Settings sit under **Options**.
 
-- **Input**: `review_path` (supports absolute paths and optional `[input]/[output]/[temp]` annotations)
-- **Behavior**: Resolves the path and displays the video preview when executed
-- **No pass-through outputs**: This node is display-only
+- **Encoding: auto** (default): keeps the quality settings you chose in Create Video (bit depth, HDR, H.264 / AV1 / ProRes). An already encoded video is saved as is, without re-encoding
+- **Encoding: custom**: H.264 (8-bit) or H.265 (10-bit), with your choice of chroma and quality (CRF)
+- **Save off**: just preview the result without filling your output folder
+- **Plays anywhere**: if the browser can't play your format, the node shows a playable copy, or a still with an "open in system player" button
+- **Save latent**: keep the latent beside the video to reuse it later without quality loss (Load Latent File, VACE Stitcher)
+- **Filename tokens**: `%date%` (26-11-22), `%time%` (14-05-09), `%yy%` `%year%` `%month%` `%day%` `%hour%` `%minute%` `%second%`, `%width%` `%height%`, `%elapsed%` (seconds the run took). The (i) beside Filename lists them
 
-### Load Checkpoint+
-Checkpoint loader with a searchable, grouped dropdown designed for large model libraries.
+### Save Image+
 
-- **Text filter**: Supports comma-separated terms (example: `sdxl, anime`)
-- **AND matching**: All typed terms must match in model name or path
-- **Grouped list UI**: Displays a flat list with section headers (example: `----Anime----`)
-- **Clean labels**: Hides common extensions in the dropdown display (`.safetensors`, `.ckpt`, `.pt`, `.bin`, `.pth`)
-- **Safe header selection**: Selecting a section header auto-selects the first model in that section
-- **Real path output**: Node still passes the real Comfy model path internally
-- **Outputs**: `MODEL`, `CLIP`, `VAE`, `ckpt_name` (COMBO)
+<p align="center"><img src="docs/images/nodes/save_image_plus.png" alt="Save Image+" width="420"></p>
 
-### Load Diffusion Model+
-Diffusion/UNET loader with the same searchable grouped dropdown UX as Load Checkpoint+.
+Save images with date-stamped filenames, an optional before/after compare, and an optional review before anything is written. Settings sit under **Options**.
 
-- **Text filter**: Supports comma-separated terms (example: `flux, fp8, wan, low`)
-- **AND matching**: All typed terms must match in model name or path
-- **Grouped list UI**: Displays a flat list with section headers (example: `----Wan22----`)
-- **Clean labels**: Hides common extensions in the dropdown display (`.safetensors`, `.ckpt`, `.pt`, `.bin`, `.pth`)
-- **Safe header selection**: Selecting a section header auto-selects the first model in that section
-- **Real path output**: Node still passes the real Comfy model path internally
-- **Outputs**: `MODEL`, `unet_name` (COMBO)
+- **Formats**: PNG (8 or 16-bit), EXR (16 or 32-bit float, for compositing and grading) and AVIF (small files, with HDR support)
+- **Review**: the run pauses and your images fill the screen. Click the ones to keep and Send. If the timer runs out, everything is saved; picking pauses the timer
+- **Compare**: hover the preview to wipe between the result and the Compare image; a batch shows as a grid
+- **Workflow included**: every format keeps the workflow. Drop a saved EXR back onto ComfyUI to reopen its workflow, just like a PNG
+- **Filename tokens**: same as Save Video+
 
-### Load LoRA+
-LoRA loader/applier with the same searchable grouped dropdown UX as the other Load Model+ nodes.
+EXR, AVIF and 16-bit PNG need a recent ComfyUI (one with Save Image (Advanced)). The node shows HDR and EXR images as a regular picture; the saved file keeps its full range.
 
-- **Text filter**: Supports comma-separated terms (example: `ltx, turbo`)
-- **AND matching**: All typed terms must match in LoRA name or path
-- **Grouped list UI**: Displays a flat list with section headers
-- **Clean labels**: Hides common extensions in the dropdown display (`.safetensors`, `.ckpt`, `.pt`, `.bin`, `.pth`)
-- **Apply strength**: `strength_model` controls how strongly the selected LoRA is applied to connected `MODEL`
-- **Selector mode**: Works without a connected model and still outputs selected `lora_name` for downstream nodes
-- **Real path output**: Node still resolves and uses the real Comfy LoRA path internally when applying
-- **Outputs**: `model`, `lora_name` (COMBO)
+### Video Review
+
+<p align="center"><img src="docs/images/nodes/video_review.png" alt="Video Review" width="340"></p>
+
+A checkpoint for multi-pass video workflows (formerly LTX Review): check the first pass before spending time on the upscale. The run pauses and the video plays full screen with its sound; it goes on only when you say so.
+
+- **Proceed, Cancel or Requeue**, with a countdown you can pause. <kbd>Space</kbd> plays / pauses, <kbd>←</kbd> <kbd>→</kbd> step a frame, <kbd>Enter</kbd> proceeds
+- **Timeout**: what happens when nobody answers (proceed or cancel); 0 waits for you
+- **Use Preview VAE** (on): plays the clip the live preview already made, so there's nothing extra to decode. Turn it off and connect `video_vae` and `audio_vae` for a full-resolution review
+- **Outputs**: the latents, unchanged, and `video`: the review clip. Plug it into **Save Video+** with Save off to keep it on the canvas. It's a quick preview-quality copy; save your final video from the latents
+
+LTX Review Preview is now legacy: use Save Video+ on the `video` output instead.
+
+### Load Checkpoint+ / Load Diffusion Model+ / Load LoRA+
+
+<p align="center">
+  <img src="docs/images/nodes/load_checkpoint_plus.png" alt="Load Checkpoint+" width="280">
+  <img src="docs/images/nodes/load_diffusion_model_plus.png" alt="Load Diffusion Model+" width="280">
+  <img src="docs/images/nodes/load_lora_plus.png" alt="Load LoRA+" width="280">
+</p>
+
+Model loaders built for large libraries.
+
+- **Filter as you type**: comma-separated words that must all match, e.g. `sdxl, anime` or `wan, fp8, low`
+- **Grouped by folder**, with clean names (no file extensions)
+- **Load LoRA+** applies the LoRA at `strength_model`, or with no model connected, simply outputs the chosen name for other nodes
+- **Outputs**: the model (plus CLIP and VAE for checkpoints) and the chosen filename
 
 ### Visual LoRA Picker+
-Pick LoRAs by thumbnail image instead of scrolling through filenames.
 
-- **Image browser**: Opens a thumbnail file browser pointing at your LoRA folder; shows matching images (`webp`, `jpg`, `png`) that share the same path/name as the LoRA
-- **LoRA resolution**: Selecting an image resolves the corresponding `.safetensors` LoRA automatically
-- **Stack friendly**: Accepts an incoming `LORA_STACK` and appends the picked LoRA, or returns a single-entry stack
-- **Numeric strength**: Quick numeric input sets both model and clip strength
-- **Outputs**: `LORA_STACK` containing the picked `(path, model_strength, clip_strength)` tuple
+<p align="center"><img src="docs/images/nodes/visual_lora_picker.png" alt="Visual LoRA Picker+" width="340"></p>
+
+Pick LoRAs by their preview image instead of scrolling through filenames.
+
+- Opens your LoRA folder as thumbnails, using the images saved beside each LoRA (`webp`, `jpg`, `png`)
+- Select the **(none)** thumbnail to clear the LoRA
+- Use the **Back** thumbnail to go to the parent folder
+- **Previous / Next**: ‹ › beside LoRA, or ← / → with the pointer over the node
+- One strength value for model and clip
+- Adds to an incoming `LORA_STACK`, or starts a new one
 
 ### Crop Image+
-Interactive crop node with draggable crop box, optional aspect-ratio lock, and live preview.
 
-- **Interactive crop UI**: Drag the crop box and handles directly in-node
-- **Aspect ratio lock**: Includes ratio presets with landscape toggle
-- **Auto reset on new image**: New input image resets crop to full frame and ratio to `None`
-- **Dual output**: Crops both IMAGE and MASK outputs together
+<p align="center"><img src="docs/images/nodes/crop_image_plus.png" alt="Crop Image+" width="380"></p>
+
+Drag a crop box on the node, with optional aspect-ratio presets and a live preview. A new image resets the crop. The image and its mask are cropped together.
 
 ### Clip Stitcher
-Merge multiple video clips into one with optional cross-dissolve transitions. Pure blending, no generation.
 
-- **File browser**: Multi-select clips from input/output or anywhere on disk; remembers last browsed folder
-- **Reorderable clip list**: Drag-to-reorder, enable/disable individual clips, hover to preview
-- **Clip duration**: Force fixed segment lengths — useful when source clips vary in length. Clip 0 plays `0 → clip_duration`; each later clip overlaps the previous by `blend_duration` (e.g. 5s duration + 1s blend = segments start at 0, 4, 9, 14…). Short clips are padded with black
-- **Blend duration**: Seconds of cross-dissolve between clips (0 = hard cut). Audio is crossfaded to match
-- **Output**: 10-bit VIDEO via ComfyUI's CreateVideo
+<p align="center"><img src="docs/images/nodes/clip_stitcher.png" alt="Clip Stitcher" width="640"></p>
+
+Join several video clips into one, with optional cross-dissolves. No generation, just editing.
+
+- **Pick clips** from input, output or anywhere on disk; it remembers the last folder
+- **Select several**: Shift-click for a range, or click and drag across files
+- **Reorder** by dragging, switch clips on or off, hover to preview
+- **Clip duration**: give every clip the same length, handy when your sources vary. Short clips are padded with black
+- **Blend duration**: seconds of cross-dissolve between clips (0 = hard cut); the audio crossfades too
+- **Output**: a 10-bit video
 
 ### Crop Audio+
-Trim an incoming AUDIO connection between in/out points. Minimal node — just the two sliders. (Usefull if you need to trim audio in a workflow, from incoming Video Components)
-
-- **Inputs**: `audio`, `in_point`, `out_point` (seconds; 0 = full length)
-- **Outputs**: `audio` (trimmed), `duration` (trimmed length in seconds)
-
+Trim an incoming audio between two points in seconds. Kept for older workflows: use the core **Trim Audio Duration** node, or Trim on Load Audio+ / Load Video+.
 
 ### VACE Stitcher
-Generate smooth AI-powered transitions between video clips using VACE conditioning and 2-stage sampling with a single node featuring a built-in clip browser, drag-to-reorder list, and cached .latent transitions for resumability.
 
-- **File browser modal**: Browse input/output folders, multi-select clips, subfolder navigation
-- **Reorderable clip list**: Drag-to-reorder, enable/disable individual clips, hover thumbnails
-- **2-stage sampling**: High-noise + low-noise models for quality transitions
-- **Pixel-space stitching**: Crossfade with easing curves, optional color matching
-- **Lossless latent support**: Load `.latent` clips directly — skips lossy video decode, with memory-efficient on-demand decoding
-- **Cached transitions**: Transitions cached as lossless `.latent` files — skip already-generated pairs on re-run
-- **Options node**: Connect a separate "VACE Stitcher Options" node to tune all parameters, or use sensible defaults
+<p align="center">
+  <img src="docs/images/nodes/vace_stitcher.png" alt="VACE Stitcher" width="340">
+  <img src="docs/images/nodes/vace_stitcher_options.png" alt="VACE Stitcher Options" width="280">
+</p>
+
+Generate smooth AI transitions between video clips, all in one node, using Wan 2.2 VACE.
+
+- **Clip browser**: pick clips from input or output, select several at once
+- **Reorder** by dragging, switch clips on or off, hover thumbnails
+- **Two-stage sampling** with the high-noise and low-noise models, for clean transitions
+- **Smooth joins**: eased crossfades, with optional color matching
+- **Lossless clips**: uses a clip's saved latent when there is one, avoiding a lossy video decode
+- **Resumable**: finished transitions are kept, so a re-run only makes the missing ones
+- **Options node**: connect **VACE Stitcher Options** to fine-tune, or rely on the defaults
 
 Inspired by [__Bob__](https://civitai.com/user/__Bob__)'s [Wan VACE Clip Joiner workflow](https://civitai.com/models/2024299/wan-vace-clip-joiner-smooth-ai-video-transitions-for-wan-ltx-2-hunyuan-and-any-other-video-source) on CivitAI.
 
-[![VACE Stitcher](docs/vace_stitcher.png)](docs/vace_stitcher.png)
-
-<details>
-<summary><strong>How to use VACE Stitcher</strong></summary>
-
-An example workflow can be found ....  If starting from scratch here are some basic instructions.
-
-#### Required Models
-
-You need **both** the high-noise and low-noise Wan 2.2 VACE models. Choose one format:
-
-**bf16 or fp8** (from Comfy-Org):
-- [`wan2.2_vace_i2v_high_noise_14B-*.safetensors`](https://huggingface.co/Comfy-Org/Wan_2.2_ComfyUI_Repackaged/tree/main/split_files/diffusion_models)
-
-or **GGUF** (from QuantStack):
-- [`Wan2.2-VACE-Fun-A14B-*.gguf`](https://huggingface.co/QuantStack/Wan2.2-VACE-Fun-A14B-GGUF/tree/main) (high + low noise variants)
-
-Place models in `/models/diffusion_models/` or `/models/unet` if GGUF
-
-#### Tips
-
-- Use a Wan 2.2 i2v‑distilled LoRA to lower the required step count.
-- **Lossless clips**: Save your source clips with **Save Video+** using the "Save Latent" option. VACE Stitcher will automatically detect and use the `.latent` file for lossless quality — no video decode needed. A magenta dot in the clip list indicates which clips have a latent available. For now only Wan latents are supported.
-- **First run** generates and caches all transitions. Subsequent runs skip cached pairs.
-- **Delete Transitions** clears the cache so you can regenerate with different settings.
-- Without an **Options** node connected, the seed is random each run — just delete transitions and re-queue for a new result.
-- Connect a **VACE Stitcher Options** node to control context/replace frames, steps, sampler, crossfade, color matching, and more.
-- Disable clips in the list (uncheck) to skip them without removing.
-
-</details>
 
 ### Load Latent File
-Load a `.latent` file saved by Save Video+. Companion node for video+latent workflows.
+Load a `.latent` saved by Save Video+, including LTX audio/video latents, to pick up where you left off (Load LTX Latent File is now legacy).
 
 ### Get Video Components+
-Memory-efficient video inspector/extractor for VIDEO inputs.
-
-- Metadata-first by default (does not decode frames/audio/latent unless those outputs are connected)
-- Internal chunked frame decoding uses a fixed chunk size of 128 to reduce memory needs.
-- Outputs: `images`, `audio`, `fps`, `filepath`, `latent`, `width`, `height`, `frame_count`, `duration`
-- Automatically loads matching `.latent` file if one exists beside the video
+Get what you need from a video: `images`, `audio`, `fps`, `width`, `height`, `frame_count`, `duration`, the file path and info. It only reads frames or audio when those outputs are connected, so checking a video's size or length is instant and light on memory. If a `.latent` was saved beside the video, it's loaded too.
 
 ### Audio Mono to Stereo
-Convert mono audio to stereo by duplicating the channel. Useful for video models that output mono audio.
+Turns mono audio into stereo. Handy for video models that output mono sound.
 
 ### Switch Any
-Universal switch with up to 10 named inputs. True lazy evaluation — only the selected input is evaluated. Other inputs are completely ignored by ComfyUI, with zero performance cost from inactive branches.
+Choose between up to 10 named inputs. Only the selected branch runs, so the others cost nothing.
 
-- Custom names via comma/semicolon-separated list
-- Dynamic input count (1-10)
-- Names display on input slots
-
-### Switch Any (Boolean)
-Boolean switch — passes through `on_true` or `on_false` based on a condition toggle. Only the active branch is evaluated.
-
-- Uses a normal boolean `condition` input
+- Name the inputs with a comma or semicolon separated list
+- Choose how many inputs to show (1-10)
 
 ### If Any
-Returns a boolean based on whether an optional any-type input is truthy.
+True when something is connected and has a value: useful to check whether an image, latent, text or anything else is present. Empty, missing or `0` gives false.
 
-- Accepts any connected value on `value`
-- Returns `false` for disconnected input, `None`, empty values, and `0`
-- Returns `true` for truthy connected values
-- Useful for checking whether an image, latent, text, or other value is present
+### If/Else Switch+
+Pass on `on_true` or `on_false` depending on a toggle. Only the active branch runs. Also outputs the toggle as `bool`.
+
+### Seed+
+
+<p align="center"><img src="docs/images/nodes/seed_plus.png" alt="Seed+" width="340"></p>
+
+A minimal seed node with a die to randomize it.
+
+- **Random** (the die, blue when on) picks a new seed each time you queue. **New** picks one right away. The field shows the seed that actually ran, the same one saved with your images
+- A connected seed takes over and the buttons go idle
 
 ### Apply LoRA+
-Apply a LORA_STACK (list of LoRA tuples) to a model and optional CLIP. Works with Prompt Manager Advanced's LoRA stack output.
+
+<p align="center"><img src="docs/images/nodes/apply_lora_plus.png" alt="Apply LoRA+" width="340"></p>
+
+Apply a LoRA stack to a model (and CLIP). Works with Prompt Manager Advanced's LoRA stack.
+
+- **H3 AdaLN** (MiniMax H3): some H3 LoRAs don't fully match the checkpoint they're used with, and ComfyUI skips part of them with a wall of `ERROR lora` lines. Turn this on to make them apply properly. It needs an H3 checkpoint of the other kind in `models/diffusion_models` (or an `h3_silu_temb_grid.safetensors`); without one, those parts are skipped quietly. Adapted from [ComfyUI-PlagueKind-Nodes](https://github.com/PlagueKind/ComfyUI-PlagueKind-Nodes)'
 
 ### LoRA List+
-Build a reorderable, toggleable list of LoRAs for quick testing workflows.
 
-- Browse folders and add `.safetensors` files from disk
-- Enable/disable individual LoRAs and drag to reorder
-- Outputs enabled entries as newline-separated full paths
-- Also outputs `basenames` (filename-only, extension removed), one per line
+<p align="center"><img src="docs/images/nodes/lora_list_plus.png" alt="LoRA List+" width="400"></p>
+
+A list of LoRAs for testing: add them from anywhere on disk, reorder, and switch each on or off.
+
+- Double-click a LoRA in the browser to add it (with any others selected) right away
+- Shift-click for a range, or click and drag across files
+- Outputs the enabled LoRAs as full paths, and as plain names (`basenames`), one per line
+
+### Merge LoRA+
+
+<p align="center"><img src="docs/images/nodes/merge_lora_plus.png" alt="Merge LoRA+" width="400"></p>
+
+Blend the LoRAs enabled in **LoRA List+** into one: try a mix without saving anything, or save it as a new LoRA.
+
+- **Connect**: `LoRA List+` → `Merge LoRA+` → `Apply LoRA+` or `Apply LTX LoRA+` → your workflow
+- **Weights**: after the first run, each LoRA gets a slider, starting at equal shares. Go above `1` to strengthen one, `0` to leave it out, or negative to subtract it
+- **EMA merge**: smooth several checkpoints of the same training run into one, often more stable than any single checkpoint. Pick **Smooth**, **Anti-overfit** or **Balanced** presets; several presets give one LoRA each, so a single queue tries them all. Checkpoints are merged oldest first, by file date
+- **Save** (off by default): choose a folder and name with **Save location...**, a precision (bf16, fp16 or fp32), and **Allow overwrite** to replace an existing file. With several presets, each gets its own file (`name_Smooth.safetensors`…). Your source LoRAs are never touched
+- **Unsaved mixes** work with FBnodes' Apply nodes. Other loaders need a saved file
+
+Works with standard LoRAs made for the same base model. Unsupported types (DoRA, LoHa, LoKr…) stop with a clear error instead of merging partially. A weighted merge grows with the LoRAs it combines; an EMA merge stays the size of one.
 
 ### Show as Text
-Display any input as text in-node, with values persisted in the workflow.
+Shows any value as text on the node and keeps it in the workflow. Handy to check what's flowing through your graph.
 
-- Accepts any input type (`*`) and converts values to string internally
-- Useful for inspecting intermediate values without extra conversion nodes
-- Persists displayed text across workflow reloads and tab switching
+### Outpaint H3 Prepare / H3 Anchor Latent / Stitch
 
-## Missing Model Remap Tool
-Adds a top-bar button in ComfyUI: **Remap Missing Models**.
+<p align="center">
+  <img src="docs/images/nodes/outpaint_h3_prepare.png" alt="Outpaint H3 Prepare" width="280">
+  <img src="docs/images/nodes/outpaint_h3_anchor_latent.png" alt="Outpaint H3 Anchor Latent" width="280">
+  <img src="docs/images/nodes/outpaint_stitch.png" alt="Outpaint Stitch" width="280">
+</p>
 
-When clicked, it scans the current graph and tries to remap missing model-like widget values.
+Outpaint with MiniMax H3 Image, alongside the core **MiniMax H3 Image Conditioning**:
 
-Matching order:
-1. Exact basename match (case-insensitive)
-2. Precision-token equivalent fallback (fp8/fp16/bf16)
-3. Version variations (v1.1, v1_2, v2)
+1. **Load Image+** with **Pad** (or core Pad Image for Outpainting) makes the padded canvas and its mask; connect them to `canvas` and `mask` on Outpaint H3 Prepare.
+2. **Outpaint H3 Prepare** gives the conditioning your picture without the gray padding (`image_1`), plus the canvas size at the **Megapixels** you choose (0 keeps the canvas's own) for its width and height.
+3. **Outpaint H3 Anchor Latent** goes between the conditioning and KSampler, after any LoRAs (`model`, `positive` and the latent in; `model`, `positive`, `latent` out to KSampler at denoise 1.0, plus `mask` and `canvas` on to Outpaint Stitch). It anchors your picture in place, so the model continues it instead of zooming in or copying it.
+4. **Outpaint Stitch** puts the result back on the full-size canvas with a seamless blend: your original picture stays exactly as it was, and color, tone and detail flow smoothly into the new area. **Tone match** (0 to 1) evens out color drift in the result (it needs a feather).
 
-Example:
-- workflow value: `wan21.safetensors`
-- local file exists as: `wan/wan21.safetensors`
-- tool remaps node widget to: `wan/wan21.safetensors`
 
-Supported categories in v1:
-- checkpoints/unet
-- loras
-- text encoders/clip
-- vae (including audio-vae related widget keys)
-- controlnet
-- upscale models (including latent upscale related widget keys)
-- Power Lora Loader (rgthree)
+Inspired by [ComfyUI-H3VideoOutpaint](https://github.com/TwoAbove/ComfyUI-H3VideoOutpaint) , [ComfyUI-Aitrepreneur-Image-Tools](https://github.com/aitrepreneur/ComfyUI-Aitrepreneur-Image-Tools) , [ComfyUI-AusBoss](https://github.com/ausboss/ComfyUI-AusBoss)
 
-Rules and limits:
-- Exact filename match first (case-insensitive)
-- If exact fails, tries precision-token equivalents (fp8/fp16/bf16)
-- If duplicate basenames exist in a category, result is marked ambiguous and skipped
-- Updates only the current in-memory graph (no workflow file overwrite)
-- Rejects unsafe values (absolute paths or traversal-like paths)
-
-## Animated Latent Preview
-Provides animated video previews during KSampler execution for video models (Wan, LTX, MiniMax). Compatible with VideoHelperSuite — automatically defers if VHS is installed.
-
-The preview shows a configurable leading slice of the video, re-decoded every sampling step so you watch that segment progressively sharpen as denoising progresses.
-
-Enable in ComfyUI Settings: **FBnodes > Video Sampling > Animated Latent Preview**
-
-### True-color preview injection (MiniMax / LTX / Krea2)
-ComfyUI's latent previewer doesn't have a TAESD decoder mapped for some models, so they fall back to the lower-quality Latent2RGB approximation. FBnodes injects TAESD support for those models so they show true-color previews. You can toggle each model's injection or set a custom TAESD filename in ComfyUI Settings: **FBnodes > Preview Injection**
-
-Download the TAESD file for each model you use and place it in `ComfyUI/models/vae_approx/`:
-
-- **MiniMax H3** — [taeh3.safetensors](https://huggingface.co/Kijai/MiniMax-H3-TAE/tree/main/vae_approx)
-- **LTX** — [taeltx2_3.safetensors](https://huggingface.co/Kijai/LTX2.3_comfy/tree/main/vae)
-- **Krea2** — [TAE_Krea2_AcademiaSD.safetensors](https://huggingface.co/AcademiaSD/TAE-Krea-2)
-
-Then refresh ComfyUI. If a file is missing, that model keeps the standard preview and a message with the download link is printed to the console.
-
-For Krea2 image previews, enable **Display animated or subgraph previews when sampling** and use ComfyUI's **TAESD** or **Auto** preview method. Under **FBnodes > Preview Injection**, leave **Krea2 TAESD filename** blank for the default, or enter another compatible checkpoint's filename (including any subfolder under `models/vae_approx`). Krea2 injection does not change Wan previews. Restart ComfyUI after installing this extension update.
+## Replace with …+
+Right-click a core **Load Image**, **Load Video**, **Save Image** or **Save Video** node and pick **Replace with …+**: the FBnodes version takes its place, with the same connections and your file or filename carried over.
 
 ## Installation
 
@@ -296,16 +296,29 @@ Search for "ComfyUI-FBnodes" in ComfyUI Manager.
 ```bash
 cd ComfyUI/custom_nodes
 git clone https://github.com/FranckyB/ComfyUI-FBnodes.git
-pip install -r ComfyUI-FBnodes/requirements.txt
 ```
 
 ## Requirements
-- `av` (PyAV) — for video encoding
+Nothing beyond ComfyUI itself (PyAV and SciPy come with it). Optional: `color-matcher` for VACE Stitcher's color matching.
 
 ## License
 GPL-3.0
 
 ## Changelog
+
+### version 1.6.0
+- **New look**: Shared with Prompt Manager and H3 RefMod Picker, on the classic canvas and in Nodes 2.0. Your old workflows still open. The full list is in [docs/README.md](docs/README.md)
+- **Load Image+**: Crop, pad, rotate, scale and flip on the node, with mask painting and a full-screen preview that steps through the folder
+- **Load Image+ / Video+ / Audio+**: Previous / next file buttons and keys; Trim for video (frame-exact) and audio; frame-exact video frames in Load Image+
+- **Save Image+**: Review before saving, Compare wipe and grid, date and time filename tokens
+- **Save Video+**: Encoding auto keeps Create Video's settings; previews already playable videos without encoding
+- **Video Review** (was LTX Review): full-screen review with a pausable timer; outputs the review clip as `video` (review_path removed)
+- **Outpainting**: Pad in Load Image+, and Outpaint H3 Prepare / H3 Anchor Latent / Stitch for MiniMax H3 Image (Stitch also with Qwen Image 2.1)
+- **Merge LoRA+**: Combines the enabled entries from LoRA List+ into one LoRA, in memory or saved as `.safetensors`
+- **If/Else Switch+** (was Switch Any Bool); **Replace with …+** on the right-click menu of core Load / Save Image and Video nodes
+- **Legacy**: Load LTX Latent File (use Load Latent File), LTX Review Preview (use Save Video+)
+- **Fixes**: Get Video Components+ follows a trimmed video and re-runs when an output is linked
+- **Animated Latent Preview**: video samplers show the starting noise before the first step (refine/upscale passes with partial denoise show their input latent and play its kept audio), instead of a black placeholder. The audio decode cache compares the unscaled latent with a float tolerance, so later stages reuse it across sigma shifts. Tiny VAEs pick playback frames on the GPU and copy them to the CPU as fp16; per-frame and Latent2RGB paths skip unplayed frames (~12% less preview time per step on MiniMax H3)
 
 ### version 1.4.0
 - **Load Model+**: Added Load Checkpoint, Diffusion model and LoRA with filtering system.  Allowing, for example, to display only SDXL models.

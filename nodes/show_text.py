@@ -39,7 +39,7 @@ class ShowTextPlus:
     OUTPUT_NODE = True
     OUTPUT_IS_LIST = (True,)
 
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Utility"
     DESCRIPTION = "Show any input as text. Input values are converted to strings and persisted with the workflow."
 
     def notify(self, text, unique_id=None, extra_pnginfo=None):
@@ -60,6 +60,8 @@ class ShowTextPlus:
                     None,
                 )
                 if node:
-                    node["widgets_values"] = [text_out]
+                    # Kept in properties: a saved widget value would be dropped
+                    # by the frontend's migration for socket-only inputs (text).
+                    node.setdefault("properties", {})["preview_text"] = text_out
 
         return {"ui": {"text": text_out}, "result": (text_out,)}

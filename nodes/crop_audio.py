@@ -33,8 +33,8 @@ class CropAudioPlus:
             },
         }
 
-    CATEGORY = "FBnodes"
-    DESCRIPTION = "Trim an incoming AUDIO clip between in/out points."
+    CATEGORY = "FBnodes/Audio"
+    DESCRIPTION = "Trim an incoming AUDIO clip between in/out points. Use the core Trim Audio Duration node instead (or Load Audio+'s Trim for files)."
     RETURN_TYPES = ("AUDIO", "FLOAT")
     RETURN_NAMES = ("audio", "duration")
     FUNCTION = "crop"

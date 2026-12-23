@@ -6,15 +6,18 @@ import os
 import comfy.sd
 import comfy.lora
 import comfy.utils
+import comfy.lora_convert
 
 from ..py.lora_utils import resolve_lora_path
+from ..py.h3_adaln import fix_model, format_report
+from ..py.lora_merge import MergedLora
 
 
 class ApplyLoraPlus:
     """
     Apply a LoRA stack to a model.
-    Accepts either a LORA_STACK (list of tuples), a MULTI_LORA_STACK payload
-    ({a,b,c,d}), or a multiline STRING with one LoRA path/name per line.
+    Accepts an in-memory Merge LoRA+ output, a LORA_STACK (list of tuples),
+    a MULTI_LORA_STACK payload ({a,b,c,d}), or newline-separated paths.
     Uses fuzzy matching to find LoRAs on disk — LoRAs not found are skipped.
     """
 
@@ -27,13 +30,19 @@ class ApplyLoraPlus:
                 "lora_stack": ("*",),
                 "strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 10.0, "step": 0.01}),
             },
+            "optional": {
+                "h3_adaln_fix": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "MiniMax-H3 only: rebase the LoRAs' AdaLN (adaln_proj) weights onto the checkpoint's form, dense or pruned, so they apply instead of being skipped with 'ERROR lora ... adaln_proj' lines. Without a basis to rebase with, they are dropped quietly.",
+                }),
+            },
         }
 
     RETURN_TYPES = ("MODEL",)
     RETURN_NAMES = ("model",)
     FUNCTION = "apply_stack"
-    CATEGORY = "FBnodes"
-    DESCRIPTION = "Apply LoRAs to MODEL from LORA_STACK, MULTI_LORA_STACK, or newline-separated STRING input, with a global strength multiplier."
+    CATEGORY = "FBnodes/Model"
+    DESCRIPTION = "Apply LoRAs to MODEL from Merge LoRA+, LORA_STACK, MULTI_LORA_STACK, or newline-separated STRING input, with a global strength multiplier."
 
     @staticmethod
     def _coerce_lora_stack(lora_stack):
@@ -77,7 +86,14 @@ class ApplyLoraPlus:
             return candidate, True
         return resolve_lora_path(candidate)
 
-    def apply_stack(self, model, lora_stack, strength=1.0):
+    def apply_stack(self, model, lora_stack, strength=1.0, h3_adaln_fix=False):
+        if isinstance(lora_stack, MergedLora):
+            if strength == 0:
+                return (model,)
+            model_out, _ = comfy.sd.load_lora_for_models(model, None, lora_stack.tensors, strength, 0)
+            if h3_adaln_fix and model_out is not model:
+                model_out = self._fix_h3_adaln(model_out)
+            return (model_out,)
         stack = self._coerce_lora_stack(lora_stack)
         if not stack:
             return (model,)
@@ -105,14 +121,33 @@ class ApplyLoraPlus:
                 model_out, None, lora, scaled_model_strength, 0
             )
 
+        if h3_adaln_fix and model_out is not model:
+            model_out = self._fix_h3_adaln(model_out)
         return (model_out,)
+
+    @staticmethod
+    def _fix_h3_adaln(model):
+        """Rebase the stack's AdaLN patches for a MiniMax-H3 model (a no-op on
+        any other). The fix must never stop a run: on failure the model goes
+        on as loaded, with ComfyUI's usual skipped-layer errors."""
+        try:
+            fixed, report = fix_model(model, "port")
+        except Exception as e:
+            print(f"[ApplyLoraPlus] H3 AdaLN fix failed, LoRAs applied without it: {e}")
+            return model
+        # Quiet unless there was something to fix (other models, matching LoRAs).
+        if report["status"] == "ok":
+            print(f"[ApplyLoraPlus] {format_report(report)}")
+            for note in report["notes"][:4]:
+                print(f"[ApplyLoraPlus]   {note}")
+        return fixed
 
 
 class ApplyLTXLoraPlus:
     """
     Apply a LoRA stack to an LTX model with separate video/audio strength multipliers.
-    Accepts either a LORA_STACK (list of tuples), a MULTI_LORA_STACK payload
-    ({a,b,c,d}), or a multiline STRING with one LoRA path/name per line.
+    Accepts an in-memory Merge LoRA+ output, a LORA_STACK (list of tuples),
+    a MULTI_LORA_STACK payload ({a,b,c,d}), or newline-separated paths.
     """
 
     @classmethod
@@ -130,8 +165,8 @@ class ApplyLTXLoraPlus:
     RETURN_TYPES = ("MODEL",)
     RETURN_NAMES = ("model",)
     FUNCTION = "apply_stack_ltx"
-    CATEGORY = "FBnodes"
-    DESCRIPTION = "Apply LoRAs to LTX MODEL from LORA_STACK, MULTI_LORA_STACK, or newline-separated STRING with separate video/audio/other strength multipliers."
+    CATEGORY = "FBnodes/Model"
+    DESCRIPTION = "Apply LoRAs to LTX MODEL from Merge LoRA+, LORA_STACK, MULTI_LORA_STACK, or newline-separated STRING with separate video/audio/other strength multipliers."
 
     @staticmethod
     def _coerce_lora_stack(lora_stack):
@@ -163,7 +198,8 @@ class ApplyLTXLoraPlus:
         return "attn" in key_str or "ff.net" in key_str
 
     def apply_stack_ltx(self, model, lora_stack, video_strength=1.0, audio_strength=1.0, other_strength=1.0):
-        stack = self._coerce_lora_stack(lora_stack)
+        in_memory = isinstance(lora_stack, MergedLora)
+        stack = [(lora_stack, 1.0)] if in_memory else self._coerce_lora_stack(lora_stack)
         if not stack:
             return (model,)
 
@@ -171,12 +207,14 @@ class ApplyLTXLoraPlus:
 
         for lora_name, model_strength in stack:
             # Resolve LoRA using direct path first, then fuzzy matching.
-            lora_path, found = self._resolve_lora_path_or_name(lora_name)
-            if not found:
-                print(f"[ApplyLTXLoraPlus] Warning: LoRA not found, skipping: {lora_name}")
-                continue
-
-            lora = comfy.utils.load_torch_file(lora_path, safe_load=True)
+            if in_memory:
+                lora = comfy.lora_convert.convert_lora(lora_name.tensors)
+            else:
+                lora_path, found = self._resolve_lora_path_or_name(lora_name)
+                if not found:
+                    print(f"[ApplyLTXLoraPlus] Warning: LoRA not found, skipping: {lora_name}")
+                    continue
+                lora = comfy.utils.load_torch_file(lora_path, safe_load=True)
 
             key_map = comfy.lora.model_lora_keys_unet(model_out.model, {})
             loaded = comfy.lora.load_lora(lora, key_map)

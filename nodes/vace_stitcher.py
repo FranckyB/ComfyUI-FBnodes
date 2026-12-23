@@ -926,7 +926,7 @@ class VACEStitcher_Options:
     RETURN_TYPES = ("VACE_OPTIONS",)
     RETURN_NAMES = ("options",)
     FUNCTION = "execute"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Video"
     DESCRIPTION = "Options for the VACE Stitcher node. Connect to the 'options' input."
 
     def execute(self, **kwargs):
@@ -995,7 +995,7 @@ class VACEStitcher:
     RETURN_NAMES = ("images", "audio", "fps", "metadata")
     FUNCTION = "execute"
     OUTPUT_NODE = True
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Video"
     DESCRIPTION = (
         "Select video/latent clips via browser, reorder them, and generate VACE "
         "transitions between consecutive clips using 2-stage sampling. "
@@ -1426,7 +1426,7 @@ class VACEStitcher:
 
                 return torch.stack(matched, dim=0).to(torch.float32).clamp_(0, 1)
             except ImportError:
-                print("[VACE Stitcher]   WARNING: color-matcher not installed. pip install color-matcher")
+                print("[VACE Stitcher]   WARNING: color-matcher is not installed, skipping color match (pip install color-matcher)")
                 return trans_px
             except Exception as e:
                 print(f"[VACE Stitcher]   WARNING: Color match failed: {e}")

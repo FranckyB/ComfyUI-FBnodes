@@ -2,7 +2,7 @@
 ComfyUI-FBnodes - Utility nodes for ComfyUI
 """
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 __author__ = "François Beaudry"
 __license__ = "GPL-3.0"
 
@@ -17,6 +17,10 @@ from .nodes import (
     IfAny,
     CropImagePlus,
     LoraListPlus,
+    MergeLoraPlus,
+    OutpaintH3AnchorLatent,
+    OutpaintH3Prepare,
+    OutpaintStitch,
     LTXReview,
     LTXReviewPreview,
     LoadCheckpointPlus,
@@ -31,6 +35,7 @@ from .nodes import (
     SaveImagePlus,
     SaveVideoPlus,
     ShowTextPlus,
+    SeedPlus,
     SwitchAny,
     SwitchAnyBool,
     VACEStitcher,
@@ -53,6 +58,10 @@ NODE_CLASS_MAPPINGS = {
     "IfAny": IfAny,
     "CropImagePlus": CropImagePlus,
     "LoraListPlus": LoraListPlus,
+    "MergeLoraPlus": MergeLoraPlus,
+    "OutpaintH3AnchorLatent": OutpaintH3AnchorLatent,
+    "OutpaintH3Prepare": OutpaintH3Prepare,
+    "OutpaintStitch": OutpaintStitch,
     "LTXReview": LTXReview,
     "LTXReviewPreview": LTXReviewPreview,
     "LoadCheckpointPlus": LoadCheckpointPlus,
@@ -67,6 +76,7 @@ NODE_CLASS_MAPPINGS = {
     "SaveImagePlus": SaveImagePlus,
     "SaveVideoPlus": SaveVideoPlus,
     "ShowTextPlus": ShowTextPlus,
+    "SeedPlus": SeedPlus,
     "SwitchAny": SwitchAny,
     "SwitchAnyBool": SwitchAnyBool,
     "VACEStitcher": VACEStitcher,
@@ -84,22 +94,27 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "IfAny": "If Any",
     "CropImagePlus": "Crop Image+",
     "LoraListPlus": "LoRA List+",
-    "LTXReview": "LTX Review",
-    "LTXReviewPreview": "LTX Review Preview",
+    "MergeLoraPlus": "Merge LoRA+",
+    "OutpaintH3AnchorLatent": "Outpaint H3 Anchor Latent",
+    "OutpaintH3Prepare": "Outpaint H3 Prepare",
+    "OutpaintStitch": "Outpaint Stitch",
+    "LTXReview": "Video Review",
+    "LTXReviewPreview": "LTX Review Preview (legacy)",
     "LoadCheckpointPlus": "Load Checkpoint+",
     "LoadDiffusionModelPlus": "Load Diffusion Model+",
     "LoadLoraPlus": "Load LoRA+",
     "LoadImagePlus": "Load Image+",
     "VisualLoraPicker": "Visual LoRA Picker+",
     "LoadLatentFile": "Load Latent File",
-    "LoadLTXLatentFile": "Load LTX Latent File",
+    "LoadLTXLatentFile": "Load LTX Latent File (legacy)",
     "LoadVideoPlus": "Load Video+",
     "PromptBatcher": "Prompt Batcher",
     "SaveImagePlus": "Save Image+",
     "SaveVideoPlus": "Save Video+",
     "ShowTextPlus": "Show as Text",
+    "SeedPlus": "Seed+",
     "SwitchAny": "Switch Any",
-    "SwitchAnyBool": "Switch Any Bool",
+    "SwitchAnyBool": "If/Else Switch+",
     "VACEStitcher": "VACE Stitcher",
     "VACEStitcher_Options": "VACE Stitcher Options",
 }

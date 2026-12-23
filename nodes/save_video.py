@@ -9,14 +9,11 @@ from __future__ import annotations
 import os
 import re
 import sys
-import time
 import av
 import json
 import math
 import torch
-import hashlib
 import safetensors.torch
-from datetime import datetime
 import folder_paths
 import comfy.utils
 from fractions import Fraction
@@ -26,6 +23,9 @@ from comfy.cli_args import args
 from aiohttp import web
 
 import server
+from comfy_api.latest import InputImpl
+
+from .save_image import expand_name_tokens
 
 
 def _get_cpu_encoder(codec: str) -> str:
@@ -46,6 +46,53 @@ def _get_nvidia_encoder(codec: str) -> str:
 
 def _log(message: str):
     print(f"[SaveVideoPlus] {message}")
+
+
+def _native_target(video) -> tuple[str, int | None]:
+    """Custom encoding off saves through ComfyUI's own encoder, which honours Create Video's
+    bit depth, color space, chroma and codec. Returns the extension and CRF:
+    unencoded video gets CRF 16 (H.264, 4:2:0 unless set); an encoded one
+    keeps its stream, in a .mov when it is ProRes."""
+    if isinstance(video, InputImpl.VideoFromComponents):
+        return "mp4", 16
+    with av.open(video.get_stream_source()) as container:
+        prores = container.streams.video[0].codec.canonical_name == "prores"
+    return ("mov" if prores else "mp4"), None
+
+
+def _native_metadata(metadata_dict: dict) -> dict:
+    """ComfyUI's encoder JSON-encodes every value; values already held as JSON
+    text are decoded first so they are not encoded twice."""
+    decoded = {}
+    for key, value in metadata_dict.items():
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except json.JSONDecodeError:
+                pass
+        decoded[key] = value
+    return decoded
+
+
+def _temp_preview_path(filename_prefix: str) -> str:
+    """Where a preview (Save off) goes: the name after the last /, in temp,
+    then _00001, _00002 … when taken."""
+    temp_dir = folder_paths.get_temp_directory()
+    os.makedirs(temp_dir, exist_ok=True)
+    base_filename = os.path.basename(filename_prefix)
+    file = f"{base_filename}.mp4"
+    if os.path.exists(os.path.join(temp_dir, file)):
+        pattern = re.compile(rf"^{re.escape(base_filename)}_?(\d+)\.mp4$")
+        existing_counters = [int(match.group(1)) for match in map(pattern.match, os.listdir(temp_dir)) if match]
+        file = f"{base_filename}_{max(existing_counters, default=0) + 1:05}.mp4"
+    return os.path.join(temp_dir, file)
+
+
+def _browser_playable(path: str) -> bool:
+    """Browsers play 8-bit 4:2:0 H.264 and AV1; anything else needs a preview copy."""
+    with av.open(path) as container:
+        stream = container.streams.video[0]
+        return stream.codec.canonical_name == "av1" or (stream.codec.canonical_name == "h264" and stream.format.name == "yuv420p")
 
 
 # Channel-count -> latent format, scoped to the model families these tools
@@ -386,8 +433,8 @@ class SaveVideoPlus:
             "required": {
                 "video": ("VIDEO", {"tooltip": "The video to save."}),
                 "filename_prefix": ("STRING", {
-                    "default": "Vids/%date:yy-MM-dd%/vid_%date:HH-mm-ss%",
-                    "tooltip": "The prefix for the file to save.\nSupports:\n%date:format% patterns (e.g. %date:yy-MM-dd%).\n%time% = workflow generation time."
+                    "default": "Vids/%date%/vid_%time%",
+                    "tooltip": "Where to save. / makes subfolders; %date% (26-11-22), %time% (14-05-09), %yy% (or %year%) %month% %day% %hour% %minute% %second%, %width% %height%, %elapsed% (seconds the run took) and %date:format% are filled in."
                 }),
                 "codec": (cls.CODECS, {
                     "default": "h264",
@@ -426,7 +473,11 @@ class SaveVideoPlus:
                 "metadata": ("STRING", {"forceInput": True, "tooltip": "Optional metadata JSON string to embed in the video (e.g. from VACE Stitcher)."}),
                 "exec_start": ("STRING", {
                     "default": "",
-                    "tooltip": "Unix timestamp stamped by the UI when Execute is pressed. Enables %time% in filename_prefix (workflow generation seconds, excluding save/encode)."
+                    "tooltip": "Unix timestamp stamped by the UI when Execute is pressed. Enables %elapsed% in filename_prefix (workflow generation seconds, excluding save/encode)."
+                }),
+                "custom_encoding": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "On: encode with codec, chroma and crf above.\nOff (auto): save with ComfyUI's own encoder, using the incoming video's settings (Create Video's bit depth, color space, chroma and codec). Not set there: h264, yuv420, CRF 16."
                 }),
             },
             "hidden": {
@@ -439,7 +490,7 @@ class SaveVideoPlus:
     RETURN_NAMES = ("filename",)
     FUNCTION = "save_video"
     OUTPUT_NODE = True
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Video"
     DESCRIPTION = "Saves video with H.264 or H.265 codec and quality control. Includes audio and workflow metadata."
 
     @staticmethod
@@ -498,37 +549,31 @@ class SaveVideoPlus:
 
         return patched
 
-    def save_video(self, video, filename_prefix, codec, chroma, crf, save, save_latent, browser_compat=True, auto_play=True, latent=None, metadata=None, prompt=None, extra_pnginfo=None, exec_start=""):
-        # Expand %date:format% patterns (e.g., %date:yy-MM-dd_hh-mm%)
-        # This mimics ComfyUI's frontend JS date expansion
-        def expand_date_format(text):
-            def replace_date(match):
-                fmt = match.group(1)
-                now = datetime.now()
-                # Convert common date format tokens to Python strftime
-                fmt = fmt.replace('yyyy', '%Y').replace('yy', '%y')
-                fmt = fmt.replace('MM', '%m').replace('dd', '%d')
-                fmt = fmt.replace('HH', '%H').replace('hh', '%I')
-                fmt = fmt.replace('mm', '%M').replace('ss', '%S')
-                return now.strftime(fmt)
-            return re.sub(r'%date:([^%]+)%', replace_date, text)
+    def save_video(self, video, filename_prefix, codec, chroma, crf, save, save_latent, browser_compat=True, auto_play=True, latent=None, metadata=None, prompt=None, extra_pnginfo=None, exec_start="", custom_encoding=False):
+        # Nothing came in (e.g. Video Review with review off).
+        if video is None:
+            return {"ui": {}, "result": ("",)}
 
-        # Expand %time%: seconds from pressing Execute until this node starts
-        # saving (pure workflow generation time, excluding the encode itself).
-        # exec_start is stamped into a hidden widget by the JS at queue time.
-        def expand_time_format(text):
-            if '%time%' not in text:
-                return text
-            elapsed = 0.0
-            try:
-                start = float(str(exec_start).strip())
-                if start > 0:
-                    elapsed = max(0.0, time.time() - start)
-            except (ValueError, TypeError):
-                pass
-            return text.replace('%time%', str(int(round(elapsed))))
+        width, height = video.get_dimensions()
+        filename_prefix = expand_name_tokens(filename_prefix, width, height, exec_start)
 
-        filename_prefix = expand_time_format(expand_date_format(filename_prefix))
+        # Preview of a video that is already encoded and plays in the browser:
+        # its streams are copied to temp as they are, no frames decoded.
+        if not save and not isinstance(video, InputImpl.VideoFromComponents):
+            file_path = _temp_preview_path(filename_prefix)
+            video.save_to(file_path)
+            if _browser_playable(file_path):
+                _log(f"Preview without encoding: {file_path}")
+                return {
+                    "ui": {
+                        "images": [{"filename": os.path.basename(file_path), "subfolder": "", "type": "temp"}],
+                        "animated": (True,),
+                        "saved_video_path": (file_path,),
+                        "needs_external_player": (False,),
+                    },
+                    "result": (file_path,),
+                }
+            os.remove(file_path)
 
         # Bit depth determined by codec: h264=8-bit, h265=10-bit
         is_10bit = (codec == "h265")
@@ -539,27 +584,13 @@ class SaveVideoPlus:
         audio = components.audio
         frame_rate = components.frame_rate
 
-        # Get dimensions
-        width, height = video.get_dimensions()
+        native = save and not custom_encoding
+        ext, native_crf = _native_target(video) if native else ("mp4", None)
 
         # Preview mode: save to temp with fast encoding
         if not save:
-            temp_dir = folder_paths.get_temp_directory()
-            # Use filename without subfolders, add counter if needed
-            base_filename = os.path.basename(expand_date_format(filename_prefix))
-            file = f"{base_filename}.mp4"
-            file_path_test = os.path.join(temp_dir, file)
-            if os.path.exists(file_path_test):
-                # Find next available counter
-                pattern = re.compile(rf"^{re.escape(base_filename)}_?(\d+)\.mp4$")
-                existing_counters = []
-                for f in os.listdir(temp_dir):
-                    match = pattern.match(f)
-                    if match:
-                        existing_counters.append(int(match.group(1)))
-                next_counter = max(existing_counters, default=0) + 1
-                file = f"{base_filename}_{next_counter:05}.mp4"
-            file_path = os.path.join(temp_dir, file)
+            file_path = _temp_preview_path(filename_prefix)
+            file = os.path.basename(file_path)
             subfolder = ""
             output_type = "temp"
             # Override to fast settings for preview
@@ -585,11 +616,11 @@ class SaveVideoPlus:
             )
 
             # Build filename - add counter only if file already exists
-            file = f"{filename}.mp4"
+            file = f"{filename}.{ext}"
             file_path_test = os.path.join(full_output_folder, file)
             if os.path.exists(file_path_test):
                 # File exists, find next available counter
-                pattern = re.compile(rf"^{re.escape(filename)}_?(\d+)\.mp4$")
+                pattern = re.compile(rf"^{re.escape(filename)}_?(\d+)\.{ext}$")
                 existing_counters = []
                 if os.path.isdir(full_output_folder):
                     for f in os.listdir(full_output_folder):
@@ -598,13 +629,13 @@ class SaveVideoPlus:
                             existing_counters.append(int(match.group(1)))
                 # Start from 1 if no counters found, otherwise next available
                 next_counter = max(existing_counters, default=0) + 1
-                file = f"{filename}_{next_counter:05}.mp4"
+                file = f"{filename}_{next_counter:05}.{ext}"
 
             file_path = os.path.join(full_output_folder, file)
 
             # Save latent if connected and enabled (only when saving to output)
             if save_latent and latent is not None:
-                latent_file = file_path.replace('.mp4', '.latent')
+                latent_file = os.path.splitext(file_path)[0] + '.latent'
                 # Prepare latent metadata
                 prompt_info = json.dumps(prompt) if prompt else ""
                 latent_metadata = {"prompt": prompt_info}
@@ -632,14 +663,16 @@ class SaveVideoPlus:
         # Build metadata dict for MP4 container
         metadata_dict = {}
         if not args.disable_metadata:
-            if metadata is not None:
-                # Connected metadata replaces the default workflow/prompt metadata
+            parsed = None
+            if metadata:
+                # A connected JSON object replaces the workflow metadata. An empty
+                # string, from a stitch that found no tags, keeps the normal workflow.
                 try:
                     parsed = json.loads(metadata)
-                    if isinstance(parsed, dict):
-                        metadata_dict.update(parsed)
                 except (json.JSONDecodeError, TypeError):
-                    pass
+                    parsed = None
+            if isinstance(parsed, dict) and parsed:
+                metadata_dict.update(parsed)
             else:
                 if extra_pnginfo is not None:
                     metadata_dict.update(extra_pnginfo)
@@ -756,21 +789,25 @@ class SaveVideoPlus:
                     for packet in audio_stream.encode(None):
                         output.mux(packet)
 
-        try:
-            _encode_video_to_path(file_path, codec_name, is_nvidia)
-        except Exception as e:
-            if is_nvidia:
-                fallback_codec = _get_cpu_encoder(codec)
-                print(f"[SaveVideoPlus] NVIDIA encoder failed ({e}). Falling back to {fallback_codec}.")
-                _encode_video_to_path(file_path, fallback_codec, False)
-            else:
-                raise
+        if native:
+            _log(f"Saving with ComfyUI's encoder: path={file_path}")
+            video.save_to(file_path, metadata=_native_metadata(metadata_dict) or None, crf=native_crf)
+        else:
+            try:
+                _encode_video_to_path(file_path, codec_name, is_nvidia)
+            except Exception as e:
+                if is_nvidia:
+                    fallback_codec = _get_cpu_encoder(codec)
+                    print(f"[SaveVideoPlus] NVIDIA encoder failed ({e}). Falling back to {fallback_codec}.")
+                    _encode_video_to_path(file_path, fallback_codec, False)
+                else:
+                    raise
 
         # Only H.264 is reliably browser-playable. Chrome/Edge cannot decode H.265
         # (even yuv420), so ALL h265 needs a browser-compatible preview or the
         # still-frame + external-player path. Previously h265+yuv420 was wrongly
         # treated as directly playable, producing a blank player.
-        if not save or codec == "h264":
+        if not save or (_browser_playable(file_path) if native else codec == "h264"):
             # Browser can play this directly (or it's already a preview)
             return {
                 "ui": {
@@ -795,7 +832,7 @@ class SaveVideoPlus:
         else:
             # Create a browser-compatible h264 preview in temp folder
             temp_dir = folder_paths.get_temp_directory()
-            preview_file = os.path.basename(file)
+            preview_file = os.path.splitext(os.path.basename(file))[0] + ".mp4"
             # preview_file = f"preview_{counter:05}_{width}x{height}.mp4"
             preview_path = os.path.join(temp_dir, preview_file)
 
@@ -1026,14 +1063,14 @@ class LoadLatentFile:
             "required": {
                 "file_path": ("STRING", {
                     "default": "",
-                    "tooltip": "Path to the .latent file to load."
+                    "tooltip": "Path to the .latent file to load (LTX audio/video latents included)."
                 })
             }
         }
 
     RETURN_TYPES = ("LATENT",)
     FUNCTION = "load"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Latent"
     DESCRIPTION = "Load a latent from a file. Use with Save Video+ to reload saved latents."
 
     def load(self, file_path):
@@ -1046,52 +1083,24 @@ class LoadLatentFile:
         samples = _latent_from_file_tensors(latent)
         return (samples,)
 
-
-class LoadLTXLatentFile:
-    """
-    Load a latent from a file, preserving additional tensor fields used by LTX
-    workflows (e.g. separate audio/video latent tensors).
-    """
-
-    @classmethod
-    def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "file_path": ("STRING", {
-                    "default": "",
-                    "tooltip": "Path to the .latent file to load. Supports LTX-style latent payloads."
-                })
-            }
-        }
-
-    RETURN_TYPES = ("LATENT",)
-    FUNCTION = "load"
-    CATEGORY = "FBnodes"
-    DESCRIPTION = "Load an LTX latent from a file, preserving extra latent tensors (audio/video)."
-
-    def load(self, file_path):
-        if not file_path or not os.path.exists(file_path):
-            raise FileNotFoundError(f"Latent file not found: {file_path}")
-
-        latent_data = safetensors.torch.load_file(file_path, device="cpu")
-        return (_latent_from_file_tensors(latent_data),)
-
     @classmethod
     def IS_CHANGED(cls, file_path):
         if not file_path or not os.path.exists(file_path):
             return ""
-        m = hashlib.sha256()
-        with open(file_path, 'rb') as f:
-            m.update(f.read())
-        return m.digest().hex()
+        return os.path.getmtime(file_path)
 
     @classmethod
     def VALIDATE_INPUTS(cls, file_path):
-        if not file_path:
-            return True
-        if not os.path.exists(file_path):
+        if file_path and not os.path.exists(file_path):
             return f"Latent file not found: {file_path}"
         return True
+
+
+class LoadLTXLatentFile(LoadLatentFile):
+    """Kept for older workflows: Load Latent File keeps the LTX audio/video
+    tensors too."""
+
+    DEPRECATED = True
 
 
 class MonoToStereo:
@@ -1109,7 +1118,7 @@ class MonoToStereo:
 
     RETURN_TYPES = ("AUDIO",)
     FUNCTION = "convert"
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Audio"
     DESCRIPTION = "Convert mono audio to stereo by duplicating the single channel to left and right."
 
     def convert(self, audio):
@@ -1146,17 +1155,20 @@ class GetVideoComponentsPlus:
             "required": {
                 "video": ("VIDEO", {"tooltip": "The video to extract components from."}),
             },
+            "optional": {
+                "outputs_used": ("STRING", {"default": "", "tooltip": "The connected outputs (images, audio, latent), kept by the UI so linking one re-runs the node."}),
+            },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
                 "prompt": "PROMPT",
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "STRING", "LATENT", "INT", "INT", "INT", "FLOAT")
-    RETURN_NAMES = ("images", "audio", "fps", "filepath", "latent", "width", "height", "frame_count", "duration")
+    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "STRING", "LATENT", "INT", "INT", "INT", "FLOAT", "VHS_VIDEOINFO")
+    RETURN_NAMES = ("images", "audio", "fps", "filepath", "latent", "width", "height", "frame_count", "duration", "video_info")
     FUNCTION = "get_components"
-    CATEGORY = "FBnodes"
-    DESCRIPTION = "Extract metadata and auto-decode images/audio only when those outputs are connected."
+    CATEGORY = "FBnodes/Video"
+    DESCRIPTION = "Extract metadata and auto-decode images/audio only when those outputs are connected. video_info is the source file and the loaded clip."
 
     @staticmethod
     def _empty_image():
@@ -1200,7 +1212,57 @@ class GetVideoComponentsPlus:
         return latent
 
     @staticmethod
-    def _probe_video_metadata(video, video_path: str, trim_in: float = 0.0, trim_out: float = 0.0):
+    def _empty_video_info():
+        return {
+            "source_fps": 0.0,
+            "source_frame_count": 0,
+            "source_duration": 0.0,
+            "source_width": 0,
+            "source_height": 0,
+            "loaded_fps": 0.0,
+            "loaded_frame_count": 0,
+            "loaded_duration": 0.0,
+            "loaded_width": 0,
+            "loaded_height": 0,
+        }
+
+    @staticmethod
+    def _video_info(source_fps, source_frame_count, source_duration, source_width, source_height,
+                    loaded_fps, loaded_frame_count, loaded_duration, loaded_width, loaded_height):
+        return {
+            "source_fps": float(source_fps),
+            "source_frame_count": int(source_frame_count),
+            "source_duration": float(source_duration),
+            "source_width": int(source_width),
+            "source_height": int(source_height),
+            "loaded_fps": float(loaded_fps),
+            "loaded_frame_count": int(loaded_frame_count),
+            "loaded_duration": float(loaded_duration),
+            "loaded_width": int(loaded_width),
+            "loaded_height": int(loaded_height),
+        }
+
+    @staticmethod
+    def _loaded_size(video, width, height, images, images_decoded):
+        if images_decoded:
+            return int(images.shape[2]), int(images.shape[1])
+        if video is None:
+            return int(width), int(height)
+        try:
+            rect = video.get_active_crop_rect()
+        except Exception:
+            rect = None
+        if rect:
+            return int(rect[2]), int(rect[3])
+        return int(width), int(height)
+
+    def _components_result(self, images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded):
+        loaded_width, loaded_height = self._loaded_size(video, width, height, images, images_decoded)
+        info = self._video_info(*source, fps, frame_count, duration, loaded_width, loaded_height)
+        return (images, audio, fps, video_path, latent, width, height, frame_count, duration, info)
+
+    @staticmethod
+    def _probe_video_metadata(video, video_path: str):
         fps = 0.0
         width = 0
         height = 0
@@ -1227,17 +1289,6 @@ class GetVideoComponentsPlus:
                             frame_count = int(round(duration * fps))
             except Exception as e:
                 print(f"[GetVideoComponentsPlus] Metadata probe failed: {e}")
-
-        if duration > 0.0:
-            clip_start = max(0.0, float(trim_in or 0.0))
-            clip_end = float(trim_out or 0.0)
-            if clip_end > clip_start:
-                duration = max(0.0, min(duration, clip_end) - clip_start)
-            elif clip_start > 0.0:
-                duration = max(0.0, duration - clip_start)
-
-            if fps > 0.0:
-                frame_count = int(round(duration * fps))
 
         if (width <= 0 or height <= 0) and video is not None:
             try:
@@ -1401,42 +1452,46 @@ class GetVideoComponentsPlus:
 
     @staticmethod
     def _get_trim_points(video):
-        if video is None:
-            return 0.0, 0.0
-        getter = getattr(video, "get_trim_points", None)
-        if getter is None:
-            return 0.0, 0.0
-        try:
-            trim = getter()
-            if isinstance(trim, (tuple, list)) and len(trim) >= 2:
-                trim_in = max(0.0, float(trim[0] or 0.0))
-                trim_out = max(0.0, float(trim[1] or 0.0))
-                return trim_in, trim_out
-        except Exception:
-            pass
-        return 0.0, 0.0
+        """(start, end) in seconds of the video's trim; end 0 = to the end."""
+        start, duration = video.get_active_trim_window()
+        return max(0.0, float(start)), float(start) + float(duration) if duration else 0.0
 
-    def get_components(self, video, unique_id=None, prompt=None):
+    def get_components(self, video, outputs_used="", unique_id=None, prompt=None):
         if video is None:
-            return (self._empty_image(), None, 0.0, "", None, 0, 0, 0, 0.0)
+            return (self._empty_image(), None, 0.0, "", None, 0, 0, 0, 0.0, self._empty_video_info())
 
         video_path = self._get_video_path(video)
         trim_in, trim_out = self._get_trim_points(video)
 
-        fps, width, height, frame_count, duration = self._probe_video_metadata(video, video_path, trim_in=trim_in, trim_out=trim_out)
+        fps, width, height, frame_count, duration = self._probe_video_metadata(video, video_path)
+        source = (fps, frame_count, duration, width, height)
 
-        decode_images = self._is_output_connected(prompt, unique_id, self.IMAGE_OUTPUT_INDEX)
-        decode_audio = self._is_output_connected(prompt, unique_id, self.AUDIO_OUTPUT_INDEX)
-        load_latent = self._is_output_connected(prompt, unique_id, self.LATENT_OUTPUT_INDEX)
+        # A trimmed video (Load Video+ trim): the clip's own length.
+        if trim_in > 0.0 or trim_out > 0.0:
+            duration = float(video.get_duration())
+            if fps > 0.0:
+                frame_count = int(round(duration * fps))
+
+        if outputs_used:
+            used = outputs_used.split(",")
+            decode_images, decode_audio, load_latent = "images" in used, "audio" in used, "latent" in used
+        else:
+            # Workflows from before outputs_used, and API prompts.
+            decode_images = self._is_output_connected(prompt, unique_id, self.IMAGE_OUTPUT_INDEX)
+            decode_audio = self._is_output_connected(prompt, unique_id, self.AUDIO_OUTPUT_INDEX)
+            load_latent = self._is_output_connected(prompt, unique_id, self.LATENT_OUTPUT_INDEX)
 
         latent = self._load_matching_latent(video_path) if load_latent else None
 
         images = self._empty_image()
         audio = None
+        images_decoded = False
 
         # Fast path: metadata only, no expensive decode.
         if not decode_images and not decode_audio:
-            return (images, audio, fps, video_path, latent, width, height, frame_count, duration)
+            return self._components_result(
+                images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded,
+            )
 
         # Prefer Comfy's VIDEO API first for reliability/compatibility.
         decoded_with_comfy = False
@@ -1447,6 +1502,7 @@ class GetVideoComponentsPlus:
             if decode_images:
                 images = components.images
                 frame_count = int(images.shape[0])
+                images_decoded = True
 
             if decode_audio:
                 audio = components.audio
@@ -1468,6 +1524,7 @@ class GetVideoComponentsPlus:
                         trim_out=trim_out,
                     )
                     frame_count = decoded_count or frame_count
+                    images_decoded = decoded_count > 0
                     if duration <= 0.0 and fps > 0.0 and decoded_count > 0:
                         duration = float(decoded_count) / float(fps)
 
@@ -1479,4 +1536,6 @@ class GetVideoComponentsPlus:
             except Exception as e:
                 raise RuntimeError(f"Could not extract video components (Comfy + PyAV fallback failed): {e}") from e
 
-        return (images, audio, fps, video_path, latent, width, height, frame_count, duration)
+        return self._components_result(
+            images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded,
+        )

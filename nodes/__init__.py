@@ -13,9 +13,12 @@ from .load_models_plus import LoadCheckpointPlus, LoadDiffusionModelPlus, LoadLo
 from .vace_stitcher import VACEStitcher, VACEStitcher_Options
 from .clip_stitcher import ClipStitcher
 from .show_text import ShowTextPlus
+from .seed import SeedPlus
 from .save_image import SaveImagePlus
 from .crop_image import CropImagePlus
 from .lora_list import LoraListPlus
+from .merge_lora import MergeLoraPlus
 from .prompt_batcher import PromptBatcher
-from .ltx_review import LTXReview, LTXReviewPreview
+from .video_review import LTXReview, LTXReviewPreview
+from .outpaint import OutpaintH3AnchorLatent, OutpaintH3Prepare, OutpaintStitch
 from . import path_browser

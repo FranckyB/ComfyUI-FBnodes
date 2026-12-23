@@ -15,7 +15,7 @@ AUDIO_EXTENSIONS = [".wav", ".flac", ".mp3", ".mp4", ".m4a"]
 
 
 def _list_audio_files(base_dir: str) -> list[str]:
-    files = ["(none)"]
+    files = ["(none)", "(blank)"]
     if not os.path.exists(base_dir):
         return files
 
@@ -28,9 +28,9 @@ def _list_audio_files(base_dir: str) -> list[str]:
                 rel_path = rel_path.replace("\\", "/")
                 files.append(rel_path)
 
-    files_to_sort = files[1:]
+    files_to_sort = files[2:]
     files_to_sort.sort()
-    return ["(none)"] + files_to_sort
+    return ["(none)", "(blank)"] + files_to_sort
 
 
 def _parse_annotated_path(path: str) -> tuple[str, str | None]:
@@ -161,8 +161,8 @@ def _trim_waveform(
 
 
 def _empty_audio_payload(sample_rate: int = 44100) -> dict:
-    # Use a 1-sample silent tensor so downstream audio nodes still receive a
-    # valid AUDIO structure while semantic duration remains 0.
+    # (blank): one silent sample, so downstream audio nodes still receive a
+    # valid AUDIO structure while the duration stays 0.
     return {
         "waveform": torch.zeros((1, 2, 1), dtype=torch.float32),
         "sample_rate": int(sample_rate),
@@ -200,12 +200,15 @@ class LoadAudioPlus:
                     "tooltip": "Clip end in seconds (0 = full length)"
                 }),
             },
+            "optional": {
+                "trim": ("BOOLEAN", {"default": False, "tooltip": "Load only in_point to out_point."}),
+            },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
             },
         }
 
-    CATEGORY = "FBnodes"
+    CATEGORY = "FBnodes/Audio"
     DESCRIPTION = "Audio loader with file browser, in/out trim points, and trimmed duration output."
     RETURN_TYPES = ("AUDIO", "FLOAT")
     RETURN_NAMES = ("audio", "duration")
@@ -215,8 +218,11 @@ class LoadAudioPlus:
     def VALIDATE_INPUTS(cls, **kwargs):
         return True
 
-    def load(self, audio="", source_folder="input", in_point=0.0, out_point=0.0, unique_id=None):
+    def load(self, audio="", source_folder="input", in_point=0.0, out_point=0.0, trim=None, unique_id=None):
         if not audio or audio == "(none)":
+            return (None, None)
+
+        if audio == "(blank)":
             return (_empty_audio_payload(), 0.0)
 
         file_path, annotated_type = _parse_annotated_path(audio)
@@ -228,6 +234,9 @@ class LoadAudioPlus:
             raise FileNotFoundError(f"Audio file not found: {file_path}")
 
         waveform, sample_rate = _decode_audio_waveform(resolved_path)
+        # Prompts from before the Trim switch have no trim and keep their points.
+        if trim is False:
+            in_point, out_point = 0.0, 0.0
         trimmed, trimmed_duration = _trim_waveform(waveform, sample_rate, in_point, out_point)
 
         return ({"waveform": trimmed, "sample_rate": sample_rate}, trimmed_duration)
@@ -235,7 +244,9 @@ class LoadAudioPlus:
     @classmethod
     def IS_CHANGED(cls, audio="", source_folder="input", in_point=0.0, out_point=0.0, **kwargs):
         if not audio or audio == "(none)":
-            return ("", source_folder, in_point, out_point)
+            return ("none",)
+        if audio == "(blank)":
+            return ("blank",)
 
         file_path, annotated_type = _parse_annotated_path(audio)
         if annotated_type:
