@@ -2,7 +2,7 @@
 
 A grab bag of handy ComfyUI nodes I built for my own workflows and figured someone else might enjoy too: saving and loading video, image and audio, LoRA helpers, switches, outpainting, clip stitching, and live animated previews while your video renders.
 
-For a quick visual guide to the nodes, see [docs/README.md](docs/README.md).
+For a quick guide to the nodes, see [docs/README.md](docs/README.md).
 
 ## Appearance
 
@@ -42,27 +42,6 @@ Turn it on in **Settings > FBnodes > Video Sampling > Animated Latent Preview**,
 
 ## Nodes
 
-### Save Video+
-Save video with its workflow, date-stamped filenames, and a player right on the node. Settings sit under **Options**.
-
-- **Encoding: auto** (default): keeps the quality settings you chose in Create Video (bit depth, HDR, H.264 / AV1 / ProRes). An already encoded video is saved as is, without re-encoding
-- **Encoding: custom**: H.264 (8-bit) or H.265 (10-bit), with your choice of chroma and quality (CRF)
-- **Save off**: just preview the result without filling your output folder
-- **Plays anywhere**: if the browser can't play your format, the node shows a playable copy, or a still with an "open in system player" button
-- **Save latent**: keep the latent beside the video to reuse it later without quality loss (Load Latent File, VACE Stitcher)
-- **Filename tokens**: `%date%` (26-11-22), `%time%` (14-05-09), `%yy%` `%year%` `%month%` `%day%` `%hour%` `%minute%` `%second%`, `%width%` `%height%`, `%elapsed%` (seconds the run took). The (i) beside Filename lists them
-
-### Save Image+
-Save images with date-stamped filenames, an optional before/after compare, and an optional review before anything is written. Settings sit under **Options**.
-
-- **Formats**: PNG (8 or 16-bit), EXR (16 or 32-bit float, for compositing and grading) and AVIF (small files, with HDR support)
-- **Review**: the run pauses and your images fill the screen. Click the ones to keep and Send. If the timer runs out, everything is saved; picking pauses the timer
-- **Compare**: hover the preview to wipe between the result and the Compare image; a batch shows as a grid
-- **Workflow included**: every format keeps the workflow. Drop a saved EXR back onto ComfyUI to reopen its workflow, just like a PNG
-- **Filename tokens**: same as Save Video+
-
-EXR, AVIF and 16-bit PNG need a recent ComfyUI (one with Save Image (Advanced)). The node shows HDR and EXR images as a regular picture; the saved file keeps its full range.
-
 ### Load Image+
 An image loader with a built-in editor.
 
@@ -100,6 +79,27 @@ The same browser and handling as Load Image+ and Load Video+, for audio.
 - **Previous / Next**: ‹ › beside Source, or ← / → with the pointer over the node
 - **Trim**: drag in/out handles on the waveform; playback loops inside your selection
 - **Outputs**: the trimmed `AUDIO` and its `duration` in seconds
+
+### Save Video+
+Save video with its workflow, date-stamped filenames, and a player right on the node. Settings sit under **Options**.
+
+- **Encoding: auto** (default): keeps the quality settings you chose in Create Video (bit depth, HDR, H.264 / AV1 / ProRes). An already encoded video is saved as is, without re-encoding
+- **Encoding: custom**: H.264 (8-bit) or H.265 (10-bit), with your choice of chroma and quality (CRF)
+- **Save off**: just preview the result without filling your output folder
+- **Plays anywhere**: if the browser can't play your format, the node shows a playable copy, or a still with an "open in system player" button
+- **Save latent**: keep the latent beside the video to reuse it later without quality loss (Load Latent File, VACE Stitcher)
+- **Filename tokens**: `%date%` (26-11-22), `%time%` (14-05-09), `%yy%` `%year%` `%month%` `%day%` `%hour%` `%minute%` `%second%`, `%width%` `%height%`, `%elapsed%` (seconds the run took). The (i) beside Filename lists them
+
+### Save Image+
+Save images with date-stamped filenames, an optional before/after compare, and an optional review before anything is written. Settings sit under **Options**.
+
+- **Formats**: PNG (8 or 16-bit), EXR (16 or 32-bit float, for compositing and grading) and AVIF (small files, with HDR support)
+- **Review**: the run pauses and your images fill the screen. Click the ones to keep and Send. If the timer runs out, everything is saved; picking pauses the timer
+- **Compare**: hover the preview to wipe between the result and the Compare image; a batch shows as a grid
+- **Workflow included**: every format keeps the workflow. Drop a saved EXR back onto ComfyUI to reopen its workflow, just like a PNG
+- **Filename tokens**: same as Save Video+
+
+EXR, AVIF and 16-bit PNG need a recent ComfyUI (one with Save Image (Advanced)). The node shows HDR and EXR images as a regular picture; the saved file keeps its full range.
 
 ### Video Review
 A checkpoint for multi-pass video workflows (formerly LTX Review): check the first pass before spending time on the upscale. The run pauses and the video plays full screen with its sound; it goes on only when you say so.
