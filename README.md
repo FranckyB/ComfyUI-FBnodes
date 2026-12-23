@@ -42,7 +42,35 @@ Turn it on in **Settings > FBnodes > Video Sampling > Animated Latent Preview**,
 
 ## Nodes
 
+Screenshots below use the default **Midnight Harbor** look.
+
+<table>
+  <tr>
+    <td align="center" valign="top"><img src="docs/images/nodes/load_image_plus.png" alt="Load Image+" width="220"><br><sub><b>Load Image+</b></sub></td>
+    <td align="center" valign="top"><img src="docs/images/nodes/load_video_plus.png" alt="Load Video+" width="200"><br><sub><b>Load Video+</b></sub></td>
+    <td align="center" valign="top"><img src="docs/images/nodes/load_audio_plus.png" alt="Load Audio+" width="200"><br><sub><b>Load Audio+</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="docs/images/nodes/save_image_plus.png" alt="Save Image+" width="220"><br><sub><b>Save Image+</b></sub></td>
+    <td align="center" valign="top"><img src="docs/images/nodes/save_video_plus.png" alt="Save Video+" width="220"><br><sub><b>Save Video+</b></sub></td>
+    <td align="center" valign="top"><img src="docs/images/nodes/video_review.png" alt="Video Review" width="200"><br><sub><b>Video Review</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="docs/images/nodes/visual_lora_picker.png" alt="Visual LoRA Picker+" width="200"><br><sub><b>Visual LoRA Picker+</b></sub></td>
+    <td align="center" valign="top"><img src="docs/images/nodes/lora_list_plus.png" alt="LoRA List+" width="220"><br><sub><b>LoRA List+</b></sub></td>
+    <td align="center" valign="top"><img src="docs/images/nodes/merge_lora_plus.png" alt="Merge LoRA+" width="220"><br><sub><b>Merge LoRA+</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" valign="top"><img src="docs/images/nodes/clip_stitcher.png" alt="Clip Stitcher" width="280"><br><sub><b>Clip Stitcher</b></sub></td>
+    <td align="center" valign="top"><img src="docs/images/nodes/vace_stitcher.png" alt="VACE Stitcher" width="200"><br><sub><b>VACE Stitcher</b></sub></td>
+    <td align="center" valign="top"><img src="docs/images/nodes/crop_image_plus.png" alt="Crop Image+" width="220"><br><sub><b>Crop Image+</b></sub></td>
+  </tr>
+</table>
+
 ### Load Image+
+
+<p align="center"><img src="docs/images/nodes/load_image_plus.png" alt="Load Image+" width="420"></p>
+
 An image loader with a built-in editor.
 
 - **Browse input or output**: switch folders on the node, with a thumbnail browser and subfolders
@@ -62,6 +90,9 @@ An image loader with a built-in editor.
 
 
 ### Load Video+
+
+<p align="center"><img src="docs/images/nodes/load_video_plus.png" alt="Load Video+" width="360"></p>
+
 The same browser and handling as Load Image+, for videos. Pair it with **Get Video Components+** to get frames, audio and more.
 
 - **Browse input or output**: Thumbnail browser with subfolder navigation
@@ -72,6 +103,9 @@ The same browser and handling as Load Image+, for videos. Pair it with **Get Vid
 - **VIDEO Output**: Outputs a VIDEO, ready to pipe into Get Video Components+
 
 ### Load Audio+
+
+<p align="center"><img src="docs/images/nodes/load_audio_plus.png" alt="Load Audio+" width="360"></p>
+
 The same browser and handling as Load Image+ and Load Video+, for audio.
 
 - **Browse input or output**: Thumbnail browser with subfolder navigation
@@ -81,6 +115,9 @@ The same browser and handling as Load Image+ and Load Video+, for audio.
 - **Outputs**: the trimmed `AUDIO` and its `duration` in seconds
 
 ### Save Video+
+
+<p align="center"><img src="docs/images/nodes/save_video_plus.png" alt="Save Video+" width="420"></p>
+
 Save video with its workflow, date-stamped filenames, and a player right on the node. Settings sit under **Options**.
 
 - **Encoding: auto** (default): keeps the quality settings you chose in Create Video (bit depth, HDR, H.264 / AV1 / ProRes). An already encoded video is saved as is, without re-encoding
@@ -91,6 +128,9 @@ Save video with its workflow, date-stamped filenames, and a player right on the 
 - **Filename tokens**: `%date%` (26-11-22), `%time%` (14-05-09), `%yy%` `%year%` `%month%` `%day%` `%hour%` `%minute%` `%second%`, `%width%` `%height%`, `%elapsed%` (seconds the run took). The (i) beside Filename lists them
 
 ### Save Image+
+
+<p align="center"><img src="docs/images/nodes/save_image_plus.png" alt="Save Image+" width="420"></p>
+
 Save images with date-stamped filenames, an optional before/after compare, and an optional review before anything is written. Settings sit under **Options**.
 
 - **Formats**: PNG (8 or 16-bit), EXR (16 or 32-bit float, for compositing and grading) and AVIF (small files, with HDR support)
@@ -102,6 +142,9 @@ Save images with date-stamped filenames, an optional before/after compare, and a
 EXR, AVIF and 16-bit PNG need a recent ComfyUI (one with Save Image (Advanced)). The node shows HDR and EXR images as a regular picture; the saved file keeps its full range.
 
 ### Video Review
+
+<p align="center"><img src="docs/images/nodes/video_review.png" alt="Video Review" width="340"></p>
+
 A checkpoint for multi-pass video workflows (formerly LTX Review): check the first pass before spending time on the upscale. The run pauses and the video plays full screen with its sound; it goes on only when you say so.
 
 - **Proceed, Cancel or Requeue**, with a countdown you can pause. <kbd>Space</kbd> plays / pauses, <kbd>←</kbd> <kbd>→</kbd> step a frame, <kbd>Enter</kbd> proceeds
@@ -112,6 +155,13 @@ A checkpoint for multi-pass video workflows (formerly LTX Review): check the fir
 LTX Review Preview is now legacy: use Save Video+ on the `video` output instead.
 
 ### Load Checkpoint+ / Load Diffusion Model+ / Load LoRA+
+
+<p align="center">
+  <img src="docs/images/nodes/load_checkpoint_plus.png" alt="Load Checkpoint+" width="280">
+  <img src="docs/images/nodes/load_diffusion_model_plus.png" alt="Load Diffusion Model+" width="280">
+  <img src="docs/images/nodes/load_lora_plus.png" alt="Load LoRA+" width="280">
+</p>
+
 Model loaders built for large libraries.
 
 - **Filter as you type**: comma-separated words that must all match, e.g. `sdxl, anime` or `wan, fp8, low`
@@ -120,6 +170,9 @@ Model loaders built for large libraries.
 - **Outputs**: the model (plus CLIP and VAE for checkpoints) and the chosen filename
 
 ### Visual LoRA Picker+
+
+<p align="center"><img src="docs/images/nodes/visual_lora_picker.png" alt="Visual LoRA Picker+" width="340"></p>
+
 Pick LoRAs by their preview image instead of scrolling through filenames.
 
 - Opens your LoRA folder as thumbnails, using the images saved beside each LoRA (`webp`, `jpg`, `png`)
@@ -130,9 +183,15 @@ Pick LoRAs by their preview image instead of scrolling through filenames.
 - Adds to an incoming `LORA_STACK`, or starts a new one
 
 ### Crop Image+
+
+<p align="center"><img src="docs/images/nodes/crop_image_plus.png" alt="Crop Image+" width="380"></p>
+
 Drag a crop box on the node, with optional aspect-ratio presets and a live preview. A new image resets the crop. The image and its mask are cropped together.
 
 ### Clip Stitcher
+
+<p align="center"><img src="docs/images/nodes/clip_stitcher.png" alt="Clip Stitcher" width="640"></p>
+
 Join several video clips into one, with optional cross-dissolves. No generation, just editing.
 
 - **Pick clips** from input, output or anywhere on disk; it remembers the last folder
@@ -146,6 +205,12 @@ Join several video clips into one, with optional cross-dissolves. No generation,
 Trim an incoming audio between two points in seconds. Kept for older workflows: use the core **Trim Audio Duration** node, or Trim on Load Audio+ / Load Video+.
 
 ### VACE Stitcher
+
+<p align="center">
+  <img src="docs/images/nodes/vace_stitcher.png" alt="VACE Stitcher" width="340">
+  <img src="docs/images/nodes/vace_stitcher_options.png" alt="VACE Stitcher Options" width="280">
+</p>
+
 Generate smooth AI transitions between video clips, all in one node, using Wan 2.2 VACE.
 
 - **Clip browser**: pick clips from input or output, select several at once
@@ -181,17 +246,26 @@ True when something is connected and has a value: useful to check whether an ima
 Pass on `on_true` or `on_false` depending on a toggle. Only the active branch runs. Also outputs the toggle as `bool`.
 
 ### Seed+
+
+<p align="center"><img src="docs/images/nodes/seed_plus.png" alt="Seed+" width="340"></p>
+
 A minimal seed node with a die to randomize it.
 
 - **Random** (the die, blue when on) picks a new seed each time you queue. **New** picks one right away. The field shows the seed that actually ran, the same one saved with your images
 - A connected seed takes over and the buttons go idle
 
 ### Apply LoRA+
+
+<p align="center"><img src="docs/images/nodes/apply_lora_plus.png" alt="Apply LoRA+" width="340"></p>
+
 Apply a LoRA stack to a model (and CLIP). Works with Prompt Manager Advanced's LoRA stack.
 
 - **H3 AdaLN** (MiniMax H3): some H3 LoRAs don't fully match the checkpoint they're used with, and ComfyUI skips part of them with a wall of `ERROR lora` lines. Turn this on to make them apply properly. It needs an H3 checkpoint of the other kind in `models/diffusion_models` (or an `h3_silu_temb_grid.safetensors`); without one, those parts are skipped quietly. Adapted from [ComfyUI-PlagueKind-Nodes](https://github.com/PlagueKind/ComfyUI-PlagueKind-Nodes)'
 
 ### LoRA List+
+
+<p align="center"><img src="docs/images/nodes/lora_list_plus.png" alt="LoRA List+" width="400"></p>
+
 A list of LoRAs for testing: add them from anywhere on disk, reorder, and switch each on or off.
 
 - Double-click a LoRA in the browser to add it (with any others selected) right away
@@ -199,6 +273,9 @@ A list of LoRAs for testing: add them from anywhere on disk, reorder, and switch
 - Outputs the enabled LoRAs as full paths, and as plain names (`basenames`), one per line
 
 ### Merge LoRA+
+
+<p align="center"><img src="docs/images/nodes/merge_lora_plus.png" alt="Merge LoRA+" width="400"></p>
+
 Blend the LoRAs enabled in **LoRA List+** into one: try a mix without saving anything, or save it as a new LoRA.
 
 - **Connect**: `LoRA List+` → `Merge LoRA+` → `Apply LoRA+` or `Apply LTX LoRA+` → your workflow
@@ -213,6 +290,13 @@ Works with standard LoRAs made for the same base model. Unsupported types (DoRA,
 Shows any value as text on the node and keeps it in the workflow. Handy to check what's flowing through your graph.
 
 ### Outpaint H3 Prepare / H3 Anchor Latent / Stitch
+
+<p align="center">
+  <img src="docs/images/nodes/outpaint_h3_prepare.png" alt="Outpaint H3 Prepare" width="280">
+  <img src="docs/images/nodes/outpaint_h3_anchor_latent.png" alt="Outpaint H3 Anchor Latent" width="280">
+  <img src="docs/images/nodes/outpaint_stitch.png" alt="Outpaint Stitch" width="280">
+</p>
+
 Outpaint with MiniMax H3 Image, alongside the core **MiniMax H3 Image Conditioning**:
 
 1. **Load Image+** with **Pad** (or core Pad Image for Outpainting) makes the padded canvas and its mask; connect them to `canvas` and `mask` on Outpaint H3 Prepare.
