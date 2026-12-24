@@ -64,3 +64,42 @@ test("browser none selection uses the same value as the LoRA dropdown", async ()
     assert.equal(browser[0], "");
     assert.equal(browser[3].selectedAbsPath, "");
 });
+
+test("workflow execution reloads the matching LoRA picture", async () => {
+    const callbacks = [];
+    const loaded = [];
+    const context = vm.createContext({
+        app: { registerExtension() {} },
+        api: { apiURL: (path) => path },
+        mountCard: () => ({ root: { addEventListener() {} }, refresh() {} }),
+        chainCallback: (object, name, callback) => { callbacks.push({ object, name, callback }); },
+        suppressCorePreview() {},
+        findWidget: (node, name) => node.widgets.find((widget) => widget.name === name),
+        stripAnnotation: (value) => value,
+        mediaFileUrl: (path) => path,
+        queueMicrotask() {},
+        CAPTION_HEIGHT: 24,
+        Image: class {
+            set src(value) {
+                loaded.push(value);
+                queueMicrotask(() => this.onload?.());
+            }
+        },
+        URLSearchParams,
+    });
+    vm.runInContext(source, context);
+    const widget = { name: "image", value: "/loras/first.safetensors" };
+    const node = {
+        widgets: [widget, { name: "strength_model", value: 1 }],
+        properties: {},
+        _fb: { request: 0, picture: null, card: { refresh() {} } },
+    };
+    context.setupNode(node);
+    node._fb.card = { refresh() {} };
+    widget.value = "/loras/second.safetensors";
+    const executed = callbacks.find((item) => item.object === node && item.name === "onExecuted");
+    executed.callback();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(loaded.at(-1), "/loras/second.png");
+});

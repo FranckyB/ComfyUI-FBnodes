@@ -15,7 +15,7 @@ import { basenameOf, mediaFileUrl, stripAnnotation } from "./path_browser.js";
 import { mountCard } from "./fbui/card.js";
 import { button, ICONS } from "./fbui/controls.js";
 import { chainCallback, el } from "./fbui/dom.js";
-import { findWidget, hideInputsInDef } from "./fbui/widgets.js";
+import { findWidget, hideInputsInDef, suppressCorePreview } from "./fbui/widgets.js";
 import { CAPTION_HEIGHT } from "./fbui/theme.js";
 import { sourceLabel } from "./common/load_plus.js";
 
@@ -88,6 +88,11 @@ async function showLora(node, path) {
     if (request !== fb.request) return;
     fb.picture = picture;
     fb.card.refresh();
+}
+
+// Execution is the cue to reload the matching picture beside the current LoRA.
+function showExecutedPicture(node) {
+    showLora(node, current(node));
 }
 
 function pick(node, path) {
@@ -213,6 +218,7 @@ function installArrowKeys() {
 
 function setupNode(node) {
     node.properties ??= {};
+    suppressCorePreview(node);
     const fb = { request: 0, loras: [], picture: null, configured: false };
     node._fb = fb;
 
@@ -239,6 +245,7 @@ function setupNode(node) {
     chainCallback(node, "onMouseEnter", () => { hovered = node; });
     chainCallback(node, "onMouseLeave", () => { if (hovered === node) hovered = null; });
     chainCallback(node, "onRemoved", () => { if (hovered === node) hovered = null; });
+    chainCallback(node, "onExecuted", () => showExecutedPicture(node));
 
     const restore = () => {
         const value = current(node);

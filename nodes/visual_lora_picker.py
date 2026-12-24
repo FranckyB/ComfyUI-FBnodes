@@ -117,6 +117,12 @@ class VisualLoraPicker:
         return torch.zeros((1, 64, 64, 3), dtype=torch.float32)
 
     @staticmethod
+    def _pick_result(stack, image):
+        # A ui payload is what makes ComfyUI send executed. The card then
+        # reloads the matching picture beside the LoRA
+        return {"ui": {"preview": [True]}, "result": (stack, image)}
+
+    @staticmethod
     def _relative_lora_path(abs_lora_path: str) -> str:
         """Return a ComfyUI-relative LoRA path when the file lives in the loras tree."""
         if not abs_lora_path:
@@ -149,7 +155,7 @@ class VisualLoraPicker:
                         model_strength = float(item[1]) if len(item) >= 2 else 1.0
                         clip_strength = float(item[2]) if len(item) >= 3 else 0.0
                         stack.append((path, model_strength, clip_strength))
-            return (stack, self._blank_image_tensor())
+            return VisualLoraPicker._pick_result(stack, self._blank_image_tensor())
 
         lora_path, found = self._derive_lora_path(image)
         if not found:
@@ -176,7 +182,7 @@ class VisualLoraPicker:
                     stack.append((path, model_strength, clip_strength))
 
         stack.append((lora_path, float(strength_model), float(strength_model)))
-        return (stack, image_tensor)
+        return VisualLoraPicker._pick_result(stack, image_tensor)
 
 
 @server.PromptServer.instance.routes.get("/fbnodes/lora-browser/root")
