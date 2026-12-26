@@ -58,6 +58,10 @@ test("browser none selection uses the same value as the LoRA dropdown", async ()
     };
     await context.openBrowser(node);
     assert.equal(browser[3].showUpTile, true);
+    assert.equal(browser[3].formatFileName("example.v2.SAFETENSORS"), "example.v2");
+    assert.equal(browser[3].formatFileName("example.safetensors.png"), "example.safetensors.png");
+    assert.equal(browser[3].thumbnailRatio, "2 / 3");
+    assert.deepEqual({ ...browser[3].thumbnailWidths }, { grid: 180, icon: 110 });
     browser[3].onSelectNone();
     assert.equal(node.widget.value, "(none)");
     await context.openBrowser(node);
@@ -102,4 +106,44 @@ test("workflow execution reloads the matching LoRA picture", async () => {
     await Promise.resolve();
     await Promise.resolve();
     assert.equal(loaded.at(-1), "/loras/second.png");
+});
+
+test("portrait picker preserves saved size, LoRA path and strength", () => {
+    let initialize;
+    const context = vm.createContext({
+        app: { registerExtension() {} },
+        mountCard: () => ({ root: { addEventListener() {} } }),
+        chainCallback(target, key, callback) { target[key] = callback; },
+        suppressCorePreview() {},
+        findWidget: (node, name) => node.widgets.find(widget => widget.name === name),
+        stripAnnotation: value => value,
+        basenameOf: value => value.split("/").pop(),
+        queueMicrotask(callback) { initialize = callback; },
+        el: () => ({ style: {}, append(...children) { this.children = children; }, addEventListener() {} }),
+        CAPTION_HEIGHT: 24,
+    });
+    vm.runInContext(source + "\nopenFolder = showLora = () => {};", context);
+    for (const saved of [true, false]) {
+        const widgets_values = ["/loras/example.v2.safetensors", 0.65];
+        const node = {
+            widgets: ["image", "strength_model"].map((name, i) => ({ name, value: widgets_values[i] })),
+            size: [330, 510], setSize(size) { this.size = Array.from(size); },
+        };
+        context.setupNode(node);
+        if (saved) node.onConfigure({ widgets_values });
+        initialize();
+        assert.deepEqual(node.size, saved ? [330, 510] : [240, 480]);
+        node._fb.picture = { src: "example.v2.png" };
+        const caption = context.captionPanel(node);
+        caption.sync();
+        assert.equal(caption.element.textContent, "example.v2");
+        assert.equal(caption.element.title, widgets_values[0]);
+        const panel = context.picturePanel(node);
+        panel.sync();
+        const [image] = panel.element.children;
+        assert.equal(image.style.objectFit, "cover");
+        assert.equal(image.style.objectPosition, "center");
+        assert.deepEqual(node.widgets.map(widget => widget.value), widgets_values);
+    }
+    assert.equal(vm.runInContext('displayName("example.safetensors (2)")', context), "example (2)");
 });

@@ -139,7 +139,7 @@ register(`data:text/javascript,${encodeURIComponent(`
 const { createFileBrowserModal } = await import("../js/file_browser.js");
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
-async function open({ multi = true, view = "grid", listing, saveDestination, navKind, onSelectNone, onSelectBlank, selectedSpecial, showUpTile, current = "", initialPath = "/files" } = {}) {
+async function open({ formatFileName, thumbnailRatio, thumbnailWidths, multi = true, view = "grid", listing, saveDestination, navKind, onSelectNone, onSelectBlank, selectedSpecial, showUpTile, current = "", initialPath = "/files" } = {}) {
     const window = globalThis.window = new Element();
     const document = globalThis.document = new Element();
     document.parent = window;
@@ -157,7 +157,7 @@ async function open({ multi = true, view = "grid", listing, saveDestination, nav
     harness.listing = listing ?? defaultListing;
     const picked = [];
     createFileBrowserModal(current, (...args) => picked.push(args), "input", {
-        initialPath, custom: null, multiSelect: multi,
+        initialPath, custom: null, multiSelect: multi, formatFileName, thumbnailRatio, thumbnailWidths,
         navKind, onSelectNone, onSelectBlank, selectedSpecial, showUpTile,
         onMultiSelect: (items) => picked.push(items),
         saveDestination,
@@ -586,4 +586,37 @@ test("save mode cannot be combined with multi-select or omit its callback", () =
     assert.throws(() => createFileBrowserModal("", () => {}, "input", {
         saveDestination: {},
     }), /requires onSelect/);
+});
+
+test("portrait tiles are opt-in per browser instance and never change list rows", async () => {
+    const options = { thumbnailWidths: { grid: 180, icon: 110 }, thumbnailRatio: "2 / 3" };
+    for (const view of ["grid", "icon", "list"]) {
+        for (const portrait of [true, false]) {
+            const ui = await open({ view, navKind: "lora", ...(portrait ? options : {}) });
+            const thumb = ui.files()[0].querySelector(".thumb");
+            if (portrait && view !== "list") {
+                assert.equal(thumb.style.aspectRatio, "2 / 3");
+                assert.equal(thumb.querySelector("img").style.objectFit, "cover");
+                assert.ok(ui.items.style.gridTemplateColumns.includes(options.thumbnailWidths[view] + "px"));
+            } else {
+                assert.ok(!thumb.style.aspectRatio);
+                if (view !== "list") assert.ok(!thumb.querySelector("img").style.objectFit);
+                assert.ok(!ui.items.style.gridTemplateColumns);
+            }
+            await ui.close();
+        }
+    }
+});
+
+test("custom picker labels preserve full paths and leave other browsers unchanged", async () => {
+    const name = "example.v2.safetensors";
+    const listing = path => ({ ...defaultListing(path), files: [{ name, path: path + "/" + name }] });
+    for (const view of ["grid", "icon", "list"]) {
+        for (const formatFileName of [value => value.replace(/\.safetensors$/i, ""), undefined]) {
+            const ui = await open({ view, listing, formatFileName });
+            const label = ui.items.querySelectorAll(".name").find(item => item.title === "/files/" + name);
+            assert.equal(label.textContent, formatFileName ? "example.v2" : name);
+            await ui.close();
+        }
+    }
 });

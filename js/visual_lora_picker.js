@@ -21,10 +21,14 @@ import { sourceLabel } from "./common/load_plus.js";
 
 const NODE_NAME = "VisualLoraPicker";
 const NONE = "(none)";
-const MIN_WIDTH = 260;
+const MIN_WIDTH = 240;
+const DEFAULT_HEIGHT = 480;
+const PORTRAIT_RATIO = "2 / 3";
 const STAGE_MIN_HEIGHT = 220;
 const PICTURE_EXTENSIONS = ["png", "jpg", "jpeg", "webp"];
 
+// Keep the duplicate suffix added by sourceLabel for matching filenames.
+const displayName = (name) => name.replace(/\.(?:safetensors|ckpt|pt|bin|pth)(?=(?: \(\d+\))?$)/i, "");
 const dirOf = (path) => String(path || "").replace(/\\/g, "/").replace(/\/+$/, "").replace(/\/[^/]*$/, "");
 const current = (node) => stripAnnotation(findWidget(node, "image")?.value) || "";
 
@@ -111,6 +115,9 @@ async function openBrowser(node) {
         selectedAbsPath: selectedValue,
         onSelectNone: () => pick(node, NONE),
         showUpTile: true,
+        formatFileName: name => name.replace(/\.safetensors$/i, ""),
+        thumbnailRatio: PORTRAIT_RATIO,
+        thumbnailWidths: { grid: 180, icon: 110 },
         navKind: "lora",
         allowedTypes: ["other"],
         filterTypeOptions: ["all", "other"],
@@ -151,7 +158,8 @@ function loraControl(node) {
             if (key !== shown) {
                 shown = key;
                 select.replaceChildren(...values.map((item) => {
-                    const option = el("option", "", sourceLabel(item, values));
+                    const option = el("option", "", displayName(sourceLabel(item, values)));
+                    option.title = item;
                     option.value = item;
                     return option;
                 }));
@@ -168,6 +176,15 @@ function picturePanel(node) {
     const empty = el("div", "fbui-stage-empty");
     const img = el("img");
     img.draggable = false;
+    // Fit a centered portrait inside the resizable stage. Only crop the preview.
+    stage.style.containerType = "size";
+    Object.assign(img.style, {
+        width: `min(100%, 100cqh * ${PORTRAIT_RATIO})`,
+        height: `min(100%, 100cqw / (${PORTRAIT_RATIO}))`,
+        margin: "auto",
+        objectFit: "cover",
+        objectPosition: "center",
+    });
     stage.append(img, empty);
     stage.style.cursor = "pointer";
     stage.title = "Click to browse for a LoRA";
@@ -184,20 +201,16 @@ function picturePanel(node) {
     };
 }
 
-// The footnote: which LoRA, and the size of its picture.
+// Keep the full file path available on hover.
 function captionPanel(node) {
-    const fb = node._fb;
     const caption = el("div", "fbui-caption");
     return {
         element: caption,
         sync() {
             const value = current(node);
-            if (!value || value === NONE) {
-                caption.textContent = "—";
-                return;
-            }
-            caption.textContent = fb.picture ? `${basenameOf(value)} · ${fb.picture.naturalWidth} × ${fb.picture.naturalHeight}` : basenameOf(value);
-            caption.title = value;
+            const path = value && value !== NONE ? value : "";
+            caption.textContent = path ? displayName(basenameOf(path)) : "—";
+            caption.title = path;
         },
     };
 }
@@ -257,7 +270,9 @@ function setupNode(node) {
         restore();
     });
     queueMicrotask(() => {
-        if (!fb.configured) restore();
+        if (fb.configured) return;
+        node.setSize([MIN_WIDTH, DEFAULT_HEIGHT]);
+        restore();
     });
 }
 

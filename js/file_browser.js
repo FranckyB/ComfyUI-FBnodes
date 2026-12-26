@@ -28,6 +28,9 @@
  *                                      by default the pack's own; null: no Custom button
  *     canDelete                        false: no "Delete file…" (a file that is more than
  *                                      one file on disk)
+ *     thumbnailWidths                 optional minimum card widths in pixels by view
+ *     formatFileName                 optional file label formatter for cards and rows
+ *     thumbnailRatio                  optional CSS aspect ratio for grid and tile previews
  *     showUpTile                       show a Back tile in thumbnail views
  *     onSelectNone, onSelectBlank      show special entries invoking these callbacks
  *     selectedSpecial                  "none" | "blank": highlight a special entry
@@ -831,6 +834,10 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
     }
 
     // ---- building the items
+    function itemLabel({ kind, entry }) {
+        return kind === "file" && options.formatFileName ? options.formatFileName(entry.name) : entry.name;
+    }
+
     function makeCard(item) {
         const { kind, entry } = item;
         const card = el("div", "fbnodes-browser-card");
@@ -843,8 +850,14 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         } else if (kind !== "blank") {
             thumb.append(iconFor(kind === "none" ? "none" : kind === "up" ? "up" : "folder"));
         }
-        const name = el("div", "name", kind === "up" ? (options.showUpTile ? "Back" : "Up") : entry.name);
+        const name = el("div", "name", kind === "up" ? (options.showUpTile ? "Back" : "Up") : itemLabel(item));
         name.title = entry.path || "";
+        if (options.thumbnailRatio) {
+            // Size all tiles alike, including folders and navigation cards.
+            Object.assign(thumb.style, { width: "100%", height: "auto", aspectRatio: options.thumbnailRatio });
+            const image = thumb.querySelector("img");
+            if (image) Object.assign(image.style, { position: "absolute", inset: "0", objectFit: "cover", objectPosition: "center" });
+        }
         card.append(thumb, name);
         return card;
     }
@@ -860,7 +873,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         } else if (kind !== "blank") {
             thumb.append(iconFor(kind === "none" ? "none" : kind === "up" ? "up" : "folder"));
         }
-        const name = el("span", "name", kind === "up" ? ".." : entry.name);
+        const name = el("span", "name", kind === "up" ? ".." : itemLabel(item));
         name.title = entry.path || "";
         const isFile = kind === "file";
         row.append(
@@ -913,6 +926,10 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         stopAudio();
         const list = state.view === "list";
         items.className = `fbnodes-browser-items ${state.view}`;
+        if (options.thumbnailWidths) {
+            const width = options.thumbnailWidths[state.view];
+            items.style.gridTemplateColumns = width ? `repeat(auto-fill, minmax(${width}px, 1fr))` : "";
+        }
         items.replaceChildren();
         if (list) items.append(makeHeader());
         state.items = [];
