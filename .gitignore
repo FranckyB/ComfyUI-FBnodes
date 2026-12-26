@@ -33,4 +33,5 @@ ComfyUI-FBnodes.code-workspace
 Thumbs.db
 
 # User data
-user/
+user
+test
