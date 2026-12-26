@@ -58,6 +58,7 @@ test("browser none selection uses the same value as the LoRA dropdown", async ()
     };
     await context.openBrowser(node);
     assert.equal(browser[3].showUpTile, true);
+    assert.equal(browser[3].videoPreviews, true);
     assert.equal(browser[3].formatFileName("example.v2.SAFETENSORS"), "example.v2");
     assert.equal(browser[3].formatFileName("example.safetensors.png"), "example.safetensors.png");
     assert.equal(browser[3].thumbnailRatio, "2 / 3");
@@ -74,7 +75,10 @@ test("workflow execution reloads the matching LoRA picture", async () => {
     const loaded = [];
     const context = vm.createContext({
         app: { registerExtension() {} },
-        api: { apiURL: (path) => path },
+        api: { async fetchApi(url) {
+            loaded.push(new URL(url, "http://test").searchParams.get("path"));
+            return { ok: true, json: async () => ({ preview: "/loras/second.png" }) };
+        } },
         mountCard: () => ({ root: { addEventListener() {} }, refresh() {} }),
         chainCallback: (object, name, callback) => { callbacks.push({ object, name, callback }); },
         suppressCorePreview() {},
@@ -83,12 +87,6 @@ test("workflow execution reloads the matching LoRA picture", async () => {
         mediaFileUrl: (path) => path,
         queueMicrotask() {},
         CAPTION_HEIGHT: 24,
-        Image: class {
-            set src(value) {
-                loaded.push(value);
-                queueMicrotask(() => this.onload?.());
-            }
-        },
         URLSearchParams,
     });
     vm.runInContext(source, context);
@@ -103,9 +101,9 @@ test("workflow execution reloads the matching LoRA picture", async () => {
     widget.value = "/loras/second.safetensors";
     const executed = callbacks.find((item) => item.object === node && item.name === "onExecuted");
     executed.callback();
-    await Promise.resolve();
-    await Promise.resolve();
-    assert.equal(loaded.at(-1), "/loras/second.png");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(loaded.at(-1), "/loras/second.safetensors");
+    assert.equal(node._fb.picture, "/loras/second.png");
 });
 
 test("portrait picker preserves saved size, LoRA path and strength", () => {
@@ -117,6 +115,13 @@ test("portrait picker preserves saved size, LoRA path and strength", () => {
         suppressCorePreview() {},
         findWidget: (node, name) => node.widgets.find(widget => widget.name === name),
         stripAnnotation: value => value,
+        mediaFileUrl: path => path,
+        isVideoFile: path => path.endsWith(".webm"),
+        previewFrameUrl: path => "frame:" + path,
+        playOnHover(stage, path, style) {
+            stage.hover = { path, style };
+            return () => { stage.hover = null; };
+        },
         basenameOf: value => value.split("/").pop(),
         queueMicrotask(callback) { initialize = callback; },
         el: () => ({ style: {}, append(...children) { this.children = children; }, addEventListener() {} }),
@@ -133,7 +138,7 @@ test("portrait picker preserves saved size, LoRA path and strength", () => {
         if (saved) node.onConfigure({ widgets_values });
         initialize();
         assert.deepEqual(node.size, saved ? [330, 510] : [240, 480]);
-        node._fb.picture = { src: "example.v2.png" };
+        node._fb.picture = "example.v2.png";
         const caption = context.captionPanel(node);
         caption.sync();
         assert.equal(caption.element.textContent, "example.v2");
@@ -143,6 +148,15 @@ test("portrait picker preserves saved size, LoRA path and strength", () => {
         const [image] = panel.element.children;
         assert.equal(image.style.objectFit, "cover");
         assert.equal(image.style.objectPosition, "center");
+        node._fb.picture = "example.v2.webm";
+        panel.sync();
+        assert.equal(image.src, "frame:example.v2.webm");
+        assert.equal(panel.element.hover.path, "example.v2.webm");
+        assert.equal(panel.element.hover.style.width, image.style.width);
+        node._fb.picture = "another.png";
+        panel.sync();
+        assert.equal(panel.element.hover, null);
+        assert.equal(image.src, "another.png");
         assert.deepEqual(node.widgets.map(widget => widget.value), widgets_values);
     }
     assert.equal(vm.runInContext('displayName("example.safetensors (2)")', context), "example (2)");

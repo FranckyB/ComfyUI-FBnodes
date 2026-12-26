@@ -1,17 +1,18 @@
 /**
- * Visual LoRA Picker+ (FBnodes): pick a LoRA by its picture.
+ * Visual LoRA Picker+ (FBnodes): pick a LoRA by its image or video preview.
  *
  * The face is one fbui card: the LoRAs of the folder last browsed, a
- * strength, and the picture saved beside the LoRA (same base name). The stock
+ * strength, and the preview saved beside the LoRA (same base name). The stock
  * widgets (image: the LoRA's absolute path, strength_model) stay hidden and
  * hold the saved values. ← / → step through the folder while the pointer is
  * over the node.
  */
 
+import { installPortraitResize } from "./common/portrait_resize.js";
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
-import { createFileBrowserModal } from "./file_browser.js";
-import { basenameOf, mediaFileUrl, stripAnnotation } from "./path_browser.js";
+import { createFileBrowserModal, playOnHover, previewFrameUrl } from "./file_browser.js";
+import { basenameOf, isVideoFile, mediaFileUrl, stripAnnotation } from "./path_browser.js";
 import { mountCard } from "./fbui/card.js";
 import { button, ICONS } from "./fbui/controls.js";
 import { chainCallback, el } from "./fbui/dom.js";
@@ -25,7 +26,6 @@ const MIN_WIDTH = 240;
 const DEFAULT_HEIGHT = 480;
 const PORTRAIT_RATIO = "2 / 3";
 const STAGE_MIN_HEIGHT = 220;
-const PICTURE_EXTENSIONS = ["png", "jpg", "jpeg", "webp"];
 
 // Keep the duplicate suffix added by sourceLabel for matching filenames.
 const displayName = (name) => name.replace(/\.(?:safetensors|ckpt|pt|bin|pth)(?=(?: \(\d+\))?$)/i, "");
@@ -67,19 +67,13 @@ async function openFolder(node, folder) {
     node._fb.card.refresh();
 }
 
-// The picture beside a LoRA: the first of name.png / .jpg / .jpeg / .webp found.
-function findPicture(path) {
-    const base = path.replace(/\.[^./\\]+$/, "");
-    return new Promise((resolve) => {
-        const tryNext = (index) => {
-            if (index >= PICTURE_EXTENSIONS.length) return resolve(null);
-            const probe = new Image();
-            probe.onload = () => resolve(probe);
-            probe.onerror = () => tryNext(index + 1);
-            probe.src = mediaFileUrl(`${base}.${PICTURE_EXTENSIONS[index]}`);
-        };
-        tryNext(0);
-    });
+async function findPreview(path) {
+    try {
+        const response = await api.fetchApi(`/fbnodes/lora-browser/preview?${new URLSearchParams({ path })}`);
+        return response.ok ? (await response.json()).preview : null;
+    } catch {
+        return null;
+    }
 }
 
 async function showLora(node, path) {
@@ -88,7 +82,7 @@ async function showLora(node, path) {
     fb.picture = null;
     fb.card.refresh();
     if (!path || path === NONE) return;
-    const picture = await findPicture(path);
+    const picture = await findPreview(path);
     if (request !== fb.request) return;
     fb.picture = picture;
     fb.card.refresh();
@@ -119,6 +113,7 @@ async function openBrowser(node) {
         thumbnailRatio: PORTRAIT_RATIO,
         thumbnailWidths: { grid: 180, icon: 110 },
         navKind: "lora",
+        videoPreviews: true,
         allowedTypes: ["other"],
         filterTypeOptions: ["all", "other"],
         defaultFilter: "other",
@@ -173,18 +168,21 @@ function loraControl(node) {
 function picturePanel(node) {
     const fb = node._fb;
     const stage = el("div", "fbui-stage");
+    fb.stage = stage;
     const empty = el("div", "fbui-stage-empty");
     const img = el("img");
     img.draggable = false;
     // Fit a centered portrait inside the resizable stage. Only crop the preview.
     stage.style.containerType = "size";
-    Object.assign(img.style, {
+    const portrait = {
         width: `min(100%, 100cqh * ${PORTRAIT_RATIO})`,
         height: `min(100%, 100cqw / (${PORTRAIT_RATIO}))`,
         margin: "auto",
         objectFit: "cover",
         objectPosition: "center",
-    });
+    };
+    Object.assign(img.style, portrait);
+    let shown;
     stage.append(img, empty);
     stage.style.cursor = "pointer";
     stage.title = "Click to browse for a LoRA";
@@ -192,11 +190,29 @@ function picturePanel(node) {
     return {
         element: stage,
         sync() {
-            const has = Boolean(fb.picture);
-            img.hidden = !has;
-            if (has && img.src !== fb.picture.src) img.src = fb.picture.src;
+            const path = fb.picture;
             const value = current(node);
-            empty.textContent = has ? "" : value && value !== NONE ? "No picture beside this LoRA" : "Click to pick a LoRA";
+            empty.textContent = value && value !== NONE ? "No preview beside this LoRA" : "Click to pick a LoRA";
+            if (shown === path) return;
+            empty.hidden = Boolean(path);
+            shown = path;
+            fb.stopPreview?.();
+            fb.stopPreview = null;
+            img.hidden = !path;
+            if (!path) {
+                img.removeAttribute("src");
+                return;
+            }
+            img.onerror = () => {
+                img.hidden = true;
+                empty.hidden = false;
+            };
+            if (isVideoFile(path)) {
+                img.src = previewFrameUrl(path, 720);
+                fb.stopPreview = playOnHover(stage, path, portrait);
+            } else {
+                img.src = mediaFileUrl(path);
+            }
         },
     };
 }
@@ -257,7 +273,11 @@ function setupNode(node) {
     card.addEventListener("pointerleave", () => { if (hovered === node) hovered = null; });
     chainCallback(node, "onMouseEnter", () => { hovered = node; });
     chainCallback(node, "onMouseLeave", () => { if (hovered === node) hovered = null; });
-    chainCallback(node, "onRemoved", () => { if (hovered === node) hovered = null; });
+    chainCallback(node, "onRemoved", () => {
+        if (hovered === node) hovered = null;
+        fb.request++;
+        fb.stopPreview?.();
+    });
     chainCallback(node, "onExecuted", () => showExecutedPicture(node));
 
     const restore = () => {
@@ -280,6 +300,7 @@ app.registerExtension({
     name: "FBnodes.VisualLoraPicker",
     setup() {
         installArrowKeys();
+        installPortraitResize(app, NODE_NAME, MIN_WIDTH, STAGE_MIN_HEIGHT);
     },
     beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== NODE_NAME) return;

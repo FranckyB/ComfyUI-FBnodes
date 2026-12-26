@@ -161,6 +161,24 @@ def _probe_media_meta(file_path: str, ext: str) -> dict:
     return meta
 
 
+def _lora_preview(path, names=None):
+    """Use the listing's name set to avoid per-model disk probes in large folders."""
+    base = os.path.splitext(path)[0]
+    for ext in (".png", ".jpg", ".jpeg", ".webp", ".mp4", ".webm", ".mov", ".avi"):
+        candidate = base + ext
+        if (candidate in names if names is not None else os.path.isfile(candidate)):
+            return candidate
+    return None
+
+
+@server.PromptServer.instance.routes.get("/fbnodes/lora-browser/preview")
+async def lora_preview(request):
+    path = request.query.get("path", "")
+    if os.path.splitext(path)[1].lower() not in LORA_EXTENSIONS:
+        return server.web.json_response({"preview": None})
+    return server.web.json_response({"preview": _lora_preview(path)})
+
+
 @server.PromptServer.instance.routes.get("/fbnodes/path-browser/list")
 async def path_browser_list(request):
     """Read-only browser for directories and media files under any path."""
@@ -192,6 +210,7 @@ async def path_browser_list(request):
                 {"ok": False, "error": "Access denied"}, status=403
             )
 
+        preview_names = set() if kind == "lora" and request.query.get("previews") == "1" else None
         for entry in entries:
             name = entry.name
             if name.startswith(".") or name in hidden_names:
@@ -201,6 +220,8 @@ async def path_browser_list(request):
                     dirs.append({"name": name, "path": _safe_abspath(entry.path)})
                 elif entry.is_file(follow_symlinks=False):
                     ext = os.path.splitext(name)[1].lower()
+                    if preview_names is not None and ext in IMAGE_EXTS | VIDEO_EXTS:
+                        preview_names.add(entry.path)
                     if ext in allowed_exts:
                         size = None
                         modified = None
@@ -232,6 +253,10 @@ async def path_browser_list(request):
                         )
             except OSError:
                 continue
+
+        if preview_names is not None:
+            for file in files:
+                file["preview"] = _lora_preview(file["path"], preview_names)
 
         dirs.sort(key=lambda x: x["name"].lower())
         files.sort(key=lambda x: x["name"].lower())

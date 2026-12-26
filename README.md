@@ -150,9 +150,10 @@ Model loaders built for large libraries.
 
 <p align="center"><img src="docs/images/nodes/visual_lora_picker.png" alt="Visual LoRA Picker+" width="340"></p>
 
-Pick LoRAs by their preview image instead of scrolling through filenames.
+Pick LoRAs by their image or video previews instead of scrolling through boring filenames.
 
-- Opens your LoRA folder as thumbnails, using the images saved beside each LoRA (`webp`, `jpg`, `png`)
+- Save a matching preview beside the LoRA, such as `model.webm` or `model.jpg` beside `model.safetensors`.
+- Images (PNG, JPG, JPEG, WebP) take priority over videos (MP4, WebM, MOV, AVI).
 - Select the **(none)** thumbnail to clear the LoRA
 - Use the **Back** thumbnail to go to the parent folder
 - **Previous / Next**: ‹ › beside LoRA, or ← / → with the pointer over the node

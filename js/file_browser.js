@@ -28,6 +28,7 @@
  *                                      by default the pack's own; null: no Custom button
  *     canDelete                        false: no "Delete file…" (a file that is more than
  *                                      one file on disk)
+ *     videoPreviews                    request matching image or video sidecars
  *     thumbnailWidths                 optional minimum card widths in pixels by view
  *     formatFileName                 optional file label formatter for cards and rows
  *     thumbnailRatio                  optional CSS aspect ratio for grid and tile previews
@@ -149,8 +150,9 @@ function rootPaths(roots) {
     return { input: byId("input", 0), output: byId("output", 1) };
 }
 
-async function fetchListing(path, kind) {
+async function fetchListing(path, kind, videoPreviews) {
     const params = new URLSearchParams();
+    if (videoPreviews) params.set("previews", "1");
     if (path) params.set("path", path);
     if (kind) params.set("kind", kind);
     const response = await api.fetchApi(`${BROWSER_ROUTES.list}?${params}`);
@@ -219,10 +221,15 @@ function showVideoThumb(holder, path, { refresh = false } = {}) {
     img.src = api.apiURL(`${BROWSER_ROUTES.videoFrame}?${new URLSearchParams({ filename: path, position: "0" })}`);
 }
 
+export function previewFrameUrl(path, size) {
+    const params = new URLSearchParams({ filename: path, position: "0", size });
+    return api.apiURL(`${BROWSER_ROUTES.videoFrame}?${params}`);
+}
+
 // Resting on a video plays it in its tile, muted and looping (as AusBoss's
 // media picker does); one the browser cannot play keeps its still.
 const HOVER_PLAY_DELAY = 150;
-function playOnHover(thumb, path) {
+export function playOnHover(thumb, path, style) {
     let timer = 0;
     let player = null;
     const stop = () => {
@@ -233,15 +240,24 @@ function playOnHover(thumb, path) {
         player.remove();
         player = null;
     };
-    thumb.addEventListener("pointerenter", () => {
+    const start = () => {
+        stop();
         timer = setTimeout(() => {
             player = Object.assign(el("video", "hover-play"), { muted: true, loop: true, autoplay: true, playsInline: true });
+            if (style) Object.assign(player.style, style);
             player.addEventListener("error", stop);
             player.src = mediaFileUrl(path);
             thumb.append(player);
         }, HOVER_PLAY_DELAY);
-    });
+    };
+    thumb.addEventListener("pointerenter", start);
     thumb.addEventListener("pointerleave", stop);
+    if (thumb.isConnected && thumb.matches(":hover")) start();
+    return () => {
+        stop();
+        thumb.removeEventListener("pointerenter", start);
+        thumb.removeEventListener("pointerleave", stop);
+    };
 }
 
 function clearThumbCache() {
@@ -610,6 +626,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         onClose: () => {
             stopPainting();
             stopAudio();
+            stopPreviews();
             document.removeEventListener("keydown", onKey, true);
             for (const type of sideButtonEvents) window.removeEventListener(type, onSideButton, true);
             releaseHistory();
@@ -843,7 +860,12 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         const card = el("div", "fbnodes-browser-card");
         const thumb = el("div", "thumb");
         if (kind === "file") {
-            fillThumb(thumb, entry);
+            if (options.videoPreviews && entry.preview && fileType(entry.preview) === "video") {
+                showImage(thumb, previewFrameUrl(entry.preview, 360));
+                item.disposePreview = playOnHover(thumb, entry.preview, { objectFit: "cover" });
+            } else {
+                fillThumb(thumb, entry);
+            }
             const time = (entry.type === "video" || entry.type === "audio") && formatDuration(entry.duration);
             if (time) thumb.append(el("span", "chip-time", time));
             if (entry.type === "video") playOnHover(thumb, entry.path);
@@ -921,6 +943,10 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         return (result || byName) * state.sort.dir;
     }
 
+    function stopPreviews() {
+        for (const item of state.items) item.disposePreview?.();
+    }
+
     function render() {
         stopPainting();
         stopAudio();
@@ -932,6 +958,7 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         }
         items.replaceChildren();
         if (list) items.append(makeHeader());
+        stopPreviews();
         state.items = [];
         const add = (item) => {
             item.element = list ? makeRow(item) : makeCard(item);
@@ -1022,17 +1049,18 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         if (destinationButton) destinationButton.disabled = true;
         stopPainting();
         state.anchor = null;
+        stopPreviews();
         state.items = [];
         const request = ++state.request;
         items.className = `fbnodes-browser-items ${state.view}`;
         items.replaceChildren(el("div", "fbnodes-browser-empty", "Loading…"));
         try {
-            let data = await fetchListing(state.dir, state.kind);
+            let data = await fetchListing(state.dir, state.kind, options.videoPreviews);
             if (data.mode === "roots") {
                 state.roots = rootPaths(data.roots);
                 state.dir = (sourceFolder === "output" && state.roots.output) || state.roots.input || state.roots.output;
                 if (!state.dir) throw new Error("No folders available");
-                data = await fetchListing(state.dir, state.kind);
+                data = await fetchListing(state.dir, state.kind, options.videoPreviews);
             }
             if (request !== state.request) return;
             state.dir = data.current_path || state.dir;

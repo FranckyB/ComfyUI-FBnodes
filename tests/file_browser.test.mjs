@@ -44,6 +44,8 @@ class Element {
         this.children = [];
         this.append(...children);
     }
+    removeAttribute(key) { delete this[key]; }
+    load() {}
     remove() {
         if (this.parent) this.parent.children = this.parent.children.filter((child) => child !== this);
         this.parent = null;
@@ -112,11 +114,11 @@ const harness = globalThis.browserHarness = {
 };
 const defaultListing = harness.listing;
 const mocks = {
-    "./path_browser.js": `export const BROWSER_ROUTES = { list: "/list" };
+    "./path_browser.js": `export const BROWSER_ROUTES = { list: "/list", videoFrame: "/frame" };
         export const getCustomPresetPath = () => "";
         export const setCustomPresetPath = () => {};
         export const mediaFileUrl = (path) => path;`,
-    "../../scripts/api.js": `export const api = { fetchApi: async (url) => ({
+    "../../scripts/api.js": `export const api = { apiURL: path => path, fetchApi: async (url) => ({
         ok: true, json: async () => globalThis.browserHarness.listing(new URL(url, "http://test").searchParams.get("path"))
     }) };`,
     "./fbui/comfy.js": `export const toast = (message) => { globalThis.browserHarness.notification = message; };`,
@@ -139,7 +141,7 @@ register(`data:text/javascript,${encodeURIComponent(`
 const { createFileBrowserModal } = await import("../js/file_browser.js");
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
-async function open({ formatFileName, thumbnailRatio, thumbnailWidths, multi = true, view = "grid", listing, saveDestination, navKind, onSelectNone, onSelectBlank, selectedSpecial, showUpTile, current = "", initialPath = "/files" } = {}) {
+async function open({ videoPreviews, formatFileName, thumbnailRatio, thumbnailWidths, multi = true, view = "grid", listing, saveDestination, navKind, onSelectNone, onSelectBlank, selectedSpecial, showUpTile, current = "", initialPath = "/files" } = {}) {
     const window = globalThis.window = new Element();
     const document = globalThis.document = new Element();
     document.parent = window;
@@ -157,7 +159,7 @@ async function open({ formatFileName, thumbnailRatio, thumbnailWidths, multi = t
     harness.listing = listing ?? defaultListing;
     const picked = [];
     createFileBrowserModal(current, (...args) => picked.push(args), "input", {
-        initialPath, custom: null, multiSelect: multi, formatFileName, thumbnailRatio, thumbnailWidths,
+        initialPath, custom: null, multiSelect: multi, videoPreviews, formatFileName, thumbnailRatio, thumbnailWidths,
         navKind, onSelectNone, onSelectBlank, selectedSpecial, showUpTile,
         onMultiSelect: (items) => picked.push(items),
         saveDestination,
@@ -619,4 +621,27 @@ test("custom picker labels preserve full paths and leave other browsers unchange
             await ui.close();
         }
     }
+});
+
+test("LoRA video tiles play on hover and retain the portrait still on leave", async () => {
+    const listing = path => ({ ...defaultListing(path), files: [
+        { name: "a.pt", path: "/files/a.pt", preview: "/files/a.webm" },
+    ] });
+    const ui = await open({ listing, navKind: "lora", videoPreviews: true, thumbnailRatio: "2 / 3" });
+    const thumb = ui.files()[0].querySelector(".thumb");
+    const poster = thumb.querySelector("img");
+    assert.equal(new URL(poster.src, "http://test").searchParams.get("filename"), "/files/a.webm");
+    thumb.emit("pointerenter");
+    assert.equal(thumb.querySelector("video"), null);
+    await new Promise(resolve => setTimeout(resolve, 180));
+    const video = thumb.querySelector("video");
+    assert.equal(video.src, "/files/a.webm");
+    assert.ok(video.muted && video.loop && video.autoplay && video.playsInline);
+    assert.equal(video.style.objectFit, "cover");
+    thumb.emit("pointerleave");
+    assert.equal(thumb.querySelector("video"), null);
+    assert.equal(thumb.querySelector("img"), poster);
+    thumb.emit("pointerenter");
+    await ui.close();
+    assert.equal(thumb.listeners.get("pointerenter").length, 0);
 });

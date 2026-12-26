@@ -38,7 +38,7 @@ class VisualLoraPicker:
                     "STRING",
                     {
                         "default": "",
-                        "tooltip": "Selected LoRA file path. A matching thumbnail image with the same base name is shown when available.",
+                        "tooltip": "Selected LoRA file path. A matching image or video with the same base name is shown when available.",
                     },
                 ),
                 "strength_model": (
@@ -62,9 +62,9 @@ class VisualLoraPicker:
     FUNCTION = "pick_lora"
     DESCRIPTION = (
         "Pick a LoRA from the loras folder. "
-        "If a thumbnail image with the same base name exists it is shown; otherwise a placeholder is used. "
+        "Shows a matching image or video. Hover to play video previews. "
         "Appends the LoRA to an incoming LORA_STACK or returns a new stack, "
-        "plus the preview image as an IMAGE output."
+        "plus the matching still image as an IMAGE output (blank for video-only previews)."
     )
 
     @classmethod
