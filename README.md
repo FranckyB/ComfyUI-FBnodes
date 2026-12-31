@@ -228,6 +228,9 @@ Choose between up to 10 named inputs. Only the selected branch runs, so the othe
 - Name the inputs with a comma or semicolon separated list
 - Choose how many inputs to show (1-10)
 
+### Free Memory
+Put it on any connection between heavy stages, such as sampling and upscaling. It unloads models, collects garbage and clears unused device memory before passing the value through unchanged. Cached runs skip cleanup.
+
 ### If Any
 True when something is connected and has a value: useful to check whether an image, latent, text or anything else is present. Empty, missing or `0` gives false.
 
