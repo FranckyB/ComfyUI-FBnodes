@@ -342,15 +342,15 @@ function playPreview(video, id) {
         video.pause();
         return;
     }
-    applyVideoSound(video, !wantsSound(id));
+    applyVideoSound(video, playbackPaused || !wantsSound(id));
     const attempt = video.play?.();
     if (!attempt?.then) return;
     attempt.then(() => {
-        applyVideoSound(video, !wantsSound(id));
+        applyVideoSound(video, playbackPaused || !wantsSound(id));
     }).catch(() => {
-        if (!wantsSound(id)) return;
+        if (playbackPaused || !wantsSound(id)) return;
         applyVideoSound(video, true);
-        video.play?.()?.then(() => applyVideoSound(video, !wantsSound(id)))?.catch(() => {});
+        video.play?.()?.then(() => applyVideoSound(video, playbackPaused || !wantsSound(id)))?.catch(() => {});
     });
 }
 
@@ -378,11 +378,6 @@ function waitForPreview(kind, refreshVideo = false) {
     }
 }
 
-// A finished run left nothing to show or play here, so it has no pause or refresh state.
-function previewIdle(box) {
-    return !executionActive && !box.pictureReady && !box.audioReady;
-}
-
 function markPreviewReady(id, kind, revision = null) {
     const box = previewBox(id);
     if (!box) return;
@@ -408,8 +403,9 @@ function paintTransport() {
             box.wrap.classList.remove("paused", "waiting", "waiting-audio", "sound", "audio-only");
             continue;
         }
-        box.wrap.classList.toggle("paused", playbackPaused && !previewIdle(box));
-        box.wrap.classList.toggle("waiting", !playbackPaused && Boolean(box.waitingFor) && !previewIdle(box));
+        // Freeze the final frame without covering it with the live pause indicator.
+        box.wrap.classList.toggle("paused", executionActive && playbackPaused);
+        box.wrap.classList.toggle("waiting", !playbackPaused && Boolean(box.waitingFor) && executionActive);
         box.wrap.classList.toggle("waiting-audio", !playbackPaused && box.waitingFor === "audio" && Boolean(box.pictureReady) && !box.wrap.classList.contains("audio-only"));
         const silenced = !audible || !wantsSound(id);
         if (audible) applyVideoSound(box.video, silenced);
@@ -515,7 +511,7 @@ function ensurePreviewBox(node) {
     ensurePreviewStyles();
     const wrap = document.createElement("div");
     wrap.className = "fb-latent-preview";
-    if (playbackPaused) wrap.classList.add("paused");
+    if (executionActive && playbackPaused) wrap.classList.add("paused");
     const canvasEl = document.createElement("canvas");
     const video = document.createElement("video");
     video.loop = false;
@@ -549,6 +545,7 @@ function ensurePreviewBox(node) {
     mute.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
+        if (!executionActive || wrap.inert) return;
         audibleId = widget._fb.previewId || String(node.id);
         setPreviewMuted(!previewMuted);
         applyVideoSound(widget._fb.video, previewMuted);
@@ -561,7 +558,7 @@ function ensurePreviewBox(node) {
     wrap.addEventListener("click", (event) => {
         if (event.target.closest(".fb-latent-mute, .fb-latent-ear")) return;
         if (wrap.classList.contains("still") || (wrap.classList.contains("audio-only") && !playbackPaused)) return;
-        if (widget?._fb && previewIdle(widget._fb)) return;
+        if (!executionActive || wrap.inert) return;
         event.stopPropagation();
         setPlaybackPaused(!playbackPaused, true);
     });
@@ -657,7 +654,7 @@ function showPreviewClip(id, url, picture = true) {
         canvas.style.display = "none";
         video.style.display = "block";
     }
-    const keepSound = () => applyVideoSound(video, !wantsSound(id));
+    const keepSound = () => applyVideoSound(video, playbackPaused || !wantsSound(id));
     video.onplay = () => {
         keepSound();
         if (playbackPaused) video.pause();
@@ -680,6 +677,7 @@ function showPreviewClip(id, url, picture = true) {
             reveal();
         }
         const play = () => {
+            if (video.dataset.src !== url) return;
             video.dataset.holding = "";
             playPreview(video, id);
         };
@@ -774,14 +772,22 @@ function showPreviewPlaceholder(id, aspectRatio = null) {
     paintTransport();
 }
 
-function clearLatentPreview(id) {
+function clearLatentPreview(id, finished = false) {
     const node = getNodeById(id);
     const widget = node?.widgets?.find((w) => w.name === "pmlatentpreview");
     const box = widget?._fb;
     if (!box) return;
     const canvasEl = box.canvas;
     const { video, audio } = previewChannels();
-    if (video) parkFrame(widget);
+    // Only copy a visible clip. JPEG previews already have their last frame on the canvas.
+    if (finished) {
+        box.wrap.inert = true;
+        box.waitingFor = box.waitingSince = null;
+        box.wrap.classList.remove("paused", "waiting", "waiting-audio", "sound");
+        if (box.wrap.classList.contains("still")) return;
+        if (box.wrap.classList.contains("audio-only")) box.wrap.style.display = "none";
+        else if (box.video.style.display !== "none" && box.video.videoWidth > 0) parkFrame(widget);
+    } else if (video) parkFrame(widget);
     box.video.pause();
     box.video.muted = true;
     box.video.onloadedmetadata = null;
@@ -789,13 +795,16 @@ function clearLatentPreview(id) {
     box.video.ondurationchange = null;
     box.video.onplay = null;
     box.video.removeAttribute("src");
-    box.video.src = "";
     box.video.load();
     box.video.dataset.src = "";
     box.video.style.display = "none";
     box.audioReady = false;
     box.wrap.classList.remove("still", "sound", "audio-only");
     placeMute(box, false);
+    if (finished) {
+        canvasEl.style.display = "block";
+        return;
+    }
     if (!video && audio) {
         box.wrap.classList.add("audio-only", "sound");
         showAudioFrame(node, widget);
@@ -888,6 +897,7 @@ function resetLatentPreviews() {
     samplingId = null;
     for (const id of latentPreviewNodes) {
         const box = previewBox(id);
+        if (box) box.wrap.inert = false;
         if (box?.wrap.classList.contains("still")) continue;
         box?.wrap.classList.remove("still", "sound", "audio-only");
         if (box) {
@@ -909,6 +919,11 @@ function resetLatentPreviews() {
         }
     }
     paintTransport();
+    releasePreviewFrames();
+    postPreviewSettings();
+}
+
+function releasePreviewFrames() {
     for (const id of Object.keys(animateIntervals)) {
         clearInterval(animateIntervals[id]);
         delete animateIntervals[id];
@@ -918,7 +933,6 @@ function resetLatentPreviews() {
         for (const frame of frames) frame?.close?.();
     }
     previewImagesDict = {};
-    postPreviewSettings();
 }
 
 /**
@@ -1223,28 +1237,25 @@ app.registerExtension({
         api.addEventListener('execution_start', resetLatentPreviews);
         window.addEventListener("fbnodes-pause-latent-preview", () => setPlaybackPaused(true));
         const stopPlayback = () => {
+            if (!executionActive) return;
             executionActive = false;
-            executingId = null;
-            stopStillAnimations();
-            setPlaybackPaused(true);
+            executingId = samplingId = null;
+            playbackPaused = true;
+            releasePreviewFrames();
+            for (const id of latentPreviewNodes) {
+                clearLatentPreview(id, true);
+                const node = getNodeById(id);
+                if (node) delete node.progress;
+            }
+            postPreviewSettings();
         };
+        api.addEventListener("execution_success", stopPlayback);
         api.addEventListener("execution_error", stopPlayback);
         api.addEventListener("execution_interrupted", stopPlayback);
 
-        // Pause once the sampler hands off, and when the run itself ends.
+        // A sampler handoff is a temporary pause. Completion retires the players.
         api.addEventListener('executing', ({ detail }) => {
-            if (detail === null) {
-                executionActive = false;
-                executingId = null;
-                samplingId = null;
-                stopStillAnimations();
-                setPlaybackPaused(true);
-                for (const id of latentPreviewNodes) {
-                    const node = getNodeById(id);
-                    if (node) delete node.progress;
-                }
-                return;
-            }
+            if (detail === null) return stopPlayback();
             executionActive = true;
             executingId = String(detail);
             if (latentPreviewNodes.has(executingId)) {
@@ -1263,7 +1274,7 @@ app.registerExtension({
         
         // Handler for latent preview init events (shared by PM and VHS-compatible sources)
         function handleLatentPreviewInit(detail) {
-            if (detail.id == null) {
+            if (!executionActive || detail.id == null) {
                 return;
             }
             
@@ -1298,7 +1309,7 @@ app.registerExtension({
         api.addEventListener('PM_latentpreview', ({ detail }) => handleLatentPreviewInit(detail));
 
         api.addEventListener('PM_latentpreview_clip', ({ detail }) => {
-            if (!detail?.id || isVHSLatentPreviewActive()) return;
+            if (!executionActive || !detail?.id || isVHSLatentPreviewActive()) return;
             if (!detail.url && detail.picture !== false && !detail.placeholder) return;
             // The full Video Review file is a different clip. It stays off this widget.
             if (String(detail.url || "").includes("fb_latent_review")) return;
@@ -1328,6 +1339,7 @@ app.registerExtension({
             e.stopImmediatePropagation();
             e.stopPropagation();
             
+            const frames = previewImagesDict;
             const dv = new DataView(await e.detail.slice(0, 24).arrayBuffer());
             const index = dv.getUint32(4);
             const idlen = dv.getUint8(8);
@@ -1336,7 +1348,7 @@ app.registerExtension({
             const revision = ++previewRevision;
             const bitmap = await window.createImageBitmap(e.detail.slice(24));
             frameRevisions.set(bitmap, revision);
-            const slot = previewImagesDict[id];
+            const slot = frames === previewImagesDict && frames[id];
             if (slot) {
                 slot[index]?.close?.();
                 slot[index] = bitmap;

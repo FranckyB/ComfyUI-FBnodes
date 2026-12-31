@@ -90,6 +90,22 @@ class LatentPreviewTests(unittest.TestCase):
         register()
         self.assertIs(self.supported_models.Krea2.latent_format, registered)
 
+    def test_minimax_image_uses_still_previews_with_the_h3_decoder(self):
+        class MiniMaxH3Video:
+            pass
+
+        image = type('MiniMaxH3Image', (), {'latent_format': MiniMaxH3Video})
+        self.supported_models.MiniMaxH3Image = image
+        self.env['_register_image_preview_formats']()
+        registered = image.latent_format
+        self.assertTrue(issubclass(registered, MiniMaxH3Video))
+        self.assertEqual(self.env['_FORMAT_TO_INJECTION'][registered.__name__], 'minimax')
+        self.assertFalse(self.env['preview_is_video'](registered.__name__))
+        for name in ('MiniMaxH3Video', 'MiniMaxH3AV'):
+            self.assertTrue(self.env['preview_is_video'](name))
+        self.env['_register_image_preview_formats']()
+        self.assertIs(image.latent_format, registered)
+
     def test_older_comfy_without_krea2(self):
         self.env['_register_image_preview_formats']()
 
@@ -196,7 +212,7 @@ class LatentPreviewTests(unittest.TestCase):
         self.env['_ensure_preview_vae'].assert_not_called()
 
     def test_image_steps_decode_entire_batch_without_resolution_or_rate_limits(self):
-        for name in ('Krea2PreviewFormat', 'MOSSImagePreviewFormat', 'SDXL'):
+        for name in ('Krea2PreviewFormat', 'MOSSImagePreviewFormat', 'MiniMaxH3ImagePreviewFormat', 'SDXL'):
             for rgb, paused in ((False, False), (False, True), (True, False), (True, True)):
                 with self.subTest(name=name, rgb=rgb, paused=paused):
                     owner = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
@@ -234,7 +250,7 @@ class LatentPreviewTests(unittest.TestCase):
     def test_disabling_images_does_not_disable_video_or_enable_image_audio(self):
         self.env['_note_prompt'] = Mock()
         self.env['torch'] = SimpleNamespace(no_grad=nullcontext)
-        for model in ('Krea2PreviewFormat', 'MOSSImagePreviewFormat', 'SDXL'):
+        for model in ('Krea2PreviewFormat', 'MOSSImagePreviewFormat', 'MiniMaxH3ImagePreviewFormat', 'SDXL'):
             owner = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
             owner.model_name = model
             owner._apply_live = Mock(return_value=True)
@@ -301,6 +317,26 @@ class LatentPreviewTests(unittest.TestCase):
         owner.decode_latent_to_preview_image('JPEG', latent)
         owner.decode_latent_to_preview_image('JPEG', latent)
         self.assertEqual(events, ["placeholder", "decode", "decode"])
+
+    def test_audio_family_reaches_only_the_sampling_client_once_per_av_preview(self):
+        for model, family in (("MiniMaxH3AV", "minimax"), ("LTXAV", "ltx"), ("Wan21", None)):
+            owner = self.env["WrappedPreviewer"].__new__(self.env["WrappedPreviewer"])
+            owner.server = SimpleNamespace(client_id="client", send_sync=Mock())
+            owner.model_name = model
+            owner._queued = {"preview_video": False, "preview_audio": True}
+            owner.max_seconds, owner.max_res = 5, 512
+            owner._audio_vae_name = ""
+            owner.announce_initial_latent(object())
+            owner.server.send_sync.assert_not_called()
+            owner.announce_initial_latent(SimpleNamespace(is_nested=True, unbind=lambda: (object(), object())))
+            owner._audio_latent = object()
+            owner._apply_live()
+            owner._apply_live()
+            if family:
+                owner.server.send_sync.assert_called_once_with(
+                    "fbnodes_preview_audio_family", {"family": family}, "client")
+            else:
+                owner.server.send_sync.assert_not_called()
 
     def test_initial_latent_announces_video_ratio_without_decoding(self):
         owner = self.previewer

@@ -111,7 +111,7 @@ def frame_picks(count, seconds, model_name, requested):
 TAESD_INJECTIONS = {
     'minimax': {
         'label': 'MiniMax H3',
-        'formats': ['MiniMaxH3Video', 'MiniMaxH3AV'],
+        'formats': ['MiniMaxH3Video', 'MiniMaxH3AV', 'MiniMaxH3ImagePreviewFormat'],
         'default_file': 'taeh3',
         'kind': 'custom',
         'enable_key': 'FB_inject_minimax',
@@ -746,6 +746,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         """Pull the menu's latest values. Returns False when animated preview is off."""
         if getattr(self, "_client_revision", None) != _preview_client_revision:
             self._client_revision = _preview_client_revision
+            self._audio_family_sent = False
             self._jpeg_loop = False
             self._video_started = False
             self._video_idle = False
@@ -771,7 +772,21 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         self._paused = bool(self._opt("paused", False))
         self._muted = bool(self._opt("muted", False))
         enabled = self._opt("enabled", True)
-        return enabled is not False and enabled != 0
+        if enabled is False or enabled == 0:
+            return False
+        if getattr(self, "_audio_latent", None) is not None:
+            self._announce_audio_family()
+        return True
+
+    def _announce_audio_family(self):
+        # The toolbar checks its own live VAE selection, even when audio
+        # decoding is skipped. Only report samplers with an audio stream.
+        if getattr(self, "_audio_family_sent", False):
+            return
+        family = _FORMAT_TO_INJECTION.get(self.model_name)
+        if family in ("minimax", "ltx") and self.server and self.server.client_id:
+            self.server.send_sync("fbnodes_preview_audio_family", {"family": family}, self.server.client_id)
+            self._audio_family_sent = True
 
     def decode_latent_to_preview_image(self, preview_format, x0):
         """
@@ -891,6 +906,8 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         if not preview_is_video(self.model_name) or not self._apply_live():
             return
         streams = latent
+        if _nested_audio(streams) is not None:
+            self._announce_audio_family()
         if getattr(latent, "is_nested", False):
             latent = latent.unbind()[0]
         if self._show_video and not self._paused and noise is not None:
@@ -1148,7 +1165,8 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             # which handles MemBlock temporal state correctly. Use it for the whole
             # batch of frames instead of decoding one at a time.
             temporal_oom = not full and getattr(self, "_temporal_oom_res", None) == cap
-            if self.is_video_taesd and hasattr(self.taesd, 'decode_video') and not temporal_oom:
+            # H3 Image shares the video decoder, but batch items are independent stills.
+            if self.is_video_taesd and hasattr(self.taesd, 'decode_video') and not temporal_oom and self.model_name != 'MiniMaxH3ImagePreviewFormat':
                 frames = None
                 try:
                     # latent_frames is (N, C, H, W) - restack to (1, C, T, H, W)
@@ -1758,7 +1776,11 @@ def _register_image_preview_formats():
     """Give image models independent preview choices without changing shared latent formats."""
     import comfy.supported_models
 
-    for model_name, format_name in (('Krea2', 'Krea2PreviewFormat'), ('MOSSImage', 'MOSSImagePreviewFormat')):
+    for model_name, format_name in (
+        ('Krea2', 'Krea2PreviewFormat'),
+        ('MOSSImage', 'MOSSImagePreviewFormat'),
+        ('MiniMaxH3Image', 'MiniMaxH3ImagePreviewFormat'),
+    ):
         model_class = getattr(comfy.supported_models, model_name, None)
         if model_class is None:
             continue

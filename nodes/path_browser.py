@@ -74,6 +74,8 @@ def _exts_for_kind(kind: str) -> set:
         return AUDIO_EXTS | VIDEO_EXTS
     if kind == "all":
         return ALL_MEDIA_EXTS
+    if kind == "latent":
+        return {".latent"}
     if kind == "lora":
         return set(LORA_EXTENSIONS)
     # Default "media" = images + videos.
@@ -161,7 +163,7 @@ def _probe_media_meta(file_path: str, ext: str) -> dict:
     return meta
 
 
-def _lora_preview(path, names=None):
+def _matching_preview(path, names=None):
     """Use the listing's name set to avoid per-model disk probes in large folders."""
     base = os.path.splitext(path)[0]
     for ext in (".png", ".jpg", ".jpeg", ".webp", ".mp4", ".webm", ".mov", ".avi"):
@@ -176,7 +178,7 @@ async def lora_preview(request):
     path = request.query.get("path", "")
     if os.path.splitext(path)[1].lower() not in LORA_EXTENSIONS:
         return server.web.json_response({"preview": None})
-    return server.web.json_response({"preview": _lora_preview(path)})
+    return server.web.json_response({"preview": _matching_preview(path)})
 
 
 @server.PromptServer.instance.routes.get("/fbnodes/path-browser/list")
@@ -210,7 +212,7 @@ async def path_browser_list(request):
                 {"ok": False, "error": "Access denied"}, status=403
             )
 
-        preview_names = set() if kind == "lora" and request.query.get("previews") == "1" else None
+        preview_names = set() if kind in ("lora", "latent") and request.query.get("previews") == "1" else None
         for entry in entries:
             name = entry.name
             if name.startswith(".") or name in hidden_names:
@@ -256,7 +258,7 @@ async def path_browser_list(request):
 
         if preview_names is not None:
             for file in files:
-                file["preview"] = _lora_preview(file["path"], preview_names)
+                file["preview"] = _matching_preview(file["path"], preview_names)
 
         dirs.sort(key=lambda x: x["name"].lower())
         files.sort(key=lambda x: x["name"].lower())

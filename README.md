@@ -32,7 +32,7 @@ Watch your video take shape while it renders, with sound. Instead of a single st
 Turn it on in **Settings > FBnodes > Video Sampling > Animated Latent Preview**, and set ComfyUI's **Settings > Execution > Live preview method** to **TAESD** or **Auto**. The film strip shows a yellow warning until that's set.
 
 - **Starts right away**: a new video shows its starting noise; an upscale or refine pass shows the video it's improving, with its sound
-- **Hear it**: pick your model's audio VAE in the menu (and load it in your workflow) to hear the soundtrack take shape
+- **Audio previews** need the same audio VAE selected in the menu and loaded in the workflow. If a MiniMax or LTX run has an audio stream and Audio is on, a yellow **!** flags an empty audio VAE selection for that model. Select the VAE or turn Audio off to clear the warning.
 - **Click to pause**: pausing skips preview work, so your render runs a little faster. Mute keeps the picture and skips the sound
 - **True-color previews** for MiniMax, LTX, Krea2 and MOSS Image, downloaded automatically the first time you use them
 - **Light on your render**: if memory gets tight, the preview shrinks or skips an update; it never stops your render
@@ -101,7 +101,8 @@ Save video with its workflow, date-stamped filenames, and a player right on the 
 - **Encoding: custom**: H.264 (8-bit) or H.265 (10-bit), with your choice of chroma and quality (CRF)
 - **Save off**: just preview the result without filling your output folder
 - **Plays anywhere**: if the browser can't play your format, the node shows a playable copy, or a still with an "open in system player" button
-- **Save latent**: keep the latent beside the video to reuse it later without quality loss (Load Latent File, VACE Stitcher)
+- **Data** (off by default): turn it on and connect your latent, reference images and `manager_data` from [Prompt Manager V2](https://github.com/FranckyB/ComfyUI-Prompt-Manager). Save Video+ saves the images and recipe in the `.latent` file so your upscale workflow can automatically reuse the same images, prompts, LoRAs and RefMods
+- **Without a latent**: the recipe is saved beside the video as JSON, without images
 - **Filename tokens**: `%date%` (26-11-22), `%time%` (14-05-09), `%yy%` `%year%` `%month%` `%day%` `%hour%` `%minute%` `%second%`, `%width%` `%height%`, `%elapsed%` (seconds the run took). The (i) beside Filename lists them
 
 ### Save Image+
@@ -202,11 +203,21 @@ Generate smooth AI transitions between video clips, all in one node, using Wan 2
 Inspired by [__Bob__](https://civitai.com/user/__Bob__)'s [Wan VACE Clip Joiner workflow](https://civitai.com/models/2024299/wan-vace-clip-joiner-smooth-ai-video-transitions-for-wan-ltx-2-hunyuan-and-any-other-video-source) on CivitAI.
 
 
-### Load Latent File
-Load a `.latent` saved by Save Video+, including LTX audio/video latents, to pick up where you left off (Load LTX Latent File is now legacy).
+### Load Latent+
+
+Browse for a `.latent` file or paste its path. The single `latent` output carries the samples, recipe, saved video settings and reference images. No matching video is needed. Keep any separate recipe JSON beside the latent.
+
+### Get Latent Components+
+
+Connect `latent` from **Load Latent+** or **Get Video Components+**. For an upscale subgraph, bring just that one connection inside and unpack it there.
+
+- Send `latent` to the next sampling or upscaling stage. Connect `manager_data` to a blank Prompt Manager to restore the prompt, LoRAs and RefMods.
+- Use `width`, `height`, `frame_count`, `fps` and `duration` (seconds) for timing and size. MiniMax H3 uses the current tensor shape and native 24 FPS. Other formats use the saved video details when available. Unknown values are empty.
+- For MiniMax conditioning, connect `frame_count` to `length`. Use the upscaler’s target dimensions or unpack the upscaled MiniMax latent to obtain the new width and height.
+- Connect `image_1` to reveal `image_2`, and continue as needed. Each output returns the image saved in that numbered slot or `None` if absent. MiniMax accepts these on optional image inputs. The embedded count updates when you run the node.
 
 ### Get Video Components+
-Get what you need from a video: `images`, `audio`, `fps`, `width`, `height`, `frame_count`, `duration`, the file path and info. It only reads frames or audio when those outputs are connected, so checking a video's size or length is instant and light on memory. If a `.latent` was saved beside the video, it's loaded too.
+Get what you need from a video: `images`, `audio`, `fps`, `width`, `height`, `frame_count`, `duration`, the file path and info. It only reads frames or audio when those outputs are connected, so checking a video's size or length is instant and light on memory. Connect `latent` to load the matching latent. Connect `manager_data` to read the matching latent header, then JSON, then video metadata. With Prompt Manager installed, Recipe Extractor can also recover a saved Prompt Manager V2 recipe or infer settings from older workflows. Reading the recipe alone skips the latent tensors and video frames.
 
 ### Audio Mono to Stereo
 Turns mono audio into stereo. Handy for video models that output mono sound.
@@ -317,7 +328,6 @@ GPL-3.0
 - **Outpainting**: Pad in Load Image+, and Outpaint H3 Prepare / H3 Anchor Latent / Stitch for MiniMax H3 Image (Stitch also with Qwen Image 2.1)
 - **Merge LoRA+**: Combines the enabled entries from LoRA List+ into one LoRA, in memory or saved as `.safetensors`
 - **If/Else Switch+** (was Switch Any Bool); **Replace with …+** on the right-click menu of core Load / Save Image and Video nodes
-- **Legacy**: Load LTX Latent File (use Load Latent File), LTX Review Preview (use Save Video+)
 - **Fixes**: Get Video Components+ follows a trimmed video and re-runs when an output is linked
 - **Animated Latent Preview**: video samplers show the starting noise before the first step (refine/upscale passes with partial denoise show their input latent and play its kept audio), instead of a black placeholder. The audio decode cache compares the unscaled latent with a float tolerance, so later stages reuse it across sigma shifts. Tiny VAEs pick playback frames on the GPU and copy them to the CPU as fp16; per-frame and Latent2RGB paths skip unplayed frames (~12% less preview time per step on MiniMax H3)
 

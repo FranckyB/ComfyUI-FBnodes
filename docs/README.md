@@ -54,6 +54,6 @@ FBnodes also adds two buttons to ComfyUI's top bar:
 - **Outpaint H3 Prepare**, **Outpaint H3 Anchor Latent**, and **Outpaint Stitch**, starting from a padded Load Image+. Stitch also works with Qwen Image 2.1
 - **Merge LoRA+** folds the enabled rows of LoRA List+ into one LoRA. You can try it in memory, or save a `.safetensors`
 - **Get Video Components+** extracts components and metadata from a video, including a `video_info` output
-- Load LTX Latent File and LTX Review Preview are old nodes kept so existing workflows don't break. Prefer Load Latent File and Save Video+
+- Load LTX Latent File and LTX Review Preview are old nodes kept so existing workflows don't break. Prefer Load Latent+ and Save Video+
 
 **Prompt Batcher** accepts one prompt per line and then sends each as a batch.

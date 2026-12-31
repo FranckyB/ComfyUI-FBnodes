@@ -13,7 +13,6 @@ import av
 import json
 import math
 import torch
-import safetensors.torch
 import folder_paths
 import comfy.utils
 from fractions import Fraction
@@ -149,7 +148,7 @@ def _flatten_latent_tensors(latent, prefix=""):
     """
     tensors = {}
     for key, value in latent.items():
-        if not isinstance(key, str):
+        if key == "fbnodes" or not isinstance(key, str):
             continue
         full_key = f"{prefix}{key}"
         if torch.is_tensor(value):
@@ -167,7 +166,115 @@ def _flatten_latent_tensors(latent, prefix=""):
     return tensors
 
 
-def _latent_to_file_tensors(latent):
+# Keep existing workflow sockets in object_info. Additional image links are
+# passed as **references by Comfy and validated by indexed RETURN_TYPES.
+SCHEMA_REFERENCES = tuple(f"image_{i}" for i in range(1, 11))
+REFERENCE_PREFIX = "fbnodes.reference."
+
+
+class ReferenceOutputTypes(tuple):
+    def __getitem__(self, index):
+        if isinstance(index, int) and index >= len(self):
+            return "IMAGE"
+        return super().__getitem__(index)
+
+
+def _is_reference(name):
+    return isinstance(name, str) and re.fullmatch(r"image_[1-9][0-9]*", name) is not None
+
+
+def _reference_results(images, requested=(), image_slots=""):
+    # Missing slots return None. Never allocate according to a numeric suffix from an untrusted file.
+    # Only explicit workflow links can extend the positional output range.
+    count = max(len(SCHEMA_REFERENCES), len(images), *(int(name[6:]) for name in requested))
+    order = dict.fromkeys(name for name in image_slots.split(",") if _is_reference(name))
+    for i in range(1, count + 1):
+        order.setdefault(f"image_{i}")
+    return tuple(images.get(name) for name in order)
+
+
+def _linked_references(prompt, unique_id, offset):
+    if prompt is None or unique_id is None:
+        return None
+    return {
+        f"image_{link[1] - offset}"
+        for node in prompt.values() if isinstance(node, dict)
+        for link in node.get("inputs", {}).values()
+        if isinstance(link, list) and len(link) == 2 and str(link[0]) == str(unique_id)
+        and isinstance(link[1], int) and link[1] > offset
+    }
+
+
+def _reference_tensors(inputs):
+    """Keep the original resolution and precision of each independent still."""
+    tensors = {}
+    for name, image in inputs.items():
+        if not _is_reference(name) or image is None:
+            continue
+        if not torch.is_tensor(image) or image.ndim != 4 or image.shape[0] != 1:
+            raise ValueError(f"{name} needs one reference image. Split batches across image inputs.")
+        tensors[REFERENCE_PREFIX + name] = image.detach().cpu()
+    return tensors
+
+
+def _video_details(width, height, frame_count, fps):
+    fps = float(fps)
+    if not math.isfinite(fps) or fps <= 0:
+        return None
+    return {"width": int(width), "height": int(height), "frame_count": int(frame_count),
+            "fps": fps, "duration": frame_count / fps}
+
+
+def _latent_video_details(metadata, samples):
+    """Keep saved clip settings distinct from MiniMax's native conditioning grid."""
+    details = {}
+    try:
+        clip = json.loads(metadata.get("fbnodes.video_info", "null"))
+        if isinstance(clip, dict) and all(type(clip.get(k)) is int and clip[k] > 0
+                                          for k in ("width", "height", "frame_count")):
+            recorded = _video_details(clip["width"], clip["height"], clip["frame_count"], clip["fps"])
+            if recorded:
+                details["video"] = recorded
+    except (KeyError, ValueError, TypeError, OverflowError):
+        pass  # Optional metadata must never block loading the tensors.
+
+    video = samples.get("samples")
+    if _is_comfy_nested_tensor(video) and video.tensors:
+        video = video.tensors[0]
+    if (metadata.get("latent_format", "MiniMaxH3") == "MiniMaxH3"
+            and torch.is_tensor(video) and video.ndim == 5 and video.shape[1] == 24):
+        # Invert MiniMax H3 video_latent_t: 2 + 5k steps encode 5 + 17k frames.
+        steps, h, w = video.shape[-3:]
+        if steps >= 2 and (steps - 2) % 5 == 0:
+            native = _video_details(w * 16, h * 16, 5 + (steps - 2) // 5 * 17, 24)
+            if native != details.get("video"):
+                details["minimax"] = native
+    return details
+
+
+def _read_latent_file(path, load_samples=True, references=None):
+    """Read only requested fields. Reference images never enter the sampler."""
+    from safetensors import safe_open
+
+    with safe_open(path, framework="pt", device="cpu") as handle:
+        keys = set(handle.keys())
+        samples = None
+        if load_samples:
+            samples = _latent_from_file_tensors({
+                key: handle.get_tensor(key) for key in keys if not key.startswith(REFERENCE_PREFIX)
+            })
+        images = {}
+        for key in keys:
+            if key.startswith(REFERENCE_PREFIX):
+                name = key[len(REFERENCE_PREFIX):]
+                if _is_reference(name) and (references is None or name in references):
+                    images[name] = handle.get_tensor(key)
+        metadata = handle.metadata() or {}
+        details = _latent_video_details(metadata, samples) if load_samples else {}
+    return samples, images, metadata.get("latent_format"), details
+
+
+def _latent_to_file_tensors(latent, references=None):
     """
     Convert a LATENT-style dict to a safetensors-compatible tensor dict.
 
@@ -187,34 +294,35 @@ def _latent_to_file_tensors(latent):
             f"(top-level entries: {keys_desc or 'none'})"
         )
 
-    # Pick a single primary tensor. Core's LoadLatent reads 'latent_tensor', and
-    # our _latent_from_file_tensors accepts either, so we store the big buffer ONCE
-    # under 'samples' and do NOT also duplicate it under 'latent_tensor' (two copies
-    # would double file size, and aliasing the same buffer trips safetensors'
-    # shared-memory error). We normalise to a contiguous 'samples' entry.
+    # Store the first sample once under the key used by core LoadLatent.
     primary_key = None
-    for candidate in ("samples", "latent_tensor"):
+    for candidate in ("samples", "latent_tensor", "samples.0"):
         if candidate in tensor_payload:
             primary_key = candidate
             break
     if primary_key is None:
-        preferred = ("latents", "latent", "video_latent", "video", "z", "samples.0")
+        preferred = ("latents", "latent", "video_latent", "video", "z")
         primary_key = next((k for k in preferred if k in tensor_payload), next(iter(tensor_payload)))
         _log(f"LATENT input missing 'samples'; using '{primary_key}' as primary latent tensor")
 
-    # Drop every entry that shares storage with the primary (e.g. unwrapped
-    # NestedTensor views samples.0/samples.1 of one buffer) to avoid the
-    # safetensors shared-memory error, then normalise to a single canonical key.
-    # We use 'latent_tensor' because core ComfyUI LoadLatent reads exactly that,
-    # and our own _latent_from_file_tensors accepts it too - one copy on disk.
-    primary = tensor_payload[primary_key].contiguous()
-    for k in list(tensor_payload.keys()):
-        t = tensor_payload[k]
-        if torch.is_tensor(t) and t.data_ptr() == primary.data_ptr():
-            del tensor_payload[k]
-
+    primary = tensor_payload.pop(primary_key).contiguous()
     tensor_payload["latent_tensor"] = primary
-    tensor_payload.pop("samples", None)
+
+    if references:
+        tensor_payload.update(_reference_tensors(references))
+
+    # Expanded masks and sliced audio can be strided. Even contiguous views
+    # can share storage, which safetensors rejects for overlapping ranges.
+    seen = {(primary.device, primary.untyped_storage().data_ptr())}
+    for key, tensor in tensor_payload.items():
+        if key == "latent_tensor":
+            continue
+        packed = tensor.contiguous()
+        storage = (packed.device, packed.untyped_storage().data_ptr())
+        if storage in seen:
+            packed = packed.clone()
+        seen.add(storage)
+        tensor_payload[key] = packed
 
     if "latent_format_version_0" not in tensor_payload:
         tensor_payload["latent_format_version_0"] = torch.tensor([])
@@ -269,6 +377,16 @@ def _latent_from_file_tensors(latent_data):
         raise KeyError("Latent file missing both 'samples' and 'latent_tensor'")
 
     reserved_keys = {"latent_tensor", "latent_format_version_0"}
+    # MiniMax supplies one mask per stream. Preserve mask dtype and scale.
+    masks = {key: value for key, value in latent_data.items()
+             if isinstance(key, str) and key.startswith("noise_mask.")
+             and key.removeprefix("noise_mask.").isdigit() and torch.is_tensor(value)}
+    if masks and "noise_mask" not in latent_data and getattr(out["samples"], "is_nested", False):
+        keys = [f"noise_mask.{i}" for i in range(len(out["samples"].tensors))]
+        if set(keys) == set(masks):
+            out["noise_mask"] = NestedTensor([masks[key] for key in keys])
+            reserved_keys.update(keys)
+
     for key, value in latent_data.items():
         if key in reserved_keys:
             continue
@@ -417,6 +535,46 @@ def _detect_nvidia_encoder(codec: str) -> tuple[str, bool]:
     return (cpu_name, False)
 
 
+def _recipe_json(manager_data):
+    """Drop live Comfy objects from recipes supplied by model loaders."""
+    runtime = {"MODEL", "MODEL_A", "MODEL_B", "CLIP", "VAE", "LATENT", "IMAGE",
+               "MASK", "EXTRA_1", "EXTRA_2", "POSITIVE", "NEGATIVE"}
+
+    def clean(value):
+        if isinstance(value, dict):
+            return {k: clean(v) for k, v in value.items() if k not in runtime}
+        if isinstance(value, (list, tuple)):
+            return [clean(item) for item in value]
+        return value
+
+    if not isinstance(manager_data, dict):
+        raise ValueError("Expected a Prompt Manager recipe.")
+    return json.dumps(clean(manager_data), ensure_ascii=False, allow_nan=False, indent=2)
+
+
+def _sidecar_recipe(file_path):
+    with open(os.path.splitext(file_path)[0] + ".json", encoding="utf-8") as stream:
+        recipe = json.load(stream)
+    return recipe if isinstance(recipe, dict) else None
+
+
+def _latent_recipe(file_path):
+    from safetensors import safe_open
+    with safe_open(file_path, framework="pt", device="cpu") as handle:
+        metadata = handle.metadata() or {}
+    try:
+        if metadata.get("manager_data_sidecar") == "json":
+            return _sidecar_recipe(file_path)
+        elif metadata.get("manager_data"):
+            recipe = json.loads(metadata["manager_data"])
+        else:
+            return None
+    except (OSError, TypeError, ValueError):
+        _log("Ignoring invalid manager_data in latent metadata.")
+        return None
+    return recipe if isinstance(recipe, dict) else None
+
+
 class SaveVideoPlus:
     """
     Save video with H.264 or H.265 codec and quality control.
@@ -456,8 +614,8 @@ class SaveVideoPlus:
                     "tooltip": "Save to output folder.\nOff = preview only (saves to temp with fast encoding)."
                 }),
                 "save_latent": ("BOOLEAN", {
-                    "default": True,
-                    "tooltip": "Save latent alongside the video.\nOff = don't save the connected latent."
+                    "default": False,
+                    "tooltip": "Save the connected latent and manager data. Turn Data off to save only the video."
                 }),
                 "browser_compat": ("BOOLEAN", {
                     "default": True,
@@ -470,7 +628,7 @@ class SaveVideoPlus:
             },
             "optional": {
                 "latent": ("LATENT", {"tooltip": "Optional latent to save alongside the video (same filename with .latent extension)."}),
-                "metadata": ("STRING", {"forceInput": True, "tooltip": "Optional metadata JSON string to embed in the video (e.g. from VACE Stitcher)."}),
+                "manager_data": ("MANAGER_DATA", {"tooltip": "Connect Prompt Manager to save the recipe with the video. Skipped for previews."}),
                 "exec_start": ("STRING", {
                     "default": "",
                     "tooltip": "Unix timestamp stamped by the UI when Execute is pressed. Enables %elapsed% in filename_prefix (workflow generation seconds, excluding save/encode)."
@@ -479,6 +637,13 @@ class SaveVideoPlus:
                     "default": False,
                     "tooltip": "On: encode with codec, chroma and crf above.\nOff (auto): save with ComfyUI's own encoder, using the incoming video's settings (Create Video's bit depth, color space, chroma and codec). Not set there: h264, yuv420, CRF 16."
                 }),
+                # Hidden compatibility slot for saved widget values and API workflows.
+                "recipe_format": (["Embed in latent", "Separate JSON"], {
+                    "default": "Embed in latent",
+                    "tooltip": "Ignored. Manager data is embedded whenever a latent is saved."
+                }),
+                **{name: ("IMAGE", {"tooltip": "One reference image to embed when saving a latent with Data enabled."})
+                   for name in SCHEMA_REFERENCES},
             },
             "hidden": {
                 "prompt": "PROMPT",
@@ -491,7 +656,7 @@ class SaveVideoPlus:
     FUNCTION = "save_video"
     OUTPUT_NODE = True
     CATEGORY = "FBnodes/Video"
-    DESCRIPTION = "Saves video with H.264 or H.265 codec and quality control. Includes audio and workflow metadata."
+    DESCRIPTION = "Saves video with H.264 or H.265 codec and quality control. Includes audio and workflow metadata. Data embeds the recipe in the latent, or writes JSON when no latent is connected."
 
     @staticmethod
     def _patch_embedded_workflow_saved_path(metadata_dict, new_path):
@@ -549,10 +714,15 @@ class SaveVideoPlus:
 
         return patched
 
-    def save_video(self, video, filename_prefix, codec, chroma, crf, save, save_latent, browser_compat=True, auto_play=True, latent=None, metadata=None, prompt=None, extra_pnginfo=None, exec_start="", custom_encoding=False):
+    def save_video(self, video, filename_prefix, codec, chroma, crf, save, save_latent, browser_compat=True, auto_play=True, latent=None, manager_data=None, prompt=None, extra_pnginfo=None, exec_start="", custom_encoding=False, recipe_format="Embed in latent", **references):
         # Nothing came in (e.g. Video Review with review off).
         if video is None:
             return {"ui": {}, "result": ("",)}
+
+        # Keep the original widget key so saved workflows retain their setting.
+        save_data = save and save_latent
+        recipe_json = _recipe_json(manager_data) if save_data and manager_data is not None else None
+        write_latent = save_data and latent is not None
 
         width, height = video.get_dimensions()
         filename_prefix = expand_name_tokens(filename_prefix, width, height, exec_start)
@@ -616,25 +786,22 @@ class SaveVideoPlus:
             )
 
             # Build filename - add counter only if file already exists
-            file = f"{filename}.{ext}"
-            file_path_test = os.path.join(full_output_folder, file)
-            if os.path.exists(file_path_test):
-                # File exists, find next available counter
-                pattern = re.compile(rf"^{re.escape(filename)}_?(\d+)\.{ext}$")
-                existing_counters = []
-                if os.path.isdir(full_output_folder):
-                    for f in os.listdir(full_output_folder):
-                        match = pattern.match(f)
-                        if match:
-                            existing_counters.append(int(match.group(1)))
-                # Start from 1 if no counters found, otherwise next available
-                next_counter = max(existing_counters, default=0) + 1
-                file = f"{filename}_{next_counter:05}.{ext}"
+            def occupied(stem):
+                # A lone sidecar may be the only remaining copy of an earlier run.
+                return any(os.path.lexists(os.path.join(full_output_folder, stem + suffix))
+                           for suffix in (f".{ext}", ".latent", ".json"))
 
+            stem = filename
+            if occupied(stem):
+                pattern = re.compile(rf"^{re.escape(filename)}_?(\d+)\.(?:{re.escape(ext)}|latent|json)$")
+                counters = (int(m.group(1)) for f in os.listdir(full_output_folder) if (m := pattern.match(f)))
+                number = max(counters, default=0) + 1
+                stem = f"{filename}_{number:05}"
+            file = f"{stem}.{ext}"
             file_path = os.path.join(full_output_folder, file)
 
             # Save latent if connected and enabled (only when saving to output)
-            if save_latent and latent is not None:
+            if write_latent:
                 latent_file = os.path.splitext(file_path)[0] + '.latent'
                 # Prepare latent metadata
                 prompt_info = json.dumps(prompt) if prompt else ""
@@ -642,8 +809,13 @@ class SaveVideoPlus:
                 if extra_pnginfo:
                     for x in extra_pnginfo:
                         latent_metadata[x] = json.dumps(extra_pnginfo[x])
+                if recipe_json is not None:
+                    latent_metadata["manager_data"] = recipe_json
+                details = _video_details(images.shape[2], images.shape[1], images.shape[0], frame_rate)
+                if details:
+                    latent_metadata["fbnodes.video_info"] = json.dumps(details)
                 # Save the latent
-                latent_output = _latent_to_file_tensors(latent)
+                latent_output = _latent_to_file_tensors(latent, references)
 
                 # Record which latent format this was, so a loader elsewhere can
                 # tell what model family produced it. Stored as safetensors string
@@ -656,28 +828,19 @@ class SaveVideoPlus:
                     latent_metadata["latent_format"] = fmt_name
                     _log(f"Tagged latent with format '{fmt_name}'")
 
-                if os.path.exists(latent_file):
-                    os.remove(latent_file)
                 comfy.utils.save_torch_file(latent_output, latent_file, metadata=latent_metadata)
 
         # Build metadata dict for MP4 container
         metadata_dict = {}
         if not args.disable_metadata:
-            parsed = None
-            if metadata:
-                # A connected JSON object replaces the workflow metadata. An empty
-                # string, from a stitch that found no tags, keeps the normal workflow.
-                try:
-                    parsed = json.loads(metadata)
-                except (json.JSONDecodeError, TypeError):
-                    parsed = None
-            if isinstance(parsed, dict) and parsed:
-                metadata_dict.update(parsed)
-            else:
-                if extra_pnginfo is not None:
-                    metadata_dict.update(extra_pnginfo)
-                if prompt is not None:
-                    metadata_dict["prompt"] = prompt
+            if extra_pnginfo is not None:
+                metadata_dict.update(extra_pnginfo)
+            if prompt is not None:
+                metadata_dict["prompt"] = prompt
+            # The connected recipe identifies the right branch even when the
+            # workflow has multiple managers or the upstream node was cached.
+            if save and manager_data is not None:
+                metadata_dict["manager_data"] = json.loads(recipe_json or _recipe_json(manager_data))
 
         # QoL: the embedded workflow was captured at execution start, so the
         # SaveVideoPlus node's own "last saved" pointers reference the PREVIOUS
@@ -802,6 +965,10 @@ class SaveVideoPlus:
                     _encode_video_to_path(file_path, fallback_codec, False)
                 else:
                     raise
+
+        if recipe_json is not None and not write_latent:
+            with open(os.path.splitext(file_path)[0] + ".json", "x", encoding="utf-8") as stream:
+                stream.write(recipe_json)
 
         # Only H.264 is reliably browser-playable. Chrome/Edge cannot decode H.265
         # (even yuv420), so ALL h265 needs a browser-compatible preview or the
@@ -1051,55 +1218,91 @@ class SaveVideoPlus:
             }
 
 
-class LoadLatentFile:
-    """
-    Load a latent from a file path.
-    Companion to SaveVideoPlus for loading latents saved alongside videos.
-    """
+def _load_latent_bundle(path, video_path=None):
+    """Carry the recipe and stills through a single LATENT link, including subgraphs."""
+    samples, images, fmt, details = _read_latent_file(path)
+    recipe = _video_recipe(video_path) if video_path else _latent_recipe(path)
+    samples["fbnodes"] = {"images": images, "manager_data": recipe,
+                          "video": details.get("video"), "format": fmt}
+    return samples
 
+
+class LoadLatentFile:
     @classmethod
     def INPUT_TYPES(cls):
-        return {
-            "required": {
-                "file_path": ("STRING", {
-                    "default": "",
-                    "tooltip": "Path to the .latent file to load (LTX audio/video latents included)."
-                })
-            }
-        }
+        return {"required": {"file_path": ("STRING", {"default": "", "tooltip": "Choose a .latent file."})}}
 
     RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
     FUNCTION = "load"
     CATEGORY = "FBnodes/Latent"
-    DESCRIPTION = "Load a latent from a file. Use with Save Video+ to reload saved latents."
+    DESCRIPTION = "Load a latent. Connect Get Latent Components+ to access its dimensions, timing, recipe and references."
 
     def load(self, file_path):
-        if not file_path or not os.path.exists(file_path):
-            raise FileNotFoundError(f"Latent file not found: {file_path}")
-
-        # Load the latent file
-        latent = safetensors.torch.load_file(file_path, device="cpu")
-
-        samples = _latent_from_file_tensors(latent)
-        return (samples,)
+        return (_load_latent_bundle(file_path),)
 
     @classmethod
     def IS_CHANGED(cls, file_path):
-        if not file_path or not os.path.exists(file_path):
+        if not file_path or not os.path.isfile(file_path):
             return ""
-        return os.path.getmtime(file_path)
+        sidecar = os.path.splitext(file_path)[0] + ".json"
+        return (os.stat(file_path).st_mtime_ns, os.stat(sidecar).st_mtime_ns if os.path.isfile(sidecar) else None)
 
     @classmethod
     def VALIDATE_INPUTS(cls, file_path):
-        if file_path and not os.path.exists(file_path):
+        if not file_path or not os.path.isfile(file_path):
             return f"Latent file not found: {file_path}"
         return True
 
 
+class GetLatentComponentsPlus:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {"latent": ("LATENT",)},
+            "optional": {"image_slots": ("STRING", {"default": ""})},
+            "hidden": {"prompt": "PROMPT", "unique_id": "UNIQUE_ID"},
+        }
+
+    MANAGER_OUTPUT_INDEX = 6
+    RETURN_TYPES = ReferenceOutputTypes(
+        ("LATENT", "INT", "INT", "INT", "FLOAT", "FLOAT", "MANAGER_DATA", "IMAGE")
+    )
+    RETURN_NAMES = ("latent", "width", "height", "frame_count", "fps", "duration", "manager_data", "image_1")
+    FUNCTION = "get_components"
+    OUTPUT_NODE = True
+    CATEGORY = "FBnodes/Latent"
+    DESCRIPTION = "Extract native MiniMax settings, saved video details, manager data and embedded images from a latent."
+
+    def get_components(self, latent, image_slots="", prompt=None, unique_id=None):
+        bundle = latent.get("fbnodes", {}) if latent is not None else {}
+        images = bundle.get("images", {})
+        # Recheck the current tensor: the MiniMax upscaler copies the latent
+        # dictionary but replaces its samples with a different resolution.
+        metadata = {"latent_format": bundle["format"]} if bundle.get("format") else {}
+        details = _latent_video_details(metadata, latent) if latent is not None else {}
+        if bundle.get("video"):
+            details["video"] = bundle["video"]
+            if details.get("minimax") == details["video"]:
+                details.pop("minimax")
+        info = details.get("minimax") or details.get("video") or {}
+        if latent is None:
+            info = {"width": 0, "height": 0, "frame_count": 0, "fps": 0.0, "duration": 0.0}
+        found = sorted(images, key=lambda name: (len(name), name))
+        requested = _linked_references(prompt, unique_id, self.MANAGER_OUTPUT_INDEX)
+        outputs = _reference_results(images, requested or (), image_slots)
+        return {
+            "ui": {"embedded_images": [len(found)], "reference_names": [found], "video_details": [details]},
+            "result": (latent, info.get("width"), info.get("height"), info.get("frame_count"),
+                       info.get("fps"), info.get("duration"), bundle.get("manager_data"), *outputs),
+        }
+
+
 class LoadLTXLatentFile(LoadLatentFile):
-    """Kept for older workflows: Load Latent File keeps the LTX audio/video
+    """Kept for older workflows: Load Latent+ keeps the LTX audio/video
     tensors too."""
 
+    OUTPUT_NODE = False
     DEPRECATED = True
 
 
@@ -1136,6 +1339,65 @@ class MonoToStereo:
         return ({"waveform": stereo_waveform, "sample_rate": sample_rate},)
 
 
+def _metadata_object(value):
+    # Some video encoders put JSON strings inside a JSON comment.
+    for _ in range(2):
+        if not isinstance(value, str):
+            break
+        try:
+            value = json.loads(value)
+        except ValueError:
+            return None
+    return value if isinstance(value, dict) else None
+
+
+def _recipe_from_tags(tags):
+    tags = {key.lower(): value for key, value in tags.items()}
+    comment = _metadata_object(tags.get("comment")) or {}
+
+    def field(key):
+        return _metadata_object(tags.get(key)) or _metadata_object(comment.get(key))
+
+    recipe = field("manager_data")
+    if recipe and isinstance(recipe.get("models"), dict):
+        return recipe
+
+    workflow, prompt = field("workflow"), field("prompt")
+    if not workflow and not prompt:
+        return None
+
+    # Prompt Manager is optional. Its extractor knows how to interpret both
+    # saved Prompt Manager snapshots and other ComfyUI workflow layouts.
+    from nodes import NODE_CLASS_MAPPINGS
+    extract = getattr(NODE_CLASS_MAPPINGS.get("RecipeExtractor"), "recipe_from_metadata", None)
+    return extract(prompt, workflow) if callable(extract) else None
+
+
+def _video_recipe(video_path):
+    """Prefer editable sidecars, then the video itself. Never decode frames."""
+    if not video_path:
+        return None
+    stem = os.path.splitext(video_path)[0]
+    for suffix, reader in ((".latent", _latent_recipe), (".json", _sidecar_recipe)):
+        path = stem + suffix
+        if not os.path.isfile(path):
+            continue
+        try:
+            recipe = reader(path)
+            if recipe and isinstance(recipe.get("models"), dict):
+                return recipe
+        except Exception as exc:
+            _log(f"Could not read {suffix} recipe: {exc}")
+    if os.path.isfile(video_path):
+        try:
+            with av.open(video_path) as container:
+                tags = dict(container.metadata)
+            return _recipe_from_tags(tags)
+        except Exception as exc:
+            _log(f"Could not recover the video recipe: {exc}")
+    return None
+
+
 class GetVideoComponentsPlus:
     """
     Efficient video inspection/extraction node.
@@ -1147,6 +1409,7 @@ class GetVideoComponentsPlus:
     IMAGE_OUTPUT_INDEX = 0
     AUDIO_OUTPUT_INDEX = 1
     LATENT_OUTPUT_INDEX = 4
+    MANAGER_OUTPUT_INDEX = 10
     IMAGE_CHUNK_SIZE = 128
 
     @classmethod
@@ -1156,7 +1419,7 @@ class GetVideoComponentsPlus:
                 "video": ("VIDEO", {"tooltip": "The video to extract components from."}),
             },
             "optional": {
-                "outputs_used": ("STRING", {"default": "", "tooltip": "The connected outputs (images, audio, latent), kept by the UI so linking one re-runs the node."}),
+                "outputs_used": ("STRING", {"default": "", "tooltip": "The connected outputs (images, audio, latent, manager_data), kept by the UI so linking one re-runs the node."}),
             },
             "hidden": {
                 "unique_id": "UNIQUE_ID",
@@ -1164,11 +1427,11 @@ class GetVideoComponentsPlus:
             },
         }
 
-    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "STRING", "LATENT", "INT", "INT", "INT", "FLOAT", "VHS_VIDEOINFO")
-    RETURN_NAMES = ("images", "audio", "fps", "filepath", "latent", "width", "height", "frame_count", "duration", "video_info")
+    RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT", "STRING", "LATENT", "INT", "INT", "INT", "FLOAT", "VHS_VIDEOINFO", "MANAGER_DATA")
+    RETURN_NAMES = ("images", "audio", "fps", "filepath", "latent", "width", "height", "frame_count", "duration", "video_info", "manager_data")
     FUNCTION = "get_components"
     CATEGORY = "FBnodes/Video"
-    DESCRIPTION = "Extract metadata and auto-decode images/audio only when those outputs are connected. video_info is the source file and the loaded clip."
+    DESCRIPTION = "Extract metadata and auto-decode images/audio only when those outputs are connected. manager_data checks the matching latent, JSON file and embedded video metadata, then tries Recipe Extractor for older workflows."
 
     @staticmethod
     def _empty_image():
@@ -1185,31 +1448,14 @@ class GetVideoComponentsPlus:
         return ""
 
     @staticmethod
-    def _load_matching_latent(video_path: str):
-        latent = None
-        if video_path and os.path.exists(video_path):
-            latent_path = os.path.splitext(video_path)[0] + '.latent'
-            if os.path.exists(latent_path):
-                try:
-                    # Surface the recorded latent format tag, if present.
-                    fmt = None
-                    try:
-                        from safetensors import safe_open
-                        with safe_open(latent_path, framework="pt") as f:
-                            fmt = (f.metadata() or {}).get("latent_format")
-                    except Exception:
-                        pass
-
-                    latent_data = safetensors.torch.load_file(latent_path, device="cpu")
-                    latent = _latent_from_file_tensors(latent_data)
-
-                    if fmt is None and isinstance(latent, dict):
-                        fmt = _detect_latent_format_name(latent.get("samples"))
-                    if fmt:
-                        print(f"[GetVideoComponentsPlus] Loaded latent (format: {fmt}): {os.path.basename(latent_path)}")
-                except Exception as e:
-                    print(f"[GetVideoComponentsPlus] Could not load latent file: {e}")
-        return latent
+    def _load_matching_latent(video_path):
+        latent_path = os.path.splitext(video_path)[0] + ".latent"
+        if video_path and os.path.isfile(latent_path):
+            try:
+                return _load_latent_bundle(latent_path, video_path)
+            except Exception as exc:
+                _log(f"Could not load latent file: {exc}")
+        return None
 
     @staticmethod
     def _empty_video_info():
@@ -1256,10 +1502,10 @@ class GetVideoComponentsPlus:
             return int(rect[2]), int(rect[3])
         return int(width), int(height)
 
-    def _components_result(self, images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded):
+    def _components_result(self, images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded, manager_data):
         loaded_width, loaded_height = self._loaded_size(video, width, height, images, images_decoded)
         info = self._video_info(*source, fps, frame_count, duration, loaded_width, loaded_height)
-        return (images, audio, fps, video_path, latent, width, height, frame_count, duration, info)
+        return (images, audio, fps, video_path, latent, width, height, frame_count, duration, info, manager_data)
 
     @staticmethod
     def _probe_video_metadata(video, video_path: str):
@@ -1458,7 +1704,7 @@ class GetVideoComponentsPlus:
 
     def get_components(self, video, outputs_used="", unique_id=None, prompt=None):
         if video is None:
-            return (self._empty_image(), None, 0.0, "", None, 0, 0, 0, 0.0, self._empty_video_info())
+            return (self._empty_image(), None, 0.0, "", None, 0, 0, 0, 0.0, self._empty_video_info(), None)
 
         video_path = self._get_video_path(video)
         trim_in, trim_out = self._get_trim_points(video)
@@ -1474,14 +1720,19 @@ class GetVideoComponentsPlus:
 
         if outputs_used:
             used = outputs_used.split(",")
+            load_recipe = "manager_data" in used
             decode_images, decode_audio, load_latent = "images" in used, "audio" in used, "latent" in used
         else:
             # Workflows from before outputs_used, and API prompts.
             decode_images = self._is_output_connected(prompt, unique_id, self.IMAGE_OUTPUT_INDEX)
             decode_audio = self._is_output_connected(prompt, unique_id, self.AUDIO_OUTPUT_INDEX)
             load_latent = self._is_output_connected(prompt, unique_id, self.LATENT_OUTPUT_INDEX)
+            load_recipe = self._is_output_connected(prompt, unique_id, self.MANAGER_OUTPUT_INDEX)
 
         latent = self._load_matching_latent(video_path) if load_latent else None
+        manager_data = None
+        if load_recipe:
+            manager_data = latent["fbnodes"]["manager_data"] if latent is not None else _video_recipe(video_path)
 
         images = self._empty_image()
         audio = None
@@ -1490,7 +1741,7 @@ class GetVideoComponentsPlus:
         # Fast path: metadata only, no expensive decode.
         if not decode_images and not decode_audio:
             return self._components_result(
-                images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded,
+                images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded, manager_data,
             )
 
         # Prefer Comfy's VIDEO API first for reliability/compatibility.
@@ -1537,5 +1788,5 @@ class GetVideoComponentsPlus:
                 raise RuntimeError(f"Could not extract video components (Comfy + PyAV fallback failed): {e}") from e
 
         return self._components_result(
-            images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded,
+            images, audio, fps, video_path, latent, width, height, frame_count, duration, source, video, images_decoded, manager_data,
         )

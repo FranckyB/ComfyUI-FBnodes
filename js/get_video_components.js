@@ -10,8 +10,8 @@ import { chainCallback } from "./fbui/dom.js";
 import { findWidget, hideInputsInDef, hideWidget } from "./fbui/widgets.js";
 
 const NODE_NAME = "GetVideoComponentsPlus";
-// Output slot -> name, for the outputs that cost a decode.
-const DECODED = [[0, "images"], [1, "audio"], [4, "latent"]];
+// Output slot -> name, for outputs that require extra work.
+const DECODED = [[0, "images"], [1, "audio"], [4, "latent"], [10, "manager_data"]];
 
 function stampOutputs(node) {
     const widget = findWidget(node, "outputs_used");

@@ -29,8 +29,8 @@ const SETTINGS = {
 // Same families as TAESD_INJECTIONS. Video default is the built-in filename;
 // Off disables that decoder. Audio Off (an empty name) leaves the preview silent.
 const MODELS = [
-    { label: "MiniMax", enable: "FBnodes.InjectMinimax", file: "FBnodes.InjectMinimaxFile", fallback: "taeh3", audio: "FBnodes.PreviewAudioVae" },
-    { label: "LTX", enable: "FBnodes.InjectLtx", file: "FBnodes.InjectLtxFile", fallback: "taeltx2_3", audio: "FBnodes.PreviewLtxAudioVae" },
+    { label: "MiniMax", family: "minimax", enable: "FBnodes.InjectMinimax", file: "FBnodes.InjectMinimaxFile", fallback: "taeh3", audio: "FBnodes.PreviewAudioVae" },
+    { label: "LTX", family: "ltx", enable: "FBnodes.InjectLtx", file: "FBnodes.InjectLtxFile", fallback: "taeltx2_3", audio: "FBnodes.PreviewLtxAudioVae" },
     { label: "Krea2", enable: "FBnodes.InjectKrea2", file: "FBnodes.InjectKrea2File", fallback: "TAE_Krea2_AcademiaSD.safetensors" },
     { label: "MOSS Image", enable: "FBnodes.InjectMoss", file: "FBnodes.InjectMossFile", fallback: "taef2.safetensors" },
 ];
@@ -65,7 +65,21 @@ function previewMethod() {
     return ["none", "auto", "taesd", "latent2rgb"].includes(selected) ? selected : defaultPreviewMethod;
 }
 
+const audioFamilies = new Set();
+
 function previewWarning() {
+    const warnings = [methodWarning()];
+    if (featureEnabled() && channels().audio) {
+        for (const model of MODELS) {
+            if (audioFamilies.has(model.family) && !String(read(model.audio) || "").trim()) {
+                warnings.push(`Select the ${model.label} audio VAE under Preview VAE to hear audio. Load the same VAE in your workflow.`);
+            }
+        }
+    }
+    return warnings.filter(Boolean).join(" ");
+}
+
+function methodWarning() {
     const method = previewMethod();
     if (method === "none") return "ComfyUI previews are disabled. Enable TAESD (or Auto) in ComfyUI Settings > Execution > Live preview method, then run again.";
     if (method === "latent2rgb") return "Latent2RGB is active. Enable TAESD (or Auto) in ComfyUI Settings > Execution > Live preview method for fast-VAE, true-color previews.";
@@ -304,7 +318,7 @@ function paintMenuButton(button) {
     target.dataset.warning = warning;
     const icon = picture && !audio ? EYE : mode === "audio" ? EAR : mode === "off" ? OFF_ICON : ICON;
     target.innerHTML = `<span style="width:100%;height:100%;opacity:${previewMethod() === "none" ? ".4" : "1"}">${icon}</span>`
-        + (warning ? `<span aria-hidden="true" style="position:absolute;top:1px;right:1px;width:12px;height:12px;border-radius:50%;background:${T.warnSoft};color:${T.warnInk};font:bold 11px/12px sans-serif;text-align:center">!</span>` : "");
+        + (warning ? `<span aria-hidden="true" style="position:absolute;top:1px;right:1px;width:12px;height:12px;border-radius:50%;background:${T.warn};color:${T.warnSoft};font:bold 11px/12px sans-serif;text-align:center">!</span>` : "");
 }
 
 function channelButton(label, glyph, on, settingId) {
@@ -317,7 +331,7 @@ function channelButton(label, glyph, on, settingId) {
         const next = !button.classList.contains("on");
         button.classList.toggle("on", next);
         button.title = next ? `${label} preview is on` : `${label} preview is off`;
-        write(settingId, next).then(() => paintMenuButton());
+        write(settingId, next).then(paintPreviewWarning);
     });
     return button;
 }
@@ -449,7 +463,7 @@ function audioSelect(settingId, lists) {
         else select.prepend(group);
         if (workflow.includes(current)) select.value = current;
     }
-    select.addEventListener("change", () => write(settingId, select.value));
+    select.addEventListener("change", () => write(settingId, select.value).then(paintPreviewWarning));
     return select;
 }
 
@@ -591,7 +605,18 @@ app.registerExtension({
             const observer = new MutationObserver(refresh);
             if (document.body) observer.observe(document.body, { childList: true, subtree: true });
             app.ui?.settings?.addEventListener?.(`${COMFY_MENU_MODE_KEY}.change`, attach);
-            app.ui?.settings?.addEventListener?.("Comfy.Execution.PreviewMethod.change", paintPreviewWarning);
+            api.addEventListener("execution_start", () => {
+                audioFamilies.clear();
+                paintPreviewWarning();
+            });
+            api.addEventListener("fbnodes_preview_audio_family", ({ detail }) => {
+                audioFamilies.add(detail.family);
+                paintPreviewWarning();
+            });
+            for (const id of ["Comfy.Execution.PreviewMethod", SETTINGS.audio, SETTINGS.images, SETTINGS.video,
+                ...MODELS.map(model => model.audio).filter(Boolean)]) {
+                app.ui?.settings?.addEventListener?.(`${id}.change`, paintPreviewWarning);
+            }
             setInterval(refresh, 1500);
         }
         attach();

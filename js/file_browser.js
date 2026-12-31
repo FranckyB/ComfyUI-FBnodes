@@ -862,7 +862,9 @@ export function createFileBrowserModal(currentFile, onFileSelect, sourceFolder, 
         if (kind === "file") {
             if (options.videoPreviews && entry.preview && fileType(entry.preview) === "video") {
                 showImage(thumb, previewFrameUrl(entry.preview, 360));
-                item.disposePreview = playOnHover(thumb, entry.preview, { objectFit: "cover" });
+                // Match the still: only fixed-ratio picker tiles crop the frame.
+                const objectFit = options.thumbnailRatio ? "cover" : "contain";
+                item.disposePreview = playOnHover(thumb, entry.preview, { objectFit });
             } else {
                 fillThumb(thumb, entry);
             }

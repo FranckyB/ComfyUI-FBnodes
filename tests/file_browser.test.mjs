@@ -645,3 +645,23 @@ test("LoRA video tiles play on hover and retain the portrait still on leave", as
     await ui.close();
     assert.equal(thumb.listeners.get("pointerenter").length, 0);
 });
+
+test("latent hover videos fit the full frame like their still thumbnails", async () => {
+    const listing = path => ({ ...defaultListing(path), files: [
+        { name: "portrait.latent", path: "/files/portrait.latent", preview: "/files/portrait.webm" },
+    ] });
+    for (const view of ["grid", "icon"]) {
+        const ui = await open({ view, listing, navKind: "latent", videoPreviews: true });
+        const tile = ui.items.children.find(item => item.querySelector(".name")?.textContent === "portrait.latent");
+        const thumb = tile.querySelector(".thumb");
+        const poster = thumb.querySelector("img");
+        thumb.emit("pointerenter");
+        await new Promise(resolve => setTimeout(resolve, 180));
+        const player = thumb.querySelector("video");
+        assert.equal(player.style.objectFit, "contain");
+        thumb.emit("pointerleave");
+        assert.equal(thumb.querySelector("video"), null);
+        assert.equal(thumb.querySelector("img"), poster);
+        await ui.close();
+    }
+});

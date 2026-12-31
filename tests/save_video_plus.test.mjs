@@ -24,7 +24,7 @@ function setup() {
         .replace(/^import .*;\r?\n/gm, "");
     vm.runInContext(source, context);
     extension.setup();
-    return { app, context, listeners, warnings };
+    return { app, context, listeners, warnings, extension };
 }
 
 function node(id) {
@@ -165,4 +165,117 @@ test("a background video stays playable when loading is deferred", () => {
     assert.equal(video.played, true);
     assert.deepEqual([...target._fb.size], [640, 480]);
     assert.equal(elements.some((element) => element.tag === "img"), false);
+});
+
+test("SaveVideoPlus keeps the preview when loading old and new widget values", () => {
+    const { context } = setup();
+    let recipeRow;
+    const hidden = new Set();
+    Object.assign(context, {
+        suppressCorePreview() {}, hideWidget(widget) { hidden.add(widget); }, helpBadge() {}, prefixControl() {},
+        STAGE_MIN_HEIGHT: 200, CAPTION_HEIGHT: 24, queueMicrotask() {},
+        chainCallback(node, key, fn) { node[key] = fn; },
+        mountCard(node, config) { recipeRow = config.rows.find(row => row.widget === "recipe_format"); node._fb.show = () => {}; return {}; },
+    });
+    const names = ["filename_prefix", "codec", "chroma", "crf", "save", "save_latent",
+        "browser_compat", "auto_play", "exec_start", "custom_encoding", "recipe_format", "_fbSaveVideoLastResult"];
+    const base = ["folder/clip", "h264", "yuv420", 18, true, true, true, false, "", false];
+    const preview = JSON.stringify({ path: "/output/clip.mp4" });
+    for (const format of [null, "Separate JSON", "Embed in latent"]) {
+        const saved = [...base, ...(format ? [format] : []), preview];
+        const target = { type: "SaveVideoPlus", widgets: names.map((name, i) => ({ name, value: saved[i] ?? "" })) };
+        context.setupNode(target);
+        target.onConfigure();
+        assert.equal(recipeRow, undefined);
+        assert.ok(hidden.has(target.widgets.find(widget => widget.name === "recipe_format")));
+        assert.deepEqual(target.widgets.map(widget => widget.value), [...base, format ?? "Embed in latent", preview]);
+    }
+});
+
+test("old Save Video+ inputs migrate once, keeping the current recipe link", () => {
+    const { extension } = setup();
+    const video = { name: "video", link: 1 };
+    const latent = { name: "latent", link: 2 };
+    const manager = { name: "manager_data", type: "MANAGER_DATA", link: 3 };
+    const old = { name: "metadata", type: "STRING", link: 4 };
+    for (const inputs of [[video, latent, manager, old], [video, latent, old, manager]]) {
+        const target = { type: "SaveVideoPlus", inputs, removeInput(i) { this.inputs.splice(i, 1); } };
+        extension.loadedGraphNode(target);
+        extension.loadedGraphNode(target);
+        assert.deepEqual(target.inputs, [video, latent, manager]);
+    }
+    const target = {
+        type: "SaveVideoPlus", inputs: [video, latent, { ...old, label: "metadata", widget: { name: "metadata" } }],
+        disconnectInput(i) { this.inputs[i].link = null; },
+    };
+    extension.loadedGraphNode(target);
+    assert.deepEqual(target.inputs, [video, latent, { ...manager, link: null }]);
+    const other = { type: "Other", inputs: [old] };
+    extension.loadedGraphNode(other);
+    assert.deepEqual(other.inputs, [old]);
+});
+
+test("Get Video Components+ tracks the recipe independently of latent decoding", () => {
+    const source = fs.readFileSync(new URL("../js/get_video_components.js", import.meta.url), "utf8")
+        .replace(/^import .*;$/gm, "");
+    let extension;
+    vm.runInNewContext(source, {
+        app: { registerExtension(value) { extension = value; } },
+        chainCallback(target, name, callback) { target[name] = callback; },
+        hideInputsInDef() {}, hideWidget() {},
+        findWidget(node, name) { return node.widgets.find(widget => widget.name === name); },
+    });
+    class Components {}
+    extension.beforeRegisterNodeDef(Components, { name: "GetVideoComponentsPlus" });
+    const node = new Components();
+    const used = { name: "outputs_used", value: "" };
+    node.widgets = [used];
+    node.outputs = Array.from({ length: 11 }, () => ({ links: [] }));
+    node.onNodeCreated();
+    assert.equal(used.value, "none");
+    node.outputs[10].links = [1];
+    node.onConfigure();
+    assert.equal(used.value, "manager_data");
+    node.outputs[4].links = [2];
+    node.onConnectionsChange();
+    assert.equal(used.value, "latent,manager_data");
+    node.outputs[10].links = [];
+    node.onConnectionsChange();
+    assert.equal(used.value, "latent");
+    assert.equal(node.outputs.length, 11);
+});
+
+test("Save Video+ reveals one spare image input and preserves sparse links", () => {
+    const { context } = setup();
+    const target = {
+        widgets: [{name: "save_latent", value: true}],
+        inputs: [{name: "latent"}, {name: "manager_data"}],
+        addInput(name, type) { this.inputs.push({name, type, link: null}); },
+        removeInput(i) { this.inputs.splice(i, 1); },
+    };
+    for (let i = 1; i <= 10; i++) target.addInput(`image_${i}`, "IMAGE");
+    for (let i = 1; i <= 25; i++) {
+        context.syncReferenceInputs(target);
+        assert.equal(target.inputs.length, i + 2);
+        assert.equal(target.inputs.at(-1).name, `image_${i}`);
+        target.inputs.at(-1).link = i;
+    }
+    target.inputs[3].link = null;
+    context.syncReferenceInputs(target);
+    assert.equal(target.inputs.length, 28);
+    assert.equal(target.inputs.at(-1).name, "image_26");
+    assert.equal(target.inputs[11].link, 10);
+    for (const input of target.inputs.slice(5)) input.link = null;
+    context.syncReferenceInputs(target);
+    assert.equal(target.inputs.at(-1).name, "image_4");
+    assert.equal(target.inputs[4].link, 3);
+    target.widgets[0].value = false;
+    context.syncReferenceInputs(target);
+    assert.equal(target.inputs.at(-1).link, 3);
+    for (const input of target.inputs) input.link = null;
+    context.syncReferenceInputs(target);
+    assert.equal(target.inputs.length, 0);
+    target.widgets[0].value = true;
+    context.syncReferenceInputs(target);
+    assert.deepEqual(target.inputs.map(slot => slot.name), ["latent", "manager_data", "image_1"]);
 });

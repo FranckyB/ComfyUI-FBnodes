@@ -119,6 +119,7 @@ test("only confirmed video and audio samplers create clickable placeholders", as
         context.window = { addEventListener() {} };
         await extension.init();
         assert.equal(posts.at(-1).client_ready, true);
+        listeners.get("execution_start")();
         listeners.get("executing")({ detail: null });
         assert.equal(posts.at(-1).client_ready, false);
         context.setPlaybackPaused(true, true);
@@ -170,6 +171,36 @@ test("only confirmed video and audio samplers create clickable placeholders", as
             assert.equal(box.wrap.style.display, "");
             assert.equal(box.wrap.classList.contains("paused"), true);
         }
+        for (const id of ["1", "1:2"]) {
+            const box = nodes.get(id).widgets[0]._fb;
+            box.wrap.classList.add("sound");
+            box.pictureReady = video;
+            box.audioReady = true;
+            box.video.dataset.src = "/playing.mp4";
+        }
+        listeners.get(video ? "execution_success" : "executing")({ detail: null });
+        listeners.get("executing")({ detail: null });
+        const totalPosts = posts.length;
+        listeners.get("PM_latentpreview_clip")({ detail: { id: "1:2", url: "/late.mp4" } });
+        for (const id of ["1", "1:2"]) {
+            const box = nodes.get(id).widgets[0]._fb;
+            assert.equal(box.wrap.inert, true);
+            for (const name of ["paused", "sound", "audio-only", "waiting", "waiting-audio"]) {
+                assert.equal(box.wrap.classList.contains(name), false);
+            }
+            assert.equal(box.video.dataset.src, "");
+            assert.equal(box.video.muted, true);
+            assert.equal(box.audioReady, false);
+            if (video) assert.equal(box.pictureReady, true);
+            else assert.equal(box.wrap.style.display, "none");
+            const event = { target: { closest() { return null; } }, stopPropagation() {}, preventDefault() {} };
+            box.wrap.handlers.get("click")(event);
+            box.mute.handlers.get("click")(event);
+        }
+        assert.equal(posts.length, totalPosts);
+        assert.equal(vm.runInContext("playbackPaused", context), true);
+        listeners.get("execution_start")();
+        assert.equal(nodes.get("1").widgets[0]._fb.wrap.inert, false);
         listeners.get("executing")({ detail: "3" });
         assert.equal(nodes.get("3").widgets.length, 0);
         listeners.get("PM_latentpreview_clip")({ detail: { id: "3", picture: true, placeholder: true } });
@@ -239,7 +270,7 @@ test("resume and unmute wait only for missing previews and keep pause distinct",
             context.markPreviewReady("1", kind, Number.MAX_SAFE_INTEGER);
             assert.equal(classes.has("waiting"), false);
             assert.equal(box.waitingFor, null);
-            // After the run, replaying a cached preview needs no refresh.
+            // No refresh can be requested after the run.
             vm.runInContext("executionActive = false", context);
             context.setPlaybackPaused(true, true);
             context.setPlaybackPaused(false, true);
@@ -291,10 +322,10 @@ test("a finished run with nothing previewed drops pause and never waits", () => 
     context.setPlaybackPaused(false, true);
     assert.equal(classes.has("waiting"), false);
     assert.equal(box.waitingFor, null);
-    // A preview that did show something keeps its pause, so it can be replayed.
+    // A finished frame stays clear of overlays.
     box.pictureReady = true;
     context.setPlaybackPaused(true, true);
-    assert.equal(classes.has("paused"), true);
+    assert.equal(classes.has("paused"), false);
 });
 
 test("video waiting clears on fresh displayed frames, not initialization or cached JPEG playback", () => {
@@ -412,6 +443,7 @@ test("muted audio-only previews can expose the unmute control without an encoded
     context.window = { addEventListener() {} };
     context.showAudioPlaceholder = (id) => shown.push(id);
     await extension.init();
+    listeners.get("execution_start")();
     listeners.get("PM_latentpreview_clip")({ detail: { id: "1:2", picture: false } });
     assert.deepEqual(shown, ["1", "1:2"]);
 });
@@ -498,6 +530,7 @@ test("video loop timing follows live window changes and supports fractional fram
     context.getNodeById = () => node;
     context.getLatentPreviewCtx = () => ({ drawImage() {} });
     await extension.init();
+    listeners.get("execution_start")();
     const receive = (length, rate) => listeners.get("PM_latentpreview")({ detail: { id: "1", length, rate } });
     receive(60, 6);
     let frames = vm.runInContext('previewImagesDict["1"]', context);
@@ -819,6 +852,7 @@ test("menu warns at the top and badges disabled or Latent2RGB previews, respecti
         const panels = [];
         const errors = [];
         const settingEvents = new Map();
+        const apiEvents = new Map();
         let extension;
         const button = { dataset: {} };
         const element = (tag, className, text) => ({
@@ -831,10 +865,10 @@ test("menu warns at the top and badges disabled or Latent2RGB previews, respecti
                 getSettingValue(id) { return values[id]; },
                 addEventListener(name, callback) { settingEvents.set(name, callback); },
             } } },
-            api: { async fetchApi(url) { return { ok: true, async json() {
+            api: { addEventListener(name, fn) { apiEvents.set(name, fn); }, async fetchApi(url) { return { ok: true, async json() {
                 return url.endsWith("/status") ? { preview_method: serverMethod } : { preview: [], audio: [] };
             } }; } },
-            URL, T: { warnInk: "#ffdca8", warnSoft: "#3a2a10" }, el: element, ensureKitCss() {},
+            URL, T: { warn: "gold", warnInk: "#ffdca8", warnSoft: "#3a2a10" }, el: element, ensureKitCss() {},
             document: {
                 body: { append(panel) { panels.push(panel); } },
                 querySelectorAll() { return panels.flatMap(panel => panel.children.filter(child => child?.className === "preview-warning")); },
@@ -882,6 +916,33 @@ test("menu warns at the top and badges disabled or Latent2RGB previews, respecti
         await context.refreshPreviewStatus();
         assert.equal(warning.hidden, true);
         assert.equal(button.innerHTML.includes(">!</span>"), false);
+
+        if (method === "auto") {
+            values["FBnodes.PreviewLtxAudioVae"] = "ltx.safetensors";
+            const announce = family => apiEvents.get("fbnodes_preview_audio_family")({detail: {family}});
+            announce("ltx");
+            assert.equal(warning.hidden, true);
+            announce("minimax");
+            assert.match(button.title, /MiniMax audio VAE/);
+            assert.match(button.innerHTML, /background:gold.*>!<\/span>/);
+            assert.equal(warning.hidden, false);
+            values["FBnodes.PreviewAudio"] = false;
+            settingEvents.get("FBnodes.PreviewAudio.change")();
+            assert.equal(warning.hidden, true);
+            assert.match(button.innerHTML, /preview-eye/);
+            assert.doesNotMatch(button.innerHTML, />!<\/span>/);
+            values["FBnodes.PreviewAudio"] = true;
+            settingEvents.get("FBnodes.PreviewAudio.change")();
+            assert.equal(warning.hidden, false);
+            values["FBnodes.PreviewAudioVae"] = "h3.safetensors";
+            settingEvents.get("FBnodes.PreviewAudioVae.change")();
+            assert.equal(warning.hidden, true);
+            values["FBnodes.PreviewLtxAudioVae"] = "";
+            settingEvents.get("FBnodes.PreviewLtxAudioVae.change")();
+            assert.match(warning.textContent, /LTX audio VAE/);
+            apiEvents.get("execution_start")();
+            assert.equal(warning.hidden, true);
+        }
     }
 });
 

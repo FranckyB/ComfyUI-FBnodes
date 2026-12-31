@@ -8,7 +8,7 @@ import unittest
 
 SOURCE = Path(__file__).resolve().parents[1] / "nodes" / "path_browser.py"
 tree = ast.parse(SOURCE.read_text(encoding="utf-8"))
-tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_lora_preview"]
+tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in ("_matching_preview", "_exts_for_kind")]
 exec(compile(tree, str(SOURCE), "exec"))
 
 
@@ -26,5 +26,10 @@ class LoraPreviewTests(unittest.TestCase):
                         preview.touch()
                         expected = str(preview)
                     names = {str(path) for path in Path(folder).iterdir()}
-                    self.assertEqual(_lora_preview(str(model)), expected)
-                    self.assertEqual(_lora_preview(str(model), names), expected)
+                    self.assertEqual(_matching_preview(str(model)), expected)
+                    self.assertEqual(_matching_preview(str(model), names), expected)
+
+    def test_latent_filter_and_preview(self):
+        self.assertEqual(_exts_for_kind("latent"), {".latent"})
+        self.assertEqual(_matching_preview("output/clip.02.latent", {"output/clip.02.mp4", "output/clip.02.json"}),
+                         "output/clip.02.mp4")

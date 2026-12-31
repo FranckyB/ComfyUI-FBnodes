@@ -27,14 +27,16 @@ const LAST_RESULT_WIDGET = "_fbSaveVideoLastResult";
 const MIN_WIDTH = 380;
 const STAGE_MIN_HEIGHT = 200;
 
-// What Folder and Name understand, shown from the title bar's "?".
-const FILENAME_HELP = [
+// Filename tokens and saved data, shown from the title bar's "?".
+const SAVE_VIDEO_HELP = [
     "Folder and Name understand:",
     ["%date%", "today's date: 26-11-22"],
     ["%time%", "the time now: 14-05-09"],
     ["%elapsed%", "time in seconds the run took"],
     ["%width% %height%", "the video size"],
     "ComfyUI's own keywords work too, such as %year% or %date:yyyy-MM-dd%.",
+    "With Save and Data on, connect both latent and manager_data to embed the manager data in the .latent file. Connect Load Latent+ to Get Latent Components+ to retrieve the manager data.",
+    "Connect one still per image input to save references in the latent. Get Latent Components+ restores each image at its original size and slot number.",
 ];
 
 const first = (value) => (Array.isArray(value) ? value[0] : value);
@@ -42,11 +44,11 @@ const first = (value) => (Array.isArray(value) ? value[0] : value);
 const saving = (node) => findWidget(node, "save")?.value !== false;
 const customEncoding = (node) => saving(node) && findWidget(node, "custom_encoding")?.value === true;
 
-// Save, Latent and Custom encoding; the last two grey out with Save off.
+// Save, Data and Custom encoding; the last two grey out with Save off.
 function outputControl(node, card) {
     const chips = [
         chip(node, card, "save", { text: "Save", icon: ICONS.save, title: "Lit: save to the output folder. Unlit: a preview only, in temp." }),
-        chip(node, card, "save_latent", { text: "Latent", icon: ICONS.tiles, active: () => saving(node), title: "Lit: save the connected latent beside the video (same name, .latent)." }),
+        chip(node, card, "save_latent", { text: "Data", icon: ICONS.tiles, active: () => saving(node), title: "Show data inputs and save the latent with manager data and reference images. Without a latent, save manager data as JSON." }),
         chip(node, card, "custom_encoding", { text: "Custom", icon: ICONS.film, active: () => saving(node), title: "Lit: encode with the codec, chroma and CRF below. Unlit: ComfyUI's own encoder, with the incoming video's settings." }),
     ];
     return { element: chipRow(...chips), sync: () => chips.forEach((item) => item.sync()) };
@@ -329,6 +331,52 @@ function routeResult(detail) {
     setResult(node, detail.output);
 }
 
+// Older workflows restore the former STRING socket alongside the current
+// definition. Wait for links to be restored so LiteGraph updates both ends.
+function migrateMetadataInput(node) {
+    const index = node.inputs?.findIndex(input => input.name === "metadata") ?? -1;
+    if (index < 0) return;
+    if (node.inputs.some(input => input.name === "manager_data")) {
+        node.removeInput(index);
+        return;
+    }
+    // Some imports restore only the saved sockets. Keep the original slot.
+    const input = node.inputs[index];
+    if (input.link != null) node.disconnectInput(index);
+    input.name = "manager_data";
+    input.type = "MANAGER_DATA";
+    delete input.label;
+    delete input.localized_name;
+    delete input.widget;
+}
+
+// Keep one spare image socket while Data is enabled. When disabled, keep
+// the linked prefix so no existing references are disconnected or reordered.
+function syncReferenceInputs(node) {
+    if (!node.inputs || !node.addInput) return;
+    const data = findWidget(node, "save_latent");
+    const enabled = data?.value === true || node.inputs.some(input => input.name === "save_latent" && input.link != null);
+    const inputs = new Map(node.inputs.map(input => [input.name, input]));
+    const slots = [inputs.get("latent"), inputs.get("manager_data")];
+    for (const [name, input] of inputs) {
+        const match = /^image_([1-9]\d*)$/.exec(name);
+        if (match) slots[Number(match[1]) + 1] = input;
+    }
+    const last = slots.reduce((max, slot, i) => slot?.link == null ? max : i + 1, 0);
+    const count = enabled ? Math.max(3, last + 1) : last;
+    const shape = slots.find(Boolean)?.shape ?? node._fb?.dataShape;
+    if (node._fb && shape != null) node._fb.dataShape = shape;
+    for (let i = slots.length - 1; i >= count; i--) {
+        if (slots[i]) node.removeInput(node.inputs.indexOf(slots[i]));
+    }
+    for (let i = 0; i < count; i++) {
+        if (slots[i]) continue;
+        const [name, type] = i === 0 ? ["latent", "LATENT"]
+            : i === 1 ? ["manager_data", "MANAGER_DATA"] : [`image_${i - 1}`, "IMAGE"];
+        node.addInput(name, type, { shape });
+    }
+}
+
 function setupNode(node) {
     node.properties ??= {};
     suppressCorePreview(node);
@@ -344,6 +392,7 @@ function setupNode(node) {
     }
     hideWidget(lastResult);
     hideWidget(findWidget(node, "exec_start"));
+    hideWidget(findWidget(node, "recipe_format"));
 
     fb.card = mountCard(node, {
         minWidth: MIN_WIDTH,
@@ -351,19 +400,32 @@ function setupNode(node) {
             { group: "options", label: "Options" },
             { label: "Folder", control: prefixControl(0, { name: "vid" }), widgets: ["filename_prefix"], group: "options" },
             { label: "Name", control: prefixControl(1, { name: "vid" }), group: "options" },
-            { label: "Output", control: outputControl, widgets: ["save", "save_latent", "custom_encoding"], group: "options" },
+            { label: "Output", control: outputControl, widgets: ["save", "save_latent", "custom_encoding", "recipe_format"], group: "options" },
             { label: "Encoding", control: encodingControl, widgets: ["codec", "chroma", "crf"], group: "options", when: (_values, n) => customEncoding(n) },
             { label: "Player", control: playerControl, widgets: ["auto_play", "browser_compat"], group: "options" },
             { panel: stagePanel, grow: true, height: STAGE_MIN_HEIGHT },
             { panel: captionPanel, height: CAPTION_HEIGHT },
         ],
     });
-    helpBadge(node, FILENAME_HELP);
+    helpBadge(node, SAVE_VIDEO_HELP);
 
+    const refreshInputs = () => queueMicrotask(() => syncReferenceInputs(node));
+    const dataWidget = findWidget(node, "save_latent");
+    if (dataWidget) chainCallback(dataWidget, "callback", refreshInputs);
+    chainCallback(node, "onConnectionsChange", refreshInputs);
+    chainCallback(node, "onConfigure", refreshInputs);
+    refreshInputs();
     chainCallback(node, "onExecuted", (message) => setResult(node, message));
     chainCallback(node, "onConfigure", () => {
+        queueMicrotask(() => migrateMetadataInput(node));
         // A workflow saved with the canvas face's Controls open opens Options.
         if (node.properties._saveVideoControlsExpanded && node.properties.fbui_open_options === undefined) node.properties.fbui_open_options = true;
+        // Older workflows stored the preview immediately after custom_encoding.
+        const format = findWidget(node, "recipe_format");
+        if (format && !["Embed in latent", "Separate JSON"].includes(format.value)) {
+            if (typeof format.value === "string") findWidget(node, LAST_RESULT_WIDGET).value = format.value;
+            format.value = "Embed in latent";
+        }
         const encoding = findWidget(node, "custom_encoding");
         // The frontend's widgets_values migration (for socket-only inputs:
         // metadata) drops exec_start's saved value when the counts happen to
@@ -396,9 +458,12 @@ app.registerExtension({
         installExecStart();
         api.addEventListener("executed", (event) => routeResult(event.detail ?? {}));
     },
+    loadedGraphNode(node) {
+        if (node.type === NODE_NAME) migrateMetadataInput(node);
+    },
     beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== NODE_NAME) return;
-        hideInputsInDef(nodeData, ["filename_prefix", "codec", "chroma", "crf", "save", "save_latent", "browser_compat", "auto_play", "exec_start", "custom_encoding"]);
+        hideInputsInDef(nodeData, ["filename_prefix", "codec", "chroma", "crf", "save", "save_latent", "browser_compat", "auto_play", "exec_start", "custom_encoding", "recipe_format"]);
         chainCallback(nodeType.prototype, "onNodeCreated", function () {
             setupNode(this);
         });
