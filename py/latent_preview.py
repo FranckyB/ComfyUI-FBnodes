@@ -664,7 +664,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         self._audio_latent = None
         self._model_patcher = None
         self._audio_vae_name = ""
-        self._audio_dead = False
+        self._audio_failures = self._audio_skip = 0
         self._audio_waiting = False
         self._audio_enabled = False
         self._audio_idle = False
@@ -763,7 +763,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         name = self._audio_name()
         if name != self._audio_vae_name:
             self._audio_vae_name = name
-            self._audio_dead = False
+            self._audio_failures = self._audio_skip = 0
             self._audio_waiting = False
         self._audio_enabled = bool(name)
         # The Video Review node sends this with the prompt. The menu no longer owns it.
@@ -1028,7 +1028,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
     def _decode_preview_audio(self, fraction):
         """Waveform for the preview window from the workflow's already-loaded audio VAE."""
         global _audio_cache
-        if not self._audio_enabled or self._audio_dead:
+        if not self._audio_enabled:
             return None
         # The H3 upscaler already decoded the original audio for export. Its
         # zero mask keeps that track fixed, regardless of the callback's x0.
@@ -1041,8 +1041,9 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
             return None
         name = self._audio_vae_name
         if not name:
-            self._audio_dead = True
-            print("[FBnodes] Audio preview needs the audio VAE file name (preview menu).")
+            return None
+        if getattr(self, "_audio_skip", 0):
+            self._audio_skip -= 1
             return None
         vae = find_workflow_vae(name)
         if vae is None:
@@ -1095,10 +1096,16 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
                 return None
             audio = wave.numpy(), rate
             _audio_cache = {"vae": weakref.ref(vae), "key": key, "latent": snapshot, "audio": audio}
+            self._audio_failures = 0
             return audio
         except Exception as exc:
-            self._audio_dead = True
-            print(f"[FBnodes] Audio preview failed: {exc}")
+            # Retry a transient load/decode failure on the next callback. Space
+            # out repeated failures so a broken VAE doesn't stall every step.
+            failures = getattr(self, "_audio_failures", 0)
+            if not failures:
+                print(f"[FBnodes] Audio preview failed, will retry: {exc}")
+            self._audio_skip = min(failures, 3)
+            self._audio_failures = failures + 1
             return None
 
     def _announce_clip(self, path, playback, picture=True):

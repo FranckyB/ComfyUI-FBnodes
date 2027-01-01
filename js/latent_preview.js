@@ -342,15 +342,17 @@ function playPreview(video, id) {
         video.pause();
         return;
     }
-    applyVideoSound(video, playbackPaused || !wantsSound(id));
-    const attempt = video.play?.();
-    if (!attempt?.then) return;
-    attempt.then(() => {
-        applyVideoSound(video, playbackPaused || !wantsSound(id));
-    }).catch(() => {
-        if (playbackPaused || !wantsSound(id)) return;
+    // Replacing or clearing a clip aborts pending play() calls. Their
+    // callbacks must never change the sound on the next step or run.
+    const source = video.dataset.src;
+    const restoreSound = () => {
+        if (video.dataset.src === source) applyVideoSound(video, playbackPaused || !wantsSound(id));
+    };
+    restoreSound();
+    video.play?.()?.then(restoreSound, (error) => {
+        if (error?.name !== "NotAllowedError" || video.dataset.src !== source || playbackPaused || !wantsSound(id)) return;
         applyVideoSound(video, true);
-        video.play?.()?.then(() => applyVideoSound(video, playbackPaused || !wantsSound(id)))?.catch(() => {});
+        video.play()?.then(restoreSound, restoreSound);
     });
 }
 

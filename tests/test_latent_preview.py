@@ -641,7 +641,7 @@ class LatentPreviewTests(unittest.TestCase):
     def test_h3_refinement_reuses_locked_soundtrack_only_during_its_sampler(self):
         owner = self.previewer
         owner.model_name = "MiniMaxH3AV"
-        owner._audio_enabled, owner._audio_dead = True, False
+        owner._audio_enabled = True
         owner._audio_vae_name = "different.safetensors"
         owner._audio_latent = None
         wave = _torch.linspace(-0.5, 0.5, 40).view(1, 2, 20)
@@ -658,6 +658,28 @@ class LatentPreviewTests(unittest.TestCase):
                 self.assertIsNone(owner._decode_preview_audio(1))
                 raise RuntimeError("interrupted")
         self.assertIsNone(UPSCALE["refinement_soundtrack"](1))
+
+    @unittest.skipIf(_torch is None, "Requires audio tensors")
+    def test_audio_decode_recovers_next_step_without_reselecting_vae(self):
+        self.env['torch'] = _torch
+        management = ModuleType('comfy.model_management')
+        management.load_models_gpu = Mock(side_effect=[RuntimeError("temporary failure"), None])
+        vae = Mock(device='cpu', vae_dtype=_torch.float32, audio_sample_rate_output=32000)
+        vae.first_stage_model.decode.return_value = _torch.ones(1, 2, 80)
+        vae.process_output = lambda wave: wave
+        self.env['find_workflow_vae'] = Mock(return_value=vae)
+        owner = self.previewer
+        owner.model_name = "MiniMaxH3AV"
+        owner._model_patcher = None
+        owner._audio_enabled = True
+        owner._audio_vae_name = 'audio.safetensors'
+        owner._audio_latent = _torch.ones(1, 32, 2, 20)
+        with patch.dict(sys.modules, {'comfy.model_management': management}), patch("builtins.print") as log:
+            self.assertIsNone(owner._decode_preview_audio(0.5))
+            wave, rate = owner._decode_preview_audio(0.5)
+            self.assertEqual(rate, 32000)
+            self.assertTrue(wave.any())
+            self.assertEqual(log.call_count, 1)
 
     def test_audio_cache_compares_unscaled_contents_and_invalidates_vae_and_window(self):
         if _torch is None:
@@ -679,7 +701,7 @@ class LatentPreviewTests(unittest.TestCase):
         def owner(name='MiniMaxH3AV', scale=1.0):
             previewer = self.env['WrappedPreviewer'].__new__(self.env['WrappedPreviewer'])
             previewer.model_name = name
-            previewer._audio_enabled, previewer._audio_dead = True, False
+            previewer._audio_enabled = True
             previewer._audio_vae_name = 'audio.safetensors'
             previewer._audio_latent = raw.clone()
             previewer._model_patcher = SimpleNamespace(get_model_object=lambda key: SimpleNamespace(audio_scale=scale))
@@ -1074,7 +1096,6 @@ class LatentPreviewTests(unittest.TestCase):
     def test_audio_vae_unavailable_at_first_step_is_retried_without_log_spam(self):
         previewer = self.previewer
         previewer._audio_enabled = True
-        previewer._audio_dead = False
         previewer._audio_waiting = False
         previewer._audio_latent = object()
         previewer._audio_vae_name = "audio.safetensors"
@@ -1082,17 +1103,19 @@ class LatentPreviewTests(unittest.TestCase):
         # was retried rather than blocked by a permanent unavailable flag.
         previewer._model_patcher = Mock()
         previewer._model_patcher.get_model_object.side_effect = RuntimeError("decode reached")
-        self.env['find_workflow_vae'] = Mock(side_effect=[None, None, object()])
+        self.env['find_workflow_vae'] = Mock(side_effect=[None, None] + [object()] * 5)
         with patch("builtins.print") as log:
             self.assertIsNone(previewer._decode_preview_audio(0.5))
-            self.assertFalse(previewer._audio_dead)
             self.assertIsNone(previewer._decode_preview_audio(0.5))
             self.assertEqual(log.call_count, 1)
             self.assertIsNone(previewer._decode_preview_audio(0.5))
             previewer._model_patcher.get_model_object.assert_called_once_with("model_sampling")
             self.assertFalse(previewer._audio_waiting)
-            self.assertTrue(previewer._audio_dead)
-        self.assertEqual(self.env['find_workflow_vae'].call_count, 3)
+            for _ in range(4):
+                self.assertIsNone(previewer._decode_preview_audio(0.5))
+            self.assertEqual(log.call_count, 2)  # One warning each for unavailable and failed.
+            self.assertGreater(previewer._model_patcher.get_model_object.call_count, 1)
+            self.assertLess(previewer._model_patcher.get_model_object.call_count, 5)
 
     def test_callback_keeps_its_own_previewer_after_another_sampler_is_prepared(self):
         tree = ast.parse(SOURCE.read_text())

@@ -201,6 +201,15 @@ test("only confirmed video and audio samplers create clickable placeholders", as
         assert.equal(vm.runInContext("playbackPaused", context), true);
         listeners.get("execution_start")();
         assert.equal(nodes.get("1").widgets[0]._fb.wrap.inert, false);
+        context.setPlaybackPaused(false, true);
+        listeners.get("executing")({ detail: "1:2" });
+        listeners.get("PM_latentpreview_clip")({ detail: { id: "1:2", url: "/next.mp4", picture: video } });
+        for (const id of ["1", "1:2"]) {
+            const box = nodes.get(id).widgets[0]._fb;
+            box.video.onloadedmetadata();
+            assert.equal(box.video.muted, id !== "1");
+            assert.equal(box.wrap.inert, false);
+        }
         listeners.get("executing")({ detail: "3" });
         assert.equal(nodes.get("3").widgets.length, 0);
         listeners.get("PM_latentpreview_clip")({ detail: { id: "3", picture: true, placeholder: true } });
@@ -717,6 +726,30 @@ test("switching a still preview to an audio/video clip restores sound and playba
     context.showAudioPlaceholder("1");
     assert.equal(video.src, cachedSource);
     assert.equal(widget._fb.audioReady, true);
+});
+
+test("an aborted preview cannot mute a new clip or restart a retired player", async () => {
+    const { context } = setup();
+    context.soundId = () => "1";
+    for (const next of ["new.mp4", ""]) {
+        let reject;
+        let plays = 0;
+        const video = {
+            dataset: { src: "old.mp4" },
+            play() {
+                plays++;
+                return new Promise((_, fail) => { reject = fail; });
+            },
+            setAttribute() {}, removeAttribute() {},
+        };
+        context.playPreview(video, "1");
+        video.dataset.src = next;
+        video.muted = !next;
+        reject(new DOMException("Source replaced", "AbortError"));
+        await new Promise(resolve => setImmediate(resolve));
+        assert.equal(plays, 1);
+        assert.equal(video.muted, !next);
+    }
 });
 
 test("a new run keeps the mute switch where it was left", () => {
