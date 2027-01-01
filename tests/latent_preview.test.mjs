@@ -210,6 +210,22 @@ test("only confirmed video and audio samplers create clickable placeholders", as
             assert.equal(box.video.muted, id !== "1");
             assert.equal(box.wrap.inert, false);
         }
+        // Batch review can reuse this exact sampler ID for the next take.
+        const request = { detail: { request_id: "batch", batch_label: "Pass 1" } };
+        listeners.get("fbnodes.ltx_review.request")(request);
+        for (const id of ["1", "1:2"]) {
+            const box = nodes.get(id).widgets[0]._fb;
+            assert.equal(box.video.dataset.src, "");
+            assert.equal(box.video.onloadedmetadata, null);
+            assert.equal(box.video.muted, true);
+            assert.equal(box.audioReady, false);
+        }
+        listeners.get("fbnodes.ltx_review.review_done")(request);
+        listeners.get("PM_latentpreview_clip")({ detail: { id: "1:2", url: "/retry.mp4", picture: video } });
+        const retry = nodes.get("1").widgets[0]._fb.video;
+        retry.onloadedmetadata();
+        assert.equal(retry.dataset.src, "/retry.mp4");
+        assert.equal(retry.muted, false);
         listeners.get("executing")({ detail: "3" });
         assert.equal(nodes.get("3").widgets.length, 0);
         listeners.get("PM_latentpreview_clip")({ detail: { id: "3", picture: true, placeholder: true } });
@@ -728,6 +744,83 @@ test("switching a still preview to an audio/video clip restores sound and playba
     assert.equal(widget._fb.audioReady, true);
 });
 
+test("Firefox autoplay denial keeps the clip moving and permits sound on the first page interaction", async () => {
+    const { context } = setup();
+    const plays = [];
+    const video = {
+        src: "step.mp4", dataset: { src: "step.mp4" }, style: { display: "block" },
+        videoWidth: 160, videoHeight: 100,
+        setAttribute() {}, removeAttribute() {}, pause() {},
+        play() {
+            plays.push(this.muted);
+            if (plays.length === 1) return Promise.reject(new DOMException("Blocked", "NotAllowedError"));
+            this.onplay();
+            return Promise.resolve();
+        },
+    };
+    const wrap = { style: {}, classList: {
+        contains: name => name === "sound", add() {}, remove() {}, toggle() {},
+    } };
+    const mute = { parentElement: wrap, dataset: {}, classList: { remove() {} } };
+    const widget = { name: "pmlatentpreview", _fb: { video, wrap, mute, canvas: { style: {} } } };
+    context.getNodeById = () => ({ widgets: [widget] });
+    vm.runInContext("executionActive = true", context);
+    context.showPreviewClip("1", video.src);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(plays, [false, true]);
+    assert.equal(video.muted, true);
+    assert.equal(mute.dataset.muted, "1");
+    assert.equal(vm.runInContext("previewMuted", context), false);
+    context.retryPreviewSound({ isTrusted: false });
+    assert.equal(video.muted, true);
+    context.retryPreviewSound({ type: "click", isTrusted: true });
+    assert.equal(video.muted, false);
+    assert.equal(mute.dataset.muted, "0");
+    assert.deepEqual(plays, [false, true, false]);
+    context.setPreviewMuted(true);
+    context.retryPreviewSound({ type: "keydown", isTrusted: true });
+    assert.equal(video.muted, true);
+});
+
+test("a silent sampler gets the selected VAE again without a manual pause or unmute", async () => {
+    const { context, extension } = setup({
+        "FBnodes.PreviewAudioVae": "h3.safetensors",
+        "FBnodes.PreviewLtxAudioVae": "ltx.safetensors",
+    });
+    const events = new Map();
+    const posts = [];
+    context.window = { addEventListener() {} };
+    context.api = {
+        addEventListener(name, handler) { events.set(name, handler); },
+        async fetchApi(url, options) { posts.push(JSON.parse(options.body)); },
+    };
+    await extension.init();
+    events.get("execution_start")();
+    const report = (family, active_vae) => events.get("fbnodes_preview_audio_family")({ detail: { family, active_vae } });
+    const before = posts.length;
+    report("minimax", "h3.safetensors");
+    report("ltx", "ltx.safetensors");
+    assert.equal(posts.length, before);
+    report("minimax", "");
+    assert.equal(posts.length, before + 1);
+    assert.equal(posts.at(-1).audio_vae, "h3.safetensors");
+    assert.equal(posts.at(-1).paused, false);
+    assert.equal(posts.at(-1).muted, false);
+    function assertNoRetry() {
+        const count = posts.length;
+        report("ltx", "");
+        assert.equal(posts.length, count);
+    }
+    context.setPlaybackPaused(true, true);
+    assertNoRetry();
+    context.setPlaybackPaused(false, true);
+    context.setPreviewMuted(true);
+    assertNoRetry();
+    context.setPreviewMuted(false);
+    events.get("execution_success")();
+    assertNoRetry();
+});
+
 test("an aborted preview cannot mute a new clip or restart a retired player", async () => {
     const { context } = setup();
     context.soundId = () => "1";
@@ -901,7 +994,7 @@ test("menu warns at the top and badges disabled or Latent2RGB previews, respecti
             api: { addEventListener(name, fn) { apiEvents.set(name, fn); }, async fetchApi(url) { return { ok: true, async json() {
                 return url.endsWith("/status") ? { preview_method: serverMethod } : { preview: [], audio: [] };
             } }; } },
-            URL, T: { warn: "gold", warnInk: "#ffdca8", warnSoft: "#3a2a10" }, el: element, ensureKitCss() {},
+            URL, T: { danger: "red", dangerInk: "pink", warn: "gold", warnInk: "#ffdca8", warnSoft: "#3a2a10" }, el: element, ensureKitCss() {},
             document: {
                 body: { append(panel) { panels.push(panel); } },
                 querySelectorAll() { return panels.flatMap(panel => panel.children.filter(child => child?.className === "preview-warning")); },
@@ -969,6 +1062,27 @@ test("menu warns at the top and badges disabled or Latent2RGB previews, respecti
             assert.equal(warning.hidden, false);
             values["FBnodes.PreviewAudioVae"] = "h3.safetensors";
             settingEvents.get("FBnodes.PreviewAudioVae.change")();
+            assert.equal(warning.hidden, true);
+            const report = detail => apiEvents.get("fbnodes_preview_audio_family")({ detail });
+            const mt = "MiniMax/minimax_h3_audio_vae_mt_fp32.safetensors";
+            report({ family: "minimax", active_vae: "h3.safetensors", workflow_vae: mt, unavailable: true });
+            assert.match(button.innerHTML, /background:red.*>!<\/span>/);
+            assert.match(button.title, /to match your workflow/);
+            assert.match(warning.textContent, /minimax_h3_audio_vae_mt_fp32/);
+            assert.equal(warning.style.color, "pink");
+            values["FBnodes.PreviewAudio"] = false;
+            settingEvents.get("FBnodes.PreviewAudio.change")();
+            assert.equal(warning.hidden, true);
+            assert.doesNotMatch(button.innerHTML, />!<\/span>/);
+            values["FBnodes.PreviewAudio"] = true;
+            values["FBnodes.PreviewAudioVae"] = mt;
+            settingEvents.get("FBnodes.PreviewAudioVae.change")();
+            assert.equal(warning.hidden, true);
+            report({ family: "ltx", active_vae: "ltx.safetensors", unavailable: true });
+            assert.match(button.title, /LTX audio VAE .* isn.t loaded/);
+            assert.match(button.title, /Select the same audio VAE/);
+            assert.match(button.innerHTML, /background:red/);
+            report({ family: "ltx", active_vae: "ltx.safetensors" });
             assert.equal(warning.hidden, true);
             values["FBnodes.PreviewLtxAudioVae"] = "";
             settingEvents.get("FBnodes.PreviewLtxAudioVae.change")();
@@ -1069,4 +1183,59 @@ test("VHS preview ownership still suppresses FBnodes settings", async () => {
     const { workflow } = await app.graphToPrompt();
     assert.equal(workflow.extra.FB_inject_krea2, undefined);
     assert.equal(workflow.extra.PM_latentpreview, undefined);
+});
+test("Video Review holds detached preview players and rejects late sampler clips until review ends", async () => {
+    const { context, extension } = setup();
+    const events = new Map();
+    context.api = {
+        addEventListener(name, fn) { events.set(name, fn); },
+        fetchApi() { return Promise.resolve(); },
+    };
+    context.window = { addEventListener() {} };
+    await extension.init();
+    const emit = (event, detail) => events.get(event)({ detail });
+    emit("execution_start");
+    const makePlayer = () => ({
+        dataset: { src: "preview.mp4" }, setAttribute() {}, removeAttribute() {},
+        load() { this.released = true; },
+        play() { this.paused = false; return Promise.resolve(); },
+        pause() { this.paused = true; },
+    });
+    const player = makePlayer();
+    const clips = [];
+    context.showPreviewClip = id => {
+        clips.push(id);
+        if (!id.includes(":")) context.playPreview(player, id);
+    };
+    const clip = id => emit("PM_latentpreview_clip", { id, url: "preview.mp4" });
+    clip("1:2");
+    assert.equal(player.paused, false);
+    assert.equal(player.muted, false);
+    // The node can no longer be found through the foreground workflow.
+    context.getNodeById = () => null;
+    player.dataset.holding = "1";
+    emit("fbnodes.ltx_review.request", { request_id: "pending" });
+    assert.equal(player.paused, true);
+    assert.equal(player.muted, true);
+    assert.equal(player.released, true);
+    assert.equal(player.dataset.src, "");
+    assert.equal(player.dataset.holding, "");
+    emit("fbnodes.ltx_review.review_done", { request_id: "older" });
+    clip("1:3");
+    emit("PM_latentpreview", { id: "1:4", length: 1 });
+    await Promise.resolve();
+    assert.deepEqual(clips, ["1", "1:2"]);
+    assert.equal(player.paused, true);
+    assert.equal(player.muted, true);
+    emit("fbnodes.ltx_review.review_done", { request_id: "pending" });
+    assert.equal(player.paused, true, "closing the review must not replay the old clip");
+    clip("5");
+    assert.equal(player.paused, false);
+    assert.equal(player.muted, false);
+    emit("fbnodes.ltx_review.request", { request_id: "interrupted" });
+    emit("execution_interrupted");
+    emit("execution_start");
+    clip("6");
+    assert.equal(player.paused, false);
+    assert.equal(player.muted, false);
 });

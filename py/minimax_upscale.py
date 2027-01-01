@@ -187,8 +187,12 @@ def collect_media(bundle, references):
     counts = {"image": 0, "video": 0, "audio": 0}
     for entry in references:
         kind = entry["kind"]
-        counts[kind] += 1
-        index = counts[kind]
+        # Retain sparse numbered slots on a Load Latent+ → Save round trip.
+        suffix = entry.get("name", "").removeprefix(f"ref_{kind}_")
+        index = int(suffix) + 1 if suffix.isdecimal() else counts[kind] + 1
+        if f"{kind}_{index}" in media:  # Legacy chained collectors can repeat names.
+            index = counts[kind] + 1
+        counts[kind] = max(counts[kind], index)
         media[f"{kind}_{index}"] = entry["data"]
         if kind == "video" and entry.get("audio") is not None:
             media[f"video_audio_{index}"] = entry["audio"]
@@ -257,3 +261,17 @@ def recipe_mods(rows, registry):
         if weight % 1 > 1e-6:
             stack.append((members[index], weight % 1))
     return stack
+
+
+def recipe_prompt(recipe):
+    """Match the primary Prompt Manager prompt without stripping its formatting."""
+    models = recipe.get("models") or {}
+    primary = (models.get("model_a") or {}).get("positive_prompt")
+    if isinstance(primary, str) and primary.strip():
+        return primary
+    candidates = [recipe.get("positive_prompt"), recipe.get("prompt")]
+    candidates.extend(block.get("positive_prompt") for block in models.values() if isinstance(block, dict))
+    texts = {text for text in candidates if isinstance(text, str) and text.strip()}
+    if len(texts) > 1:
+        raise ValueError("This recipe has several prompts and no primary prompt. Select one in Manual mode.")
+    return next(iter(texts), "")

@@ -13,14 +13,15 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { mountCard } from "./fbui/card.js";
-import { notifyChange, toast } from "./fbui/comfy.js";
+import { openInSystemPlayer } from "./common/load_plus.js";
+import { notifyChange } from "./fbui/comfy.js";
 import { button, helpBadge, ICONS } from "./fbui/controls.js";
 import { chainCallback, el } from "./fbui/dom.js";
 import { makeScrub } from "./fbui/scrub.js";
 import { findWidget, hideInputsInDef, hideWidget, suppressCorePreview } from "./fbui/widgets.js";
 import { chip, chipRow, comboSelect, prefixControl } from "./common/save_rows.js";
 import { CAPTION_HEIGHT } from "./fbui/theme.js";
-import { installExecStart } from "./common/exec_start.js";
+import { allNodes, installExecStart } from "./common/exec_start.js";
 
 const NODE_NAME = "SaveVideoPlus";
 const BROWSER_PREVIEW = "FBnodes.SaveVideoBrowserPreview";
@@ -36,7 +37,8 @@ const SAVE_VIDEO_HELP = [
     ["%elapsed%", "time in seconds the run took"],
     ["%width% %height%", "the video size"],
     "ComfyUI's own keywords work too, such as %year% or %date:yyyy-MM-dd%.",
-    "Connect filename to Save Latent+ to save a matching latent and recipe beside the video.",
+    "Enable Data and connect the sampled latent. Prompt Manager’s manager_data and Collect H3 References are optional. The matching .latent stores the recipe and references.",
+    "With Data enabled, H3 Upscaler+ saves the pair as the draft name plus _Upscale. Keep linked shots under the ComfyUI output folder for automatic continuity.",
 ];
 
 const first = (value) => (Array.isArray(value) ? value[0] : value);
@@ -45,13 +47,24 @@ const saving = (node) => findWidget(node, "save")?.value !== false;
 const customEncoding = (node) => saving(node) && findWidget(node, "custom_encoding")?.value === true;
 
 // Custom encoding is available when saving to disk.
+function twoChips(...chips) {
+    const element = chipRow(...chips);
+    element.style.gridTemplateColumns = "repeat(2, minmax(0, 1fr))";
+    return { element, sync: () => chips.forEach(item => item.sync()) };
+}
+
 function outputControl(node, card) {
-    const chips = [
+    return twoChips(
         chip(node, card, "save", { text: "Save", icon: ICONS.save, title: "Lit: save to the output folder. Unlit: a preview only, in temp." }),
+        chip(node, card, "save_latent", { text: "Data", icon: ICONS.grid, active: () => saving(node), title: "Save a matching latent with recipe and references." }),
+    );
+}
+
+function videoControl(node, card) {
+    return twoChips(
         chip(node, card, "custom_encoding", { text: "Custom", icon: ICONS.film, active: () => saving(node), title: "Lit: encode with the codec, chroma and CRF below. Unlit: ComfyUI's own encoder, with the incoming video's settings." }),
         chip(node, card, "auto_play", { text: "Autoplay", icon: ICONS.play, title: "Play the video on the node when a new result arrives." }),
-    ];
-    return { element: chipRow(...chips), sync: () => chips.forEach((item) => item.sync()) };
+    );
 }
 
 // Codec, chroma and CRF on one line, as Save Image+'s Format row.
@@ -98,8 +111,11 @@ function setResult(node, payload) {
     if (typeof path !== "string") return false;
     if (node._fb.lastPayload === payload) return true;
     const preview = first(payload?.images);
+    const paired = first(payload?.saved_latent_path);
     const result = {
         path,
+        // Video-only saves and temporary previews keep the last successful pair.
+        lastLatent: paired || readResult(node)?.lastLatent || null,
         needsExternal: Boolean(first(payload?.needs_external_player)),
         preview: preview?.filename ? { filename: preview.filename, subfolder: preview.subfolder || "", type: preview.type || "output" } : null,
     };
@@ -108,6 +124,11 @@ function setResult(node, payload) {
     const fresh = node._fb.runsSeen !== runsStarted;
     node._fb.runsSeen = runsStarted;
     node._fb.show(result, { fresh });
+    if (paired) {
+        for (const target of allNodes(node.graph?.rootGraph ?? node.graph)) {
+            if (target.type === "LoadLatentFile") target._fb?.acceptSaved?.(paired);
+        }
+    }
     return true;
 }
 
@@ -135,22 +156,8 @@ function viewUrl(result) {
     return "";
 }
 
-async function openInPlayer(node) {
-    const path = readResult(node)?.path;
-    if (!path) return;
-    try {
-        const response = await api.fetchApi("/fbnodes/open-in-player", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ path }),
-        });
-        if (!response.ok) {
-            const body = await response.json().catch(() => ({}));
-            throw new Error(body.error || `Request failed (${response.status})`);
-        }
-    } catch (error) {
-        toast(`Could not open the system player: ${error.message}`, { severity: "warn" });
-    }
+function openInPlayer(node) {
+    return openInSystemPlayer(readResult(node)?.path);
 }
 
 // ---------------------------------------------------------------- panels
@@ -336,12 +343,27 @@ function migrateMetadataInput(node) {
     delete input.widget;
 }
 
-// Keep existing data wires on saved graphs. New graphs use Save Latent+.
+const DATA_INPUTS = [
+    ["latent", "LATENT"], ["manager_data", "MANAGER_DATA"], ["references", "H3_REFMOD_REFERENCES"],
+];
+
 function syncReferenceInputs(node) {
     if (!node.inputs || !node.removeInput) return;
+    const show = findWidget(node, "save_latent")?.value || node.inputs.some(i => i.name === "save_latent" && i.link != null);
+    // Leave existing connections intact, including older indexed image wires.
     for (let i = node.inputs.length - 1; i >= 0; i--) {
         const input = node.inputs[i];
-        if (input.link == null && /^(latent|manager_data|image_[1-9]\d*)$/.test(input.name)) node.removeInput(i);
+        if (input.link != null || input.widget) continue;
+        if (/^image_[1-9]\d*$/.test(input.name) || (!show && DATA_INPUTS.some(([name]) => name === input.name))) {
+            node.removeInput(i);
+        }
+    }
+    if (show) {
+        for (const [name, type] of DATA_INPUTS) {
+            if (!node.inputs.some(input => input.name === name)) {
+                node.addInput(name, type, { shape: globalThis.LiteGraph?.HOLLOW_CIRCLE_SHAPE });
+            }
+        }
     }
 }
 
@@ -361,7 +383,6 @@ function setupNode(node) {
     hideWidget(lastResult);
     hideWidget(findWidget(node, "exec_start"));
     hideWidget(findWidget(node, "recipe_format"));
-    hideWidget(findWidget(node, "save_latent"));
     // Keep the old position in widgets_values. Read the current preference
     // when building a prompt, including for workflows saved with Preview on.
     const browserCompat = findWidget(node, "browser_compat");
@@ -376,7 +397,8 @@ function setupNode(node) {
             { group: "options", label: "Options" },
             { label: "Folder", control: prefixControl(0, { name: "vid" }), widgets: ["filename_prefix"], group: "options" },
             { label: "Name", control: prefixControl(1, { name: "vid" }), group: "options" },
-            { label: "Output", control: outputControl, widgets: ["save", "custom_encoding", "auto_play"], group: "options" },
+            { label: "Output", control: outputControl, widgets: ["save", "save_latent"], group: "options" },
+            { label: "Video", control: videoControl, widgets: ["custom_encoding", "auto_play"], group: "options" },
             { label: "Encoding", control: encodingControl, widgets: ["codec", "chroma", "crf"], group: "options", when: (_values, n) => customEncoding(n) },
             { panel: stagePanel, grow: true, height: STAGE_MIN_HEIGHT },
             { panel: captionPanel, height: CAPTION_HEIGHT },
@@ -385,6 +407,7 @@ function setupNode(node) {
     helpBadge(node, SAVE_VIDEO_HELP);
 
     const refreshInputs = () => queueMicrotask(() => syncReferenceInputs(node));
+    chainCallback(findWidget(node, "save_latent"), "callback", refreshInputs);
     chainCallback(node, "onConnectionsChange", refreshInputs);
     chainCallback(node, "onConfigure", refreshInputs);
     refreshInputs();

@@ -7,17 +7,41 @@ import { chainCallback, el } from "./fbui/dom.js";
 import { makeScrub, scrubSteps } from "./fbui/scrub.js";
 import { comboValues, findWidget, hideInputsInDef } from "./fbui/widgets.js";
 import { modelMenu } from "./common/model_paths.js";
+import { registerBatch, stitchQualitySetting } from "./common/h3_batch.js";
 
 const OVERRIDES = [
-    ["video", "VIDEO"],
     ["manager_data", "MANAGER_DATA"], ["references", "H3_REFMOD_REFERENCES"], ["prompt", "STRING"],
 ];
 const linked = (node, name) => node.inputs?.some(input => input.name === name && input.link != null);
 const manual = (values, node) => values.mode === "Manual" || linked(node, "mode");
 
+function restorePreset(node, info) {
+    // Positional workflows saved before Seed was a widget put Mode in its place.
+    const seed = findWidget(node, "seed");
+    if (!["Automatic", "Manual"].includes(seed?.value)) return;
+    const saved = info?.widgets_values;
+    if (!Array.isArray(saved)) return;
+    const offset = node.widgets.indexOf(seed);
+    const names = ["mode", "filter_h3", "turbo_lora", "turbo_strength", "filter_upsamplers"];
+    names.forEach((name, i) => {
+        const widget = findWidget(node, name);
+        if (widget && saved[offset + i] != null) widget.value = saved[offset + i];
+    });
+    seed.value = 0;
+    findWidget(node, "control_after_generate").value = "randomize";
+}
+
 function syncOverrides(node) {
     if (!node.inputs) return;
     const show = manual({ mode: findWidget(node, "mode")?.value }, node);
+    // Comfy restores sockets saved during development even after their definitions are gone.
+    for (let i = node.inputs.length - 1; i >= 0; i--) {
+        if (["keystone", "before", "after", "saved_context"].includes(node.inputs[i].name)) node.removeInput(i);
+    }
+    // Older Automatic workflows omitted the video socket.
+    if (!node.inputs.some(input => input.name === "video")) {
+        node.addInput("video", "VIDEO", { shape: globalThis.LiteGraph?.HOLLOW_CIRCLE_SHAPE });
+    }
     // These are optional, socket-only inputs. Never remove a wire or a widget.
     for (const [name, type] of OVERRIDES) {
         const index = node.inputs.findIndex(input => input.name === name);
@@ -129,6 +153,7 @@ const ROWS = [
     { widgets: ["mode", "megapixels"], label: "Mode", control: modeTarget },
     { widget: "conditioning", label: "Conditioning", kind: "segment", when: manual },
     { group: "presets", label: "Presets" },
+    { pair: ["seed", "control_after_generate"], label: "Seed", group: "presets" },
     { widget: "steps", label: "Steps", group: "presets" },
     { widget: "denoise", label: "Denoise", group: "presets" },
     { widget: "sampler_name", label: "Sampler", kind: "select", group: "presets" },
@@ -153,7 +178,9 @@ const ROWS = [
 
 app.registerExtension({
     name: "FBnodes.MiniMaxH3UpscalerPlus",
+    settings: [stitchQualitySetting],
     beforeRegisterNodeDef(nodeType, nodeData) {
+        if (nodeData.name === "MiniMaxH3BatchUpscalerPlus") return registerBatch(nodeType, nodeData, ROWS);
         if (nodeData.name !== "MiniMaxH3UpscalerPlus") return;
         hideInputsInDef(nodeData, ROWS.flatMap(row => row.pair ?? row.widgets ?? (row.widget ? [row.widget] : [])));
         chainCallback(nodeType.prototype, "onNodeCreated", function () {
@@ -171,15 +198,17 @@ app.registerExtension({
                 });
             };
             chainCallback(findWidget(this, "mode"), "callback", schedule);
-            chainCallback(this, "onConfigure", schedule);
+            chainCallback(this, "onConfigure", info => {
+                restorePreset(this, info);
+                schedule();
+            });
             chainCallback(this, "onConnectionsChange", schedule);
             schedule();
             helpBadge(this, [
-                "Automatic uses the latent's recipe, references and saved conditioning. Existing manual wires stay connected but are ignored.",
-                "For older files with just one or two images, Automatic treats them as keyframes. Choose Manual to use them as references instead.",
-                "Manual accepts a video when no latent is supplied. Frames are treated as 24 fps. The video keeps its audio and frame count. The latent may have extra frames for H3.",
-                "A latent takes priority over video. With video alone, the node looks for a saved recipe. Connect manager_data to override it.",
-                "Leave seed disconnected for a new random seed each run.",
+                "Connect a latent or a video. A latent takes priority in both modes. Video is encoded at 24 fps and keeps its original soundtrack and frame count.",
+                "Automatic uses the saved recipe and conditioning. With video alone, it looks for a recipe in the matching latent, JSON or video metadata.",
+                "Manual lets you override the prompt, manager data, references and conditioning. Automatic ignores these wires.",
+                "Set the seed under Presets. Choose fixed to repeat a run or randomize for a new seed.",
                 "Models and Upsamplers have separate file filters. Use Turbo LoRA for a base H3 model that needs acceleration. Active RefMods need H3RefModPicker.",
                 "Recommended upscaler and refiner. Click a filename to copy it.",
                 ["minimax_h3_latent_upscaler_3d_bf16.safetensors", ""],

@@ -8,10 +8,11 @@ import folder_paths
 import torch
 
 from ..py.minimax_upscale import (
-    FOLDERS, SELECT, active_conditioning, collect_media, encode_video, file_choices, fit_waveform, recipe_loras, recipe_mods,
+    FOLDERS, SELECT, active_conditioning, collect_media, encode_video, file_choices, fit_waveform, recipe_loras, recipe_mods, recipe_prompt,
     preview_soundtrack, reference_inputs, target_size,
 )
-from .save_video import _recipe_json, _video_details, _video_recipe
+from ..py.h3_continuity import apply_context, streams
+from .save_video import _read_latent_file, _recipe_json, _video_details, _video_recipe
 
 
 class MiniMaxH3UpscalerPlus:
@@ -21,7 +22,8 @@ class MiniMaxH3UpscalerPlus:
     FUNCTION = "upscale"
     DESCRIPTION = (
         "Connect Load Latent+ to restore a MiniMax H3 clip, prompt, LoRAs and references. "
-        "In Manual mode connect a 24 fps video instead, or override the recipe and references. "
+        "Without a latent, the node encodes the video input at 24 fps. "
+        "Manual mode lets you override conditioning, the recipe and references. "
         "The original audio and frame count are preserved."
     )
 
@@ -54,8 +56,7 @@ class MiniMaxH3UpscalerPlus:
             },
             "optional": {
                 "latent": ("LATENT", {"tooltip": "Takes priority over video in both modes."}),
-                "seed": ("INT", {"forceInput": True, "min": 0, "max": 0xffffffffffffffff,
-                                 "tooltip": "Leave disconnected for a random seed on every run."}),
+                "seed": ("INT", {"default": 0, "min": 0, "max": 0xffffffffffffffff, "control_after_generate": True}),
                 "manager_data": ("MANAGER_DATA", {"lazy": True, "tooltip": "Manual mode replaces the embedded recipe."}),
                 "references": ("H3_REFMOD_REFERENCES", {"lazy": True, "tooltip": "Manual mode uses Collect H3 References."}),
                 "prompt": ("STRING", {"forceInput": True, "lazy": True, "tooltip": "Manual mode replaces just the prompt."}),
@@ -64,7 +65,7 @@ class MiniMaxH3UpscalerPlus:
                 "turbo_lora": (["None", *folder_paths.get_filename_list("loras")], {"default": "None"}),
                 "turbo_strength": ("FLOAT", {"default": 1.0, "min": -10.0, "max": 10.0, "step": 0.01}),
                 "filter_upsamplers": ("BOOLEAN", {"default": True}),
-                "video": ("VIDEO", {"lazy": True, "tooltip": "Manual mode encodes the video at 24 fps when no latent is supplied."}),
+                "video": ("VIDEO", {"lazy": True, "tooltip": "Encoded at 24 fps only when no latent is supplied."}),
             },
         }
 
@@ -74,9 +75,7 @@ class MiniMaxH3UpscalerPlus:
         return False if "seed" in inputs else float("nan")
 
     def check_lazy_status(self, mode="Automatic", **inputs):
-        if mode != "Manual":
-            return []
-        keys = ["manager_data", "references", "prompt"]
+        keys = ["manager_data", "references", "prompt"] if mode == "Manual" else []
         if inputs.get("latent") is None:
             keys.append("video")
         return [key for key in keys if key in inputs and inputs[key] is None]
@@ -85,7 +84,7 @@ class MiniMaxH3UpscalerPlus:
                 steps, denoise, sampler_name, scheduler, shift_video, shift_audio,
                 clip, video_vae, audio_vae, latent=None, manager_data=None, references=None, prompt=None,
                 mode="Automatic", filter_h3=True, turbo_lora="None", turbo_strength=1.0,
-                seed=None, filter_upsamplers=True, video=None):
+                seed=None, filter_upsamplers=True, video=None, *, batch_sources=None, batch_models=None):
         import nodes
         from comfy_extras import nodes_custom_sampler as sampling
         from comfy_extras.nodes_audio import VAEDecodeAudio
@@ -97,8 +96,8 @@ class MiniMaxH3UpscalerPlus:
         from comfy_extras.nodes_video import CreateVideo
         from comfy_api.input_impl import VideoFromFile
 
-        if latent is None and (mode != "Manual" or video is None):
-            raise ValueError("Connect a MiniMax H3 latent or choose Manual and connect a video.")
+        if latent is None and video is None:
+            raise ValueError("Connect a MiniMax H3 latent or a video.")
         for key, file in (("model", model), ("upscaler", upscaler), ("clip", clip),
                           ("video_vae", video_vae), ("audio_vae", audio_vae)):
             if file == SELECT:
@@ -115,7 +114,7 @@ class MiniMaxH3UpscalerPlus:
                 source = _video_recipe(path if isinstance(path, str) else None, getattr(components, "metadata", None))
         recipe = json.loads(_recipe_json(source)) if source else {"version": 2, "models": {}}
         block = recipe.setdefault("models", {}).setdefault("model_a", {})
-        text = prompt if prompt is not None else block.get("positive_prompt", "")
+        text = prompt if prompt is not None else recipe_prompt(recipe)
         media = collect_media(bundle, references)
         if mode == "Automatic":
             source_mode = active_conditioning(block, media)
@@ -138,8 +137,18 @@ class MiniMaxH3UpscalerPlus:
             visual, audio = LTXVSeparateAVLatent.execute({"samples": latent["samples"]}).result
             if "sample_rate" in latent:
                 audio["sample_rate"] = latent["sample_rate"]
-        vae, = nodes.VAELoader().load_vae(video_vae)
-        sound_vae, = nodes.VAELoader().load_vae(audio_vae)
+
+        def load(key, loader):
+            # Cache only unpatched loaders for this queue item. Each shot still
+            # gets its own conditioning, LoRAs, RefMods and sampler state.
+            if batch_models is None:
+                return loader()
+            if key not in batch_models:
+                batch_models[key] = loader()
+            return batch_models[key]
+
+        vae, = load("video", lambda: nodes.VAELoader().load_vae(video_vae))
+        sound_vae, = load("audio", lambda: nodes.VAELoader().load_vae(audio_vae))
         if latent is None:
             visual, audio, sound, (width, height, length), count = encode_video(components, vae, sound_vae, megapixels)
             del components
@@ -147,13 +156,23 @@ class MiniMaxH3UpscalerPlus:
             sound, = VAEDecodeAudio.execute(sound_vae, audio).result
 
         # Scale the video stream alone. Keep the source audio masked throughout refinement.
-        scaler, = LatentUpscaleModelLoader.execute(upscaler).result
+        scaler, = load("upscaler", lambda: LatentUpscaleModelLoader.execute(upscaler).result)
         scaled, = MiniMaxH3LatentUpscaleWithModel.execute(scaler, visual, width, height).result
+        # Only the batch planner can supply approved neighbours for this pass.
+        sources = {}
+        for role, path in (batch_sources or {}).items():
+            neighbour = _read_latent_file(str(path), references=())[0]
+            neighbour["fbnodes"] = {"source_path": str(path)}
+            streams(neighbour)
+            if role != "keystone":
+                neighbour, = MiniMaxH3LatentUpscaleWithModel.execute(scaler, neighbour, width, height).result
+            sources[role] = neighbour
+            del neighbour
         del scaler, visual
         masked_audio = dict(audio, noise_mask=torch.zeros_like(audio["samples"]))
         joint, = LTXVConcatAVLatent.execute(scaled, masked_audio).result
 
-        encoder, = nodes.CLIPLoader().load_clip(clip, type="minimax")
+        encoder, = load("clip", lambda: nodes.CLIPLoader().load_clip(clip, type="minimax"))
         if conditioning == "Ref to Video":
             positive = MiniMaxH3ReferenceToVideo.execute(
                 encoder, text, width, height, length, vae=vae, audio_vae=sound_vae,
@@ -168,7 +187,20 @@ class MiniMaxH3UpscalerPlus:
             apply = nodes.NODE_CLASS_MAPPINGS["H3RefModApplySimple"]
             positive, = apply.execute(positive, mods=mods).result
 
-        diffusion, = nodes.UNETLoader().load_unet(model, "default")
+        recipe.pop("h3_continuity", None)
+        context = {}
+        if batch_sources is not None:
+            saved = bundle.get("continuity") or {}
+            positive, joint, _, _ = apply_context(
+                positive, joint, sources, saved.get("head") or 22, saved.get("tail") or 22,
+                saved.get("hold_audio", True), saved=saved, output=folder_paths.get_output_directory(),
+                saved_key=bundle.get("keystone"))
+            context = joint["fbnodes"]
+            if context.get("continuity"):
+                recipe["h3_continuity"] = context["continuity"]
+        del sources
+
+        diffusion, = load("model", lambda: nodes.UNETLoader().load_unet(model, "default"))
         diffusion, = MiniMaxH3SigmaShift.execute(diffusion, shift_video, shift_audio).result
         if turbo_lora != "None" and turbo_strength:
             diffusion, = nodes.LoraLoaderModelOnly().load_lora_model_only(diffusion, turbo_lora, turbo_strength)
@@ -205,6 +237,6 @@ class MiniMaxH3UpscalerPlus:
                         "refiner": refiner, "refiner_strength": refiner_strength, "audio_vae": audio_vae,
                         "shift_video": shift_video, "shift_audio": shift_audio},
         })
-        refined["fbnodes"] = {"images": media, "manager_data": recipe, "format": "MiniMaxH3",
+        refined["fbnodes"] = {**context, "upscale_of": bundle.get("source_path"), "images": media, "manager_data": recipe, "format": "MiniMaxH3",
                               "video": _video_details(width, height, count, 24)}
         return output, refined, recipe

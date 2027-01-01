@@ -301,6 +301,9 @@ def _latent_info(path):
     info["references"] = sorted(refs, key=lambda name: (name.rsplit("_", 1)[0], len(name), name))
     info["details"] = _latent_video_details(metadata, {}, video_shape=shape)
     info["cover"] = REFERENCE_PREFIX + "thumbnail" in keys
+    stem = os.path.splitext(path)[0]
+    info["video_preview"] = next((stem + ext for ext in (".mp4", ".mov", ".webm", ".avi")
+                                  if os.path.isfile(stem + ext)), None)
     return info
 
 
@@ -313,6 +316,7 @@ async def latent_info(request):
         return server.web.Response(status=404)
     try:
         info = await asyncio.to_thread(_latent_info, path)
+        info["modified"] = os.path.getmtime(path)
     except Exception:
         return server.web.Response(status=422)
     return server.web.json_response(info, headers={"Cache-Control": "no-store"})

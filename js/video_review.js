@@ -1,6 +1,6 @@
 /**
- * Video Review (FBnodes): the run pauses on the decoded clip, which fills the
- * screen with the review panel beside it. Proceed lets the run go on, Cancel
+ * Video Review (FBnodes): the run pauses on a clip in its workflow tab.
+ * The review panel sits beside it. Proceed lets the run go on, Cancel
  * stops it, Requeue stops it and queues the workflow again. When the node's
  * timer runs out its timeout action (proceed or cancel) happens.
  *
@@ -15,10 +15,11 @@ import { toast } from "./fbui/comfy.js";
 import { button } from "./fbui/controls.js";
 import { chainCallback, el } from "./fbui/dom.js";
 import { findWidget, hideInputsInDef, widgetLinked } from "./fbui/widgets.js";
-import { countdown, ding, ensureReviewCss, installWorkflowTabMemory, nodeTitle, rememberActiveWorkflowTab, reviewQueue, tryRequeuePrompt } from "./common/review.js";
+import { RADIUS_CARD, T } from "./fbui/theme.js";
+import { countdown, ensureReviewCss, MARGIN, mountReview, PANEL_WIDTH, nodeTitle, reviewQueue, tryRequeuePrompt } from "./common/review.js";
 
 const NODE_NAME = "LTXReview";
-const CSS_ID = "fbnodes-video-review-css-v1";
+const CSS_ID = "fbnodes-video-review-css-v2";
 
 function ensureVideoReviewCss() {
     ensureReviewCss();
@@ -26,7 +27,11 @@ function ensureVideoReviewCss() {
     const style = document.createElement("style");
     style.id = CSS_ID;
     style.textContent = `
-.fbnodes-review-video{width:100%;height:100%;object-fit:contain;display:block;background:#000}
+.fbnodes-review.clip{background:${T.shade}}
+.fbnodes-review.clip:not([hidden]){display:flex;align-items:center;justify-content:center;gap:${MARGIN}px}
+.fbnodes-review.clip.stacked{flex-direction:column}
+.fbnodes-review.clip .fbnodes-review-panel{position:static;flex:none;max-height:100%;overflow:auto}
+.fbnodes-review-video{display:block;object-fit:contain;background:${T.plate};border-radius:${RADIUS_CARD}px;box-shadow:0 0 0 1px ${T.plateEdge}}
 `;
     document.head.append(style);
 }
@@ -44,13 +49,21 @@ async function answer(requestId, body) {
     }
 }
 
+// Keep native pixels for larger clips. For drafts aim for an 800px long
+// edge, allowing 768px (e.g. 384 x 2) to avoid an unnecessary extra step.
+function reviewScale(width, height, availableWidth, availableHeight) {
+    const edge = Math.max(width, height);
+    const target = Math.max(Math.ceil(768 / edge), Math.round(800 / edge));
+    const fit = Math.min(availableWidth / width, availableHeight / height);
+    if (fit >= target) return target;
+    return Math.floor(fit) * edge >= 768 ? Math.floor(fit) : fit;
+}
+
 // ---------------------------------------------------------------- screen
 
 // Opens the review for `detail`; done() hands the screen to the next one.
 // Returns the function that closes it.
 function showReview(detail, done) {
-    // The sampler preview keeps its own loop. Hold it while this player is up.
-    window.dispatchEvent(new CustomEvent("fbnodes-pause-latent-preview"));
     ensureVideoReviewCss();
     const requestId = String(detail.request_id);
     const timeout = Math.max(0, Number(detail.timeout) || 0);
@@ -58,16 +71,25 @@ function showReview(detail, done) {
     const proceeds = detail.on_timeout !== "cancel";
     let finished = false;
 
-    const root = el("div", "fbnodes-review");
-    const area = el("div", "fbnodes-review-area");
+    const root = el("div", "fbnodes-review clip");
     const video = el("video", "fbnodes-review-video");
-    Object.assign(video, { controls: true, loop: true, autoplay: true, playsInline: true, src: detail.video_url || "" });
-    area.append(video);
+    Object.assign(video, { controls: true, loop: true, playsInline: true });
 
     const panel = el("div", "fbnodes-review-panel");
-    const title = el("div", "title", nodeTitle(detail.node_id, "Video Review"));
+    const title = el("div", "title", detail.batch_label || nodeTitle(detail, "Video Review"));
     const count = el("div", "count", "—");
+    function layout() {
+        const stacked = root.clientWidth < PANEL_WIDTH + 3 * MARGIN + 300;
+        root.classList.toggle("stacked", stacked);
+        if (!video.videoWidth || !video.videoHeight) return;
+        const width = root.clientWidth - 2 * MARGIN - (stacked ? 0 : PANEL_WIDTH + MARGIN);
+        const height = root.clientHeight - 2 * MARGIN - (stacked ? panel.offsetHeight + MARGIN : 0);
+        const scale = reviewScale(video.videoWidth, video.videoHeight, Math.max(1, width), Math.max(1, height));
+        video.style.width = video.videoWidth * scale + "px";
+        video.style.height = video.videoHeight * scale + "px";
+    }
     video.addEventListener("loadedmetadata", () => {
+        if (!root.hidden) layout();
         count.innerHTML = `<b>${video.videoWidth} × ${video.videoHeight}</b> · ${video.duration.toFixed(2)} s · ${Math.round(video.duration * fps)} frames`;
     });
     const timer = countdown({
@@ -77,26 +99,26 @@ function showReview(detail, done) {
         onResume: (seconds) => answer(requestId, { action: "resume", seconds }),
     });
     // Requeue (2/3) and Cancel (1/3) on one line, Proceed big beneath them.
-    const requeue = button("Requeue", { grow: true, title: "Stop the run and queue the workflow again", onClick: requeueRun });
+    const requeue = button("Requeue", { grow: true, title: detail.batch_label ? "Retry this clip with a new seed" : "Stop the run and queue the workflow again", onClick: requeueRun });
     requeue.classList.add("major");
     const cancel = button("Cancel", { grow: true, title: "Stop the run here", onClick: () => decide("cancel") });
     const actions = el("div", "actions");
     actions.append(requeue, cancel);
-    const proceed = button("Proceed", { primary: true, title: "Let the run go on (Enter)", onClick: () => decide("proceed") });
+    const proceed = button(detail.batch_label ? "Approve" : "Proceed", { primary: true, title: "Let the run go on (Enter)", onClick: () => decide("proceed") });
     proceed.classList.add("accept");
     const hint = el("div", "hint");
     hint.innerHTML = "<kbd>Space</kbd> play / pause · <kbd>←</kbd><kbd>→</kbd> frame · <kbd>Enter</kbd> proceed";
     panel.append(title, count, timer.pill, timer.bar, actions, proceed, hint);
-    root.append(area, panel);
-    document.body.append(root);
+    root.append(video, panel);
 
     function close() {
+        if (!root.isConnected) return;
+        finished = true;
         timer.stop();
-        document.removeEventListener("keydown", onKey, true);
         video.pause();
         video.removeAttribute("src");
         video.load();
-        root.remove();
+        unmount();
         done();
     }
 
@@ -110,16 +132,16 @@ function showReview(detail, done) {
 
     async function requeueRun() {
         if (finished) return;
+        if (detail.batch_label) return decide("requeue");
         timer.pause();
         if (!(await tryRequeuePrompt(String(detail.graph_id || "").trim()))) {
-            toast("Could not switch to the workflow this review came from: open its tab, then press Requeue again.", { severity: "warn" });
+            toast("Could not requeue this workflow. Try again in its tab.", { severity: "warn" });
             return;
         }
         decide("requeue");
     }
 
     function onKey(event) {
-        if (event.ctrlKey || event.metaKey || event.altKey) return;
         const key = event.key;
         let handled = true;
         if (key === " ") {
@@ -134,9 +156,18 @@ function showReview(detail, done) {
         event.stopPropagation();
         if (handled) event.preventDefault();
     }
-    document.addEventListener("keydown", onKey, true);
+    let resumePlayback = true;
+    function visibility(visible) {
+        if (!visible) {
+            resumePlayback = !video.paused;
+            video.pause();
+            return;
+        }
+        if (!video.hasAttribute("src")) video.src = detail.video_url || "";
+        if (resumePlayback) video.play().catch(() => {});
+    }
+    const unmount = mountReview(root, detail, { onKey, layout, visibility });
 
-    ding();
     return close;
 }
 
@@ -207,12 +238,10 @@ app.registerExtension({
     name: "FBnodes.VideoReview",
 
     afterConfigureGraph() {
-        rememberActiveWorkflowTab();
         applyVaeSocketsAll();
     },
 
     setup() {
-        installWorkflowTabMemory();
         window.addEventListener("fbnodes-latent-preview-enabled", () => {
             const seen = new Set();
             const visit = (graph) => {
@@ -229,7 +258,6 @@ app.registerExtension({
             applyVaeSocketsAll();
         });
         api.addEventListener("fbnodes.ltx_review.request", (event) => {
-            rememberActiveWorkflowTab();
             const detail = event.detail ?? {};
             if (detail.request_id) reviews.show(detail);
         });

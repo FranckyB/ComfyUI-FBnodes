@@ -6,7 +6,10 @@ __version__ = "1.6.0"
 __author__ = "François Beaudry"
 __license__ = "GPL-3.0"
 
+import nodes as comfy_nodes
+
 from .nodes import (
+    h3_references,
     ApplyLoraPlus,
     ApplyLTXLoraPlus,
     ClipStitcher,
@@ -30,13 +33,17 @@ from .nodes import (
     LoadImagePlus,
     VisualLoraPicker,
     LoadLatentFile,
+    MiniMaxH3ContinuityPlus,
+    TrimH3OverlapPlus,
     MiniMaxH3UpscalerPlus,
+    MiniMaxH3BatchUpscalerPlus,
     GetLatentComponentsPlus,
     LoadLTXLatentFile,
     LoadVideoPlus,
     PromptBatcher,
     SaveImagePlus,
     SaveLatentPlus,
+    SaveLatentPlusV2,
     SaveVideoPlus,
     ShowTextPlus,
     SeedPlus,
@@ -75,13 +82,17 @@ NODE_CLASS_MAPPINGS = {
     "LoadImagePlus": LoadImagePlus,
     "VisualLoraPicker": VisualLoraPicker,
     "LoadLatentFile": LoadLatentFile,
+    "MiniMaxH3ContinuityPlus": MiniMaxH3ContinuityPlus,
+    "TrimH3OverlapPlus": TrimH3OverlapPlus,
     "MiniMaxH3UpscalerPlus": MiniMaxH3UpscalerPlus,
+    "MiniMaxH3BatchUpscalerPlus": MiniMaxH3BatchUpscalerPlus,
     "GetLatentComponentsPlus": GetLatentComponentsPlus,
     "LoadLTXLatentFile": LoadLTXLatentFile,
     "LoadVideoPlus": LoadVideoPlus,
     "PromptBatcher": PromptBatcher,
     "SaveImagePlus": SaveImagePlus,
     "SaveLatentPlus": SaveLatentPlus,
+    "SaveLatentPlusV2": SaveLatentPlusV2,
     "SaveVideoPlus": SaveVideoPlus,
     "ShowTextPlus": ShowTextPlus,
     "SeedPlus": SeedPlus,
@@ -115,13 +126,17 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "LoadImagePlus": "Load Image+",
     "VisualLoraPicker": "Visual LoRA Picker+",
     "LoadLatentFile": "Load Latent+",
+    "MiniMaxH3ContinuityPlus": "MiniMax H3 Continuity+",
+    "TrimH3OverlapPlus": "Trim H3 Overlap+",
     "MiniMaxH3UpscalerPlus": "MiniMax H3 Upscaler+",
+    "MiniMaxH3BatchUpscalerPlus": "MiniMax H3 Batch Upscaler+",
     "GetLatentComponentsPlus": "Get Latent Components+",
     "LoadLTXLatentFile": "Load LTX Latent File (legacy)",
     "LoadVideoPlus": "Load Video+",
     "PromptBatcher": "Prompt Batcher",
     "SaveImagePlus": "Save Image+",
-    "SaveLatentPlus": "Save Latent+",
+    "SaveLatentPlus": "Save Latent+ (legacy)",
+    "SaveLatentPlusV2": "Save Latent+",
     "SaveVideoPlus": "Save Video+",
     "ShowTextPlus": "Show as Text",
     "SeedPlus": "Seed+",
@@ -130,6 +145,12 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "VACEStitcher": "VACE Stitcher",
     "VACEStitcher_Options": "VACE Stitcher Options",
 }
+
+# Keep one registration per ID when the standalone RefMod Picker loads first.
+for node_id, node_class in h3_references.NODE_CLASS_MAPPINGS.items():
+    if node_id not in comfy_nodes.NODE_CLASS_MAPPINGS:
+        NODE_CLASS_MAPPINGS[node_id] = node_class
+        NODE_DISPLAY_NAME_MAPPINGS[node_id] = h3_references.NODE_DISPLAY_NAME_MAPPINGS[node_id]
 
 WEB_DIRECTORY = "./js"
 

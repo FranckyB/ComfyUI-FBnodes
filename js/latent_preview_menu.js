@@ -65,18 +65,37 @@ function previewMethod() {
     return ["none", "auto", "taesd", "latent2rgb"].includes(selected) ? selected : defaultPreviewMethod;
 }
 
-const audioFamilies = new Set();
+const audioFamilies = new Map();
 
 function previewWarning() {
     const warnings = [methodWarning()];
+    let mismatch = false;
     if (featureEnabled() && channels().audio) {
         for (const model of MODELS) {
-            if (audioFamilies.has(model.family) && !String(read(model.audio) || "").trim()) {
+            const status = audioFamilies.get(model.family);
+            if (!status) continue;
+            const selected = String(read(model.audio) || "").trim();
+            if (!selected) {
                 warnings.push(`Select the ${model.label} audio VAE under Preview VAE to hear audio. Load the same VAE in your workflow.`);
+                continue;
             }
+            const expected = status.workflow_vae;
+            const different = expected && pathParts(expected).pop() !== pathParts(selected).pop();
+            // An older sampler response must not flag a newly selected file.
+            if (!different && !(status.unavailable && status.active_vae === selected)) continue;
+            mismatch = true;
+            warnings.push(different
+                ? `${model.label} audio VAE mismatch. Select ${pathParts(expected).pop()} to match your workflow.`
+                : `${model.label} audio VAE ${pathParts(selected).pop()} isn't loaded. Select the same audio VAE as your workflow.`);
         }
     }
-    return warnings.filter(Boolean).join(" ");
+    return { text: warnings.filter(Boolean).join(" "), mismatch };
+}
+
+function updateWarning(warning, { text, mismatch }) {
+    warning.textContent = text;
+    warning.hidden = !text;
+    warning.style.color = mismatch ? T.dangerInk : T.warnInk;
 }
 
 function methodWarning() {
@@ -88,10 +107,9 @@ function methodWarning() {
 }
 
 function paintPreviewWarning() {
-    const text = previewWarning();
+    const status = previewWarning();
     for (const warning of document.querySelectorAll(".fb-preview-panel .preview-warning")) {
-        warning.textContent = text;
-        warning.hidden = !text;
+        updateWarning(warning, status);
     }
     for (const button of previewButtons()) paintMenuButton(button);
 }
@@ -216,7 +234,7 @@ function ensureStyles() {
 .fb-preview-panel .info{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;margin-left:6px;padding:0;border:1px solid ${T.label};border-radius:50%;background:transparent;color:${T.label};font:600 9px/1 ${FONT};cursor:pointer;vertical-align:middle}
 .fb-preview-panel .info:hover{color:${T.ink};border-color:${T.ink}}
 .fb-preview-panel .note{margin:-2px 0 8px;color:${T.label};font:11px/1.45 ${FONT}}
-.fb-preview-panel .preview-warning{margin:-2px 0 12px;color:${T.warnInk};font:11px/1.45 ${FONT}}
+.fb-preview-panel .preview-warning{margin:-2px 0 12px;overflow-wrap:anywhere;color:${T.warnInk};font:11px/1.45 ${FONT}}
 .fb-preview-panel .model .row span{flex:none;width:52px}
 .fb-preview-panel input[type="number"],.fb-preview-panel select{width:112px;box-sizing:border-box;border:none;border-radius:6px;background:${T.fill};color:${T.ink};font:inherit;padding:6px 8px}
 .fb-preview-panel .model .row select{width:auto;flex:1;min-width:0}
@@ -305,7 +323,7 @@ function paintMenuButton(button) {
     const { images, video, audio } = channels();
     const picture = images || video;
     const mode = picture && audio ? "both" : images && video ? "picture" : images ? "images" : video ? "video" : audio ? "audio" : "off";
-    const warning = previewWarning();
+    const { text: warning, mismatch } = previewWarning();
     target.title = mode === "off" ? "Latent preview is off"
         : mode === "video" ? "Latent preview, video only"
         : mode === "images" ? "Latent preview, images only"
@@ -318,7 +336,7 @@ function paintMenuButton(button) {
     target.dataset.warning = warning;
     const icon = picture && !audio ? EYE : mode === "audio" ? EAR : mode === "off" ? OFF_ICON : ICON;
     target.innerHTML = `<span style="width:100%;height:100%;opacity:${previewMethod() === "none" ? ".4" : "1"}">${icon}</span>`
-        + (warning ? `<span aria-hidden="true" style="position:absolute;top:1px;right:1px;width:12px;height:12px;border-radius:50%;background:${T.warn};color:${T.warnSoft};font:bold 11px/12px sans-serif;text-align:center">!</span>` : "");
+        + (warning ? `<span aria-hidden="true" style="position:absolute;top:1px;right:1px;width:12px;height:12px;border-radius:50%;background:${mismatch ? T.danger : T.warn};color:${mismatch ? T.dangerSoft : T.warnSoft};font:bold 11px/12px sans-serif;text-align:center">!</span>` : "");
 }
 
 function channelButton(label, glyph, on, settingId) {
@@ -495,8 +513,8 @@ async function openPanel(anchor) {
     const [lists] = await Promise.all([vaeLists(), refreshPreviewStatus()]);
     const panel = el("div", "fb-preview-panel");
     panel.append(el("h3", "", "Latent preview"));
-    const warning = el("div", "preview-warning", previewWarning());
-    warning.hidden = !previewWarning();
+    const warning = el("div", "preview-warning");
+    updateWarning(warning, previewWarning());
     warning.setAttribute("role", "status");
     panel.append(warning);
     panel.append(channelToggles());
@@ -610,7 +628,7 @@ app.registerExtension({
                 paintPreviewWarning();
             });
             api.addEventListener("fbnodes_preview_audio_family", ({ detail }) => {
-                audioFamilies.add(detail.family);
+                audioFamilies.set(detail.family, detail);
                 paintPreviewWarning();
             });
             for (const id of ["Comfy.Execution.PreviewMethod", SETTINGS.audio, SETTINGS.images, SETTINGS.video,

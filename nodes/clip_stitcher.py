@@ -23,6 +23,7 @@ import av
 import folder_paths
 from comfy_api.latest import InputImpl
 
+from ..py.minimax_upscale import SELECT, file_choices
 from .vace_stitcher import resolve_clip_entry_path
 
 
@@ -269,11 +270,71 @@ def render_stitch(paths, segments, fps, pix_fmt, sample_rate, codec):
     return target
 
 
+def stitch_latents(paths, entries, fallback, video_vae, audio_vae, saved_overlaps, audio_fade, *, write_frames=None):
+    import nodes
+    from comfy_extras.nodes_audio import VAEDecodeAudio
+    from comfy_extras.nodes_video import CreateVideo
+    from safetensors import safe_open
+
+    from ..py.h3_continuity import streams
+    from ..py.h3_stitch import FPS, assemble
+    from .save_video import _latent_recipe, _latent_video_details, _read_latent_file
+
+    if not all(name and name != SELECT for name in (video_vae, audio_vae)):
+        raise ValueError("Select both MiniMax H3 VAEs in Clip Stitcher.")
+    shots = []
+    size = None
+    metadata = ""
+    for path, entry in zip(paths, entries):
+        with safe_open(path, framework="pt", device="cpu") as handle:
+            tags = handle.metadata() or {}
+            keys = set(handle.keys())
+            if not {"latent_tensor", "samples.1"} <= keys:
+                raise ValueError(f"Expected a saved H3 audio/video latent in {path}.")
+            shape = handle.get_slice("latent_tensor").get_shape()
+        native = _latent_video_details({}, {}, video_shape=shape).get("minimax")
+        if not native or shape[0] != 1:
+            raise ValueError(f"Expected a single MiniMax H3 latent in {path}.")
+        if size is not None and size != shape[-2:]:
+            raise ValueError(f"Clip resolution mismatch in {path}. Use drafts or upscales of the same size.")
+        size = shape[-2:]
+        count = native["frame_count"]
+        # Video-only upscales may have padded the last few frames for H3.
+        saved = _latent_video_details(tags, {}).get("video")
+        if saved and saved["fps"] == FPS and 0 <= count - saved["frame_count"] < 17:
+            count = saved["frame_count"]
+        recipe = _latent_recipe(path, tags) or {}
+        links = recipe.get("h3_continuity") if saved_overlaps else None
+        if not metadata and tags:
+            metadata = first_metadata([tags])
+        start, end = clip_span(entry, count)
+        shots.append({"path": path, "frames": count, "start": start, "end": end,
+                      "links": links if isinstance(links, dict) else {},
+                      "blend": blend_frames(entry, FPS, fallback), "fade_in": fade_in_frames(entry, FPS)})
+
+    video_decoder, = nodes.VAELoader().load_vae(video_vae)
+    audio_decoder, = nodes.VAELoader().load_vae(audio_vae)
+
+    def decode(path):
+        samples = _read_latent_file(path, references=())[0]
+        streams(samples)
+        frames, = nodes.VAEDecode().decode(video_decoder, samples)
+        audio, = VAEDecodeAudio.execute(audio_decoder, samples).result
+        return frames, audio
+
+    images, sound = assemble(shots, decode, max(0.0, float(audio_fade)), write_frames=write_frames)
+    if write_frames:
+        return sound
+    video, = CreateVideo.execute(images, FPS, audio=sound, bit_depth=10).result
+    return video, metadata
+
+
 class ClipStitcher:
     """Merge video clips into one with optional cross-dissolve blending."""
 
     @classmethod
     def INPUT_TYPES(cls):
+        vaes = folder_paths.get_filename_list("vae")
         return {
             "required": {
                 "source_folder": (["input", "output"], {
@@ -302,6 +363,14 @@ class ClipStitcher:
                 }),
 
             },
+            "optional": {
+                "source_mode": (["Video", "H3 latents"], {"default": "Video"}),
+                "video_vae": file_choices("video_vae", vaes),
+                "audio_vae": file_choices("audio_vae", vaes),
+                "saved_overlaps": ("BOOLEAN", {"default": True}),
+                "audio_fade": ("FLOAT", {"default": 0.12, "min": 0.0, "max": 5.0, "step": 0.01,
+                                          "tooltip": "Seconds of audio crossfade inside each overlap."}),
+            },
         }
 
     RETURN_TYPES = ("VIDEO", "STRING")
@@ -312,7 +381,7 @@ class ClipStitcher:
     DESCRIPTION = (
         "Stack clips into one video. Trim each clip, then crossfade it into the next. "
         "The last clip's blend fades to black, picture and audio. "
-        "metadata is the first clip that has any, ready for Save Video+."
+        "H3 latents decodes each clip directly and crosses audio inside the saved overlaps."
     )
 
     @classmethod
@@ -323,7 +392,8 @@ class ClipStitcher:
     def IS_CHANGED(cls, **kwargs):
         return float("nan")
 
-    def execute(self, source_folder, clip_list, clip_duration, blend_duration):
+    def execute(self, source_folder, clip_list, clip_duration, blend_duration,
+                source_mode="Video", video_vae=None, audio_vae=None, saved_overlaps=True, audio_fade=0.12):
         try:
             entries = json.loads(clip_list) if isinstance(clip_list, str) else clip_list
         except (json.JSONDecodeError, TypeError):
@@ -339,9 +409,17 @@ class ClipStitcher:
         clip_files = []
         for entry in enabled:
             full = resolve_clip_entry_path(entry, source_folder)
+            if full and source_mode == "H3 latents":
+                full = os.path.splitext(full)[0] + ".latent"
+            elif full and full.lower().endswith(".latent"):
+                raise ValueError("Select H3 latents to decode the .latent files in this list.")
             if not full or not os.path.isfile(full):
                 raise FileNotFoundError(f"Clip not found: {full or entry}")
             clip_files.append(full)
+
+        if source_mode == "H3 latents":
+            return stitch_latents(clip_files, enabled, blend_duration, video_vae, audio_vae,
+                                  saved_overlaps, audio_fade)
 
         ext0 = os.path.splitext(clip_files[0])[1].lower()
         if ext0 not in (".mp4", ".webm", ".mov", ".avi"):

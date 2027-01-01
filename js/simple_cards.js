@@ -10,7 +10,6 @@ import { createFileBrowserModal } from "./file_browser.js";
 import { button, helpBadge, ICONS } from "./fbui/controls.js";
 import { chainCallback, el, keepKeyInField } from "./fbui/dom.js";
 import { findWidget, hideInputsInDef, hideWidget } from "./fbui/widgets.js";
-import { latentInspectorRow } from "./common/latent_inspector.js";
 import { textPanel } from "./common/text_panel.js";
 
 // Prompt Batcher's prompts come from its text input: the typed ones are ghosted.
@@ -131,6 +130,11 @@ const LATENT_COMPONENTS = [
 ];
 
 const CARDS = {
+    MiniMaxH3ContinuityPlus: [
+        { widget: "head", label: "From before", kind: "select", title: "Frames held at the start" },
+        { widget: "tail", label: "From after", kind: "select", title: "Frames held at the end" },
+        { widget: "hold_audio", label: "Hold audio" },
+    ],
     CropAudioPlus: [
         { widget: "in_point", label: "In", suffix: "s" },
         { widget: "out_point", label: "Out", suffix: "s", title: "Seconds to stop at; 0 keeps the audio to its end" },
@@ -158,7 +162,6 @@ const CARDS = {
         ["%date% %time%", "Current date and time"], ["%width% %height%", "Latent dimensions when known"],
         ["%elapsed%", "Elapsed seconds"],
     ] }],
-    LoadLatentFile: LATENT_FILE,
     GetLatentComponentsPlus: LATENT_COMPONENTS,
     LoadLTXLatentFile: LATENT_FILE,
     VACEStitcher_Options: [
@@ -184,12 +187,12 @@ const CARDS = {
 
 // A short control does not need the wide card. A path or a stack of pairs does.
 const MIN_WIDTHS = {
+    MiniMaxH3ContinuityPlus: 300,
     ApplyLoraPlus: 200,
     ApplyLTXLoraPlus: 200,
     SwitchAnyBool: 190,
     OutpaintStitch: 190,
     OutpaintH3Prepare: 200,
-    LoadLatentFile: 420,
     SaveLatentPlus: 340,
     GetLatentComponentsPlus: 280,
     LoadLTXLatentFile: 240,
@@ -199,28 +202,34 @@ const MIN_WIDTHS = {
 app.registerExtension({
     name: "FBnodes.SimpleCards",
     beforeRegisterNodeDef(nodeType, nodeData) {
-        const rows = CARDS[nodeData.name];
+        const cardName = nodeData.name === "SaveLatentPlusV2" ? "SaveLatentPlus" : nodeData.name;
+        const rows = CARDS[cardName];
         if (!rows) return;
         hideInputsInDef(nodeData, rows.flatMap((row) => row.pair ?? row.widgets ?? (row.widget ? [row.widget] : [])));
         chainCallback(nodeType.prototype, "onNodeCreated", function () {
-            if (nodeData.name === "SaveLatentPlus") {
+            if (nodeData.name === "MiniMaxH3ContinuityPlus") {
+                helpBadge(this, [
+                    "Place between H3 conditioning and the sampler. Send positive to the guider and latent to the sampler.",
+                    "Choose a Load Latent+ for each optional role. Keystone adds its first frame as a reference. Before supplies the opening motion. After anchors the ending.",
+                    "Match the draft sizes. The two overlaps must leave room for new frames. Use Trim H3 Overlap+ on a separate branch for editing.",
+                    "Enable Data in Save Video+ and connect the sampled latent to keep these links for H3 Upscaler+.",
+                ]);
+            }
+            if (cardName === "SaveLatentPlus") {
                 hideWidget(findWidget(this, "exec_start"));
                 helpBadge(this, [
                     "Connect filename from Save Video+ or type a name under the output folder. Preview-only video saves skip the package.",
+                    ...(nodeData.name === "SaveLatentPlusV2" ? [
+                        "Connect Collect H3 References to save images, video and audio. Leave references disconnected to keep media already in the latent.",
+                    ] : []),
                     "Use the first two images for first and last frames. Pair video soundtracks by slot number. Reference video frames retain their original precision and can make large files.",
                     "Thumbnail is optional. Otherwise a connected saved video supplies the cover.",
                 ]);
             }
             const card = mountCard(this, {
-                minWidth: MIN_WIDTHS[nodeData.name] ?? 200,
-                rows: nodeData.name === "LoadLatentFile" ? [...rows, latentInspectorRow()] : rows,
+                minWidth: MIN_WIDTHS[cardName] ?? 200,
+                rows,
             });
-            if (nodeData.name === "LoadLatentFile") {
-                helpBadge(this, [
-                    "Choose a file to inspect its saved recipe and references before running. Click an image to enlarge it. Video previews show the first frame.",
-                    "Connect latent directly to MiniMax H3 Upscaler+ or use Get Latent Components+ for separate outputs. Use Prompt Manager to edit the recipe.",
-                ]);
-            }
             if (nodeData.name === "GetLatentComponentsPlus") {
                 helpBadge(this, [
                     "Connect latent from Load Latent+ or Get Video Components+. You can wire the image outputs before running the workflow.",

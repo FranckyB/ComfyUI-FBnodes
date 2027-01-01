@@ -12,6 +12,8 @@ import folder_paths
 from comfy_api.latest import io
 
 from ..py.latent_recipe import enrich_recipe, generation_settings
+from ..py.minimax_upscale import collect_media
+from .h3_references import REFERENCE_TYPE, reference_groups
 from .save_image import expand_name_tokens
 from .save_video import (
     GetVideoComponentsPlus, REFERENCE_PREFIX, _detect_latent_format_name,
@@ -91,64 +93,96 @@ def _destination(filename, native, exec_start):
     return target + ".latent", video if video and os.path.isfile(video) else None
 
 
-class SaveLatentPlus(io.ComfyNode):
+def prepare_package(latent, refs, manager_data, prompt, unique_id, info, cover):
+    """Shared format for standalone saves and the video/latent pair."""
+    bundle = latent.get("fbnodes") or {}
+    tensors = _latent_to_file_tensors(latent, refs)
+    metadata = {"fbnodes.package_version": "1"}
+    fmt = _detect_latent_format_name(tensors["latent_tensor"]) or bundle.get("format")
+    if fmt:
+        metadata["latent_format"] = fmt
+    if info:
+        metadata["fbnodes.video_info"] = json.dumps(info)
+    native = _latent_video_details({}, latent).get("minimax")
+    source = manager_data if manager_data is not None else bundle.get("manager_data")
+    settings = generation_settings(prompt, unique_id)
+    recipe = enrich_recipe(json.loads(_recipe_json(source)) if source else None, settings, native or info)
+    if bundle.get("continuity"):
+        recipe = recipe or {"version": 2, "models": {}}
+        recipe["h3_continuity"] = bundle["continuity"]
+    elif recipe:
+        # A reused prompt is not evidence that the new shot used the same neighbours.
+        recipe.pop("h3_continuity", None)
+    if recipe:
+        metadata["manager_data"] = _recipe_json(recipe)
+    if cover is not None:
+        tensors[REFERENCE_PREFIX + "thumbnail"] = cover
+    return tensors, metadata
+
+
+def _save_schema(node_id, reference_inputs, *, deprecated=False):
+    return io.Schema(
+        node_id=node_id, display_name="Save Latent+ (legacy)" if deprecated else "Save Latent+",
+        category="FBnodes/Latent", is_deprecated=deprecated,
+        description="Save a .latent package. Connect Save Video+ filename to use the same folder and name.",
+        is_output_node=True, hidden=[io.Hidden.prompt, io.Hidden.unique_id],
+        inputs=[
+            io.String.Input("filename", default="Latents/%date%/latent_%time%",
+                            tooltip="Output name or filename from Save Video+."),
+            io.Latent.Input("latent"),
+            io.Custom("MANAGER_DATA").Input("manager_data", optional=True),
+            *reference_inputs,
+            io.Image.Input("thumbnail", optional=True, tooltip="Optional cover image for Load Latent+."),
+            io.String.Input("exec_start", default="", optional=True, socketless=True),
+        ],
+        outputs=[io.String.Output(display_name="filename")],
+    )
+
+
+def _save(filename, latent, manager_data, refs, thumbnail, exec_start, hidden):
+    if latent is None:
+        raise ValueError("Save Latent+ needs a latent.")
+    bundle = latent.get("fbnodes", {})
+    native = _latent_video_details({}, latent).get("minimax", {})
+    path, video = _destination(filename, native or bundle.get("video") or {}, exec_start)
+    if not path:
+        return io.NodeOutput("")
+    info = bundle.get("video")
+    if video:
+        fps, width, height, count, _ = GetVideoComponentsPlus._probe_video_metadata(None, video)
+        if fps and width and height and count:
+            info = _video_details(width, height, count, fps)
+    tensors, metadata = prepare_package(latent, refs, manager_data, hidden.prompt,
+                                        hidden.unique_id, info, _thumbnail(thumbnail, video))
+    comfy.utils.save_torch_file(tensors, path, metadata=metadata)
+    return io.NodeOutput(path)
+
+
+class SaveLatentPlusV2(io.ComfyNode):
     @classmethod
     def define_schema(cls):
-        def group(prefix, socket, limit):
-            return io.Autogrow.Input(prefix + "s", optional=True, template=io.Autogrow.TemplatePrefix(
-                input=socket.Input(prefix), prefix=prefix + "_", min=0, max=limit))
+        return _save_schema("SaveLatentPlusV2", [
+            io.Custom(REFERENCE_TYPE).Input("references", optional=True,
+                tooltip="Connect Collect H3 References to store images, videos and audio."),
+        ])
 
-        return io.Schema(
-            node_id="SaveLatentPlus", display_name="Save Latent+", category="FBnodes/Latent",
-            description="Save a .latent package. Connect Save Video+ filename to use the same folder and name.",
-            is_output_node=True, hidden=[io.Hidden.prompt, io.Hidden.unique_id],
-            inputs=[
-                io.String.Input("filename", default="Latents/%date%/latent_%time%",
-                                tooltip="Output name or filename from Save Video+."),
-                io.Latent.Input("latent"),
-                io.Custom("MANAGER_DATA").Input("manager_data", optional=True),
-                group("ref_image", io.Image, 9),
-                group("ref_video", io.Image, 3),
-                group("ref_video_audio", io.Audio, 3),
-                group("ref_audio", io.Audio, 3),
-                io.Image.Input("thumbnail", optional=True, tooltip="Optional cover image for Load Latent+."),
-                io.String.Input("exec_start", default="", optional=True, socketless=True),
-            ],
-            outputs=[io.String.Output(display_name="filename")],
-        )
+    @classmethod
+    def execute(cls, filename, latent, manager_data=None, references=None, thumbnail=None, exec_start=""):
+        refs = collect_media((latent or {}).get("fbnodes") or {}, references)
+        return _save(filename, latent, manager_data, refs, thumbnail, exec_start, cls.hidden)
+
+
+class SaveLatentPlus(io.ComfyNode):
+    """Keep the original numbered sockets for workflows with direct media connections."""
+
+    @classmethod
+    def define_schema(cls):
+        return _save_schema("SaveLatentPlus", reference_groups(), deprecated=True)
 
     @classmethod
     def execute(cls, filename, latent, manager_data=None, ref_images=None, ref_videos=None,
                 ref_video_audios=None, ref_audios=None, thumbnail=None, exec_start=""):
-        if latent is None:
-            raise ValueError("Save Latent+ needs a latent.")
-        bundle = latent.get("fbnodes", {})
-        native = _latent_video_details({}, latent).get("minimax", {})
-        path, video = _destination(filename, native or bundle.get("video") or {}, exec_start)
-        if not path:
-            return io.NodeOutput("")
         refs = _references(ref_images, ref_videos, ref_video_audios, ref_audios)
         if not refs:
-            refs = bundle.get("images", {})
-        tensors = _latent_to_file_tensors(latent, refs)
-        metadata = {"fbnodes.package_version": "1"}
-        fmt = _detect_latent_format_name(tensors["latent_tensor"]) or bundle.get("format")
-        if fmt:
-            metadata["latent_format"] = fmt
-        info = bundle.get("video")
-        if video:
-            fps, width, height, count, _ = GetVideoComponentsPlus._probe_video_metadata(None, video)
-            if fps and width and height and count:
-                info = _video_details(width, height, count, fps)
-        if info:
-            metadata["fbnodes.video_info"] = json.dumps(info)
-        recipe = manager_data if manager_data is not None else bundle.get("manager_data")
-        settings = generation_settings(cls.hidden.prompt, cls.hidden.unique_id)
-        recipe = enrich_recipe(json.loads(_recipe_json(recipe)) if recipe else None, settings, native or info)
-        if recipe:
-            metadata["manager_data"] = _recipe_json(recipe)
-        cover = _thumbnail(thumbnail, video)
-        if cover is not None:
-            tensors[REFERENCE_PREFIX + "thumbnail"] = cover
-        comfy.utils.save_torch_file(tensors, path, metadata=metadata)
-        return io.NodeOutput(path)
+            refs = (latent or {}).get("fbnodes", {}).get("images", {})
+        return _save(filename, latent, manager_data, refs, thumbnail, exec_start, cls.hidden)

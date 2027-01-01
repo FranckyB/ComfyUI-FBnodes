@@ -39,7 +39,16 @@ def recipe_preview(recipe):
         loras.extend(entries(block.get("loras"), slot.upper()))
     primary = models.get("model_a")
     mode = text(primary.get("h3_conditioning")) if isinstance(primary, dict) else ""
-    return {"prompts": prompts, "loras": loras, "refmods": list(entries(recipe.get("refmods"))),
+    links = recipe.get("h3_continuity")
+    continuity = {}
+    if isinstance(links, dict):
+        for role in ("keystone", "before", "after"):
+            if text(links.get(role)):
+                continuity[role] = links[role]
+        for edge in ("head", "tail"):
+            if type(links.get(edge)) is int and links[edge] > 0:
+                continuity[edge] = links[edge]
+    return {"continuity": continuity, "prompts": prompts, "loras": loras, "refmods": list(entries(recipe.get("refmods"))),
             "conditioning": mode, "model": text(primary.get("model")) if isinstance(primary, dict) else ""}
 
 
@@ -94,6 +103,9 @@ def generation_settings(prompt, unique_id):
             enabled = boolean(inputs.get("condition", inputs.get("switch")))
             if enabled is not None:
                 queue.append(inputs.get("on_true" if enabled else "on_false"))
+            continue
+        if kind == "MiniMaxH3ContinuityPlus":
+            queue.extend([inputs.get("positive"), inputs.get("latent")])
             continue
         if kind == "MiniMaxH3UpscalerPlus":
             # This node already attaches its effective settings to its output.

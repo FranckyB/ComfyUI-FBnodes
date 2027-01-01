@@ -12,7 +12,6 @@ function setup() {
     const context = vm.createContext({
         app,
         reviewQueue() { return {}; },
-        rememberActiveWorkflowTab() {},
         requestAnimationFrame(callback) { callback(); },
         mountCard() {},
         hideInputsInDef() {},
@@ -44,7 +43,7 @@ function setup() {
         setSize(size) { this.size = size; }
     }
     extension.beforeRegisterNodeDef(Node, { name: "LTXReview" });
-    return { app, extension, Node };
+    return { app, extension, Node, reviewScale: context.reviewScale };
 }
 
 test("VAE sockets remain visible and connected through toggles and workflow reloads", () => {
@@ -100,4 +99,13 @@ test("legacy hidden socket bindings are removed after configuration without chan
     assert.equal(input._fbDraw, undefined);
     assert.equal(input.widget, undefined);
     assert.deepEqual(node.inputs.map((input) => input.link), [1, 2, 3, 4]);
+});
+
+test("video review uses native size, integer draft zoom and viewport limits", () => {
+    const { reviewScale } = setup();
+    assert.equal(reviewScale(1280, 720, 1800, 900), 1);
+    assert.equal(reviewScale(384, 256, 1800, 900), 2);
+    assert.equal(reviewScale(160, 256, 1800, 900), 3);
+    assert.equal(reviewScale(2560, 1440, 1280, 800), 0.5);
+    assert.equal(reviewScale(256, 384, 1200, 600), 600 / 384);
 });

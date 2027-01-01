@@ -24,6 +24,8 @@ from aiohttp import web
 import server
 from comfy_api.latest import InputImpl
 
+from ..py.minimax_upscale import reference_inputs
+from .h3_references import reference_entries
 from .save_image import expand_name_tokens
 
 
@@ -305,6 +307,9 @@ def _latent_to_file_tensors(latent, references=None):
 
     # Collect tensors, recursing into nested dicts (some models wrap samples).
     tensor_payload = _flatten_latent_tensors(latent)
+    key = (latent.get("fbnodes") or {}).get("keystone")
+    if key is not None:
+        tensor_payload["fbnodes.h3_keystone"] = key.detach().cpu()
 
     if not tensor_payload:
         keys_desc = ", ".join(f"{k}={type(v).__name__}" for k, v in latent.items())
@@ -636,7 +641,7 @@ class SaveVideoPlus:
                 # Keep serialized widget positions and existing wired workflows.
                 "save_latent": ("BOOLEAN", {
                     "default": False,
-                    "tooltip": "Older workflow setting. Connect filename to Save Latent+ for new saves."
+                    "tooltip": "Data saves a matching .latent including references and the Prompt Manager recipe."
                 }),
                 "browser_compat": ("BOOLEAN", {
                     "default": False,
@@ -665,9 +670,11 @@ class SaveVideoPlus:
                 }),
                 **{name: ("IMAGE", {"tooltip": "Reference from an older workflow. Use Save Latent+ for new saves."})
                    for name in SCHEMA_REFERENCES},
+                "references": ("H3_REFMOD_REFERENCES", {"tooltip": "Connect Collect H3 References to store images, videos and audio."}),
             },
             "hidden": {
                 "prompt": "PROMPT",
+                "unique_id": "UNIQUE_ID",
                 "extra_pnginfo": "EXTRA_PNGINFO"
             },
         }
@@ -677,10 +684,10 @@ class SaveVideoPlus:
     FUNCTION = "save_video"
     OUTPUT_NODE = True
     CATEGORY = "FBnodes/Video"
-    DESCRIPTION = "Save video with audio and workflow metadata. Connect filename to Save Latent+ to save a matching latent package."
+    DESCRIPTION = "Save video with audio and workflow metadata. Turn on Data and connect the sampled latent to save a matching .latent package."
 
     @staticmethod
-    def _patch_embedded_workflow_saved_path(metadata_dict, new_path):
+    def _patch_embedded_workflow_saved_path(metadata_dict, new_path, write_latent=False):
         """Return a copy of metadata_dict whose embedded workflow JSON points this
         SaveVideoPlus node's 'last saved' references at new_path.
 
@@ -725,6 +732,8 @@ class SaveVideoPlus:
                                     continue
                                 if isinstance(parsed, dict) and "path" in parsed:
                                     parsed["path"] = new_path
+                                    if write_latent:
+                                        parsed["lastLatent"] = os.path.splitext(new_path)[0] + ".latent"
                                     wv[i] = json.dumps(parsed)
                                     changed = True
 
@@ -735,7 +744,7 @@ class SaveVideoPlus:
 
         return patched
 
-    def save_video(self, video, filename_prefix, codec, chroma, crf, save, save_latent, browser_compat=False, auto_play=True, latent=None, manager_data=None, prompt=None, extra_pnginfo=None, exec_start="", custom_encoding=False, recipe_format="Embed in latent", **references):
+    def save_video(self, video, filename_prefix, codec, chroma, crf, save, save_latent, browser_compat=False, auto_play=True, latent=None, manager_data=None, prompt=None, extra_pnginfo=None, exec_start="", custom_encoding=False, recipe_format="Embed in latent", references=None, unique_id=None, **legacy_images):
         # Nothing came in (e.g. Video Review with review off).
         if video is None:
             return {"ui": {}, "result": ("",)}
@@ -747,6 +756,10 @@ class SaveVideoPlus:
 
         width, height = video.get_dimensions()
         filename_prefix = expand_name_tokens(filename_prefix, width, height, exec_start)
+        bundle = (latent or {}).get("fbnodes") or {}
+        if write_latent and bundle.get("upscale_of"):
+            from ..py.h3_continuity import upscale_prefix
+            filename_prefix = upscale_prefix(bundle["upscale_of"], folder_paths.get_output_directory(), filename_prefix)
 
         # Preview of a video that is already encoded and plays in the browser:
         # its streams are copied to temp as they are, no frames decoded.
@@ -821,35 +834,19 @@ class SaveVideoPlus:
             file = f"{stem}.{ext}"
             file_path = os.path.join(full_output_folder, file)
 
-            # Save latent if connected and enabled (only when saving to output)
             if write_latent:
-                latent_file = os.path.splitext(file_path)[0] + '.latent'
-                # Prepare latent metadata
-                prompt_info = json.dumps(prompt) if prompt else ""
-                latent_metadata = {"prompt": prompt_info}
-                if extra_pnginfo:
-                    for x in extra_pnginfo:
-                        latent_metadata[x] = json.dumps(extra_pnginfo[x])
-                if recipe_json is not None:
-                    latent_metadata["manager_data"] = recipe_json
+                from ..py.minimax_upscale import collect_media
+                from .save_latent import _thumbnail, prepare_package
+
+                refs = collect_media(bundle, references)
+                refs.update({k: v for k, v in legacy_images.items() if _is_reference(k) and v is not None})
                 details = _video_details(images.shape[2], images.shape[1], images.shape[0], frame_rate)
-                if details:
-                    latent_metadata["fbnodes.video_info"] = json.dumps(details)
-                # Save the latent
-                latent_output = _latent_to_file_tensors(latent, references)
-
-                # Record which latent format this was, so a loader elsewhere can
-                # tell what model family produced it. Stored as safetensors string
-                # metadata (ignored by core LoadLatent, so fully compatible).
-                primary = latent_output.get("samples")
-                if primary is None:
-                    primary = latent_output.get("latent_tensor")
-                fmt_name = _detect_latent_format_name(primary)
-                if fmt_name:
-                    latent_metadata["latent_format"] = fmt_name
-                    _log(f"Tagged latent with format '{fmt_name}'")
-
-                comfy.utils.save_torch_file(latent_output, latent_file, metadata=latent_metadata)
+                latent_output, latent_metadata = prepare_package(
+                    latent, refs, manager_data, prompt, unique_id, details, _thumbnail(images, None))
+                recipe_json = latent_metadata.get("manager_data")
+                if not args.disable_metadata:
+                    latent_metadata = {**{k: json.dumps(v) for k, v in (extra_pnginfo or {}).items()},
+                                       "prompt": json.dumps(prompt or {}), **latent_metadata}
 
         # Build metadata dict for MP4 container
         metadata_dict = {}
@@ -860,7 +857,7 @@ class SaveVideoPlus:
                 metadata_dict["prompt"] = prompt
             # The connected recipe identifies the right branch even when the
             # workflow has multiple managers or the upstream node was cached.
-            if save and manager_data is not None:
+            if save and (recipe_json or manager_data is not None):
                 metadata_dict["manager_data"] = json.loads(recipe_json or _recipe_json(manager_data))
 
         # QoL: the embedded workflow was captured at execution start, so the
@@ -868,7 +865,7 @@ class SaveVideoPlus:
         # video. Patch them to the file we are about to write so a dropped-in
         # video's workflow points to itself, not to an older clip.
         if not args.disable_metadata:
-            metadata_dict = self._patch_embedded_workflow_saved_path(metadata_dict, file_path)
+            metadata_dict = self._patch_embedded_workflow_saved_path(metadata_dict, file_path, write_latent)
 
         # Prepare frame rate as fraction
         frame_rate_frac = Fraction(round(float(frame_rate) * 1000), 1000)
@@ -987,6 +984,9 @@ class SaveVideoPlus:
                 else:
                     raise
 
+        if write_latent:
+            latent_file = os.path.splitext(file_path)[0] + ".latent"
+            comfy.utils.save_torch_file(latent_output, latent_file, metadata=latent_metadata)
         if recipe_json is not None and not write_latent:
             with open(os.path.splitext(file_path)[0] + ".json", "x", encoding="utf-8") as stream:
                 stream.write(recipe_json)
@@ -1002,6 +1002,7 @@ class SaveVideoPlus:
                     "images": [{"filename": file, "subfolder": subfolder, "type": output_type}],
                     "animated": (True,),
                     "saved_video_path": (file_path,),
+                    **({"saved_latent_path": (latent_file,)} if write_latent else {}),
                     "needs_external_player": (False,),
                 },
                 "result": (file_path,),
@@ -1013,6 +1014,7 @@ class SaveVideoPlus:
                     "images": [{"filename": file, "subfolder": subfolder, "type": output_type}],
                     "animated": (True,),
                     "saved_video_path": (file_path,),
+                    **({"saved_latent_path": (latent_file,)} if write_latent else {}),
                     "needs_external_player": (True,),
                 },
                 "result": (file_path,),
@@ -1232,6 +1234,7 @@ class SaveVideoPlus:
                     "images": [{"filename": preview_file, "subfolder": "", "type": "temp"}],
                     "animated": (True,),
                     "saved_video_path": (file_path,),
+                    **({"saved_latent_path": (latent_file,)} if write_latent else {}),
                     "preview_filename": (preview_file,),
                     "needs_external_player": (False,),
                 },
@@ -1244,6 +1247,9 @@ def _load_latent_bundle(path, video_path=None):
     samples, images, fmt, details = _read_latent_file(path)
     recipe = _video_recipe(video_path) if video_path else _latent_recipe(path)
     samples["fbnodes"] = {"images": images, "manager_data": recipe,
+                          "source_path": os.path.abspath(path),
+                          "continuity": (recipe or {}).get("h3_continuity"),
+                          "keystone": samples.pop("fbnodes.h3_keystone", None),
                           "video": details.get("video"), "format": fmt}
     return samples
 
@@ -1251,28 +1257,65 @@ def _load_latent_bundle(path, video_path=None):
 class LoadLatentFile:
     @classmethod
     def INPUT_TYPES(cls):
-        return {"required": {"file_path": ("STRING", {"default": "", "tooltip": "Choose a .latent file."})}}
+        return {
+            "required": {"file_path": ("STRING", {"default": "(none)", "tooltip": "Choose a .latent file."})},
+            "optional": {
+                "filename": ("STRING", {"forceInput": True, "tooltip": "Optional filename for API workflows."}),
+                "use_filename": ("BOOLEAN", {"default": False, "tooltip": "Use the last latent saved by Save Video+ in this workflow."}),
+            },
+        }
 
-    RETURN_TYPES = ("LATENT",)
-    RETURN_NAMES = ("latent",)
+    RETURN_TYPES = ("LATENT", "H3_REFMOD_REFERENCES")
+    RETURN_NAMES = ("latent", "references")
     FUNCTION = "load"
+    OUTPUT_NODE = True
     CATEGORY = "FBnodes/Latent"
-    DESCRIPTION = "Select a latent to preview its recipe and references. Connect Get Latent Components+ to use them separately."
+    DESCRIPTION = "Select a latent to preview its recipe and references. Connect references to Unpack H3 References for individual media."
 
-    def load(self, file_path):
-        return (_load_latent_bundle(file_path),)
+    @staticmethod
+    def selected_path(file_path, filename, use_filename):
+        # The UI resolves Use last saved into file_path before execution.
+        # Independent filename sources can also supply a video or a latent.
+        if use_filename and isinstance(filename, str) and filename and filename != "(none)":
+            return os.path.splitext(filename)[0] + ".latent"
+        return "" if file_path in ("", "(none)", None) else file_path
+
+    def load(self, file_path, filename=None, use_filename=False):
+        path = self.selected_path(file_path, filename, use_filename)
+        if not path:
+            return (None, [])
+        latent = _load_latent_bundle(path)
+        media = latent["fbnodes"]["images"]
+        result = (latent, reference_entries(**reference_inputs(media)))
+        if use_filename and filename:
+            return {"ui": {"loaded_latent_path": (os.path.abspath(path),)}, "result": result}
+        return result
 
     @classmethod
-    def IS_CHANGED(cls, file_path):
+    def IS_CHANGED(cls, file_path, filename=None, use_filename=False):
+        file_path = cls.selected_path(file_path, filename, use_filename)
         if not file_path or not os.path.isfile(file_path):
             return ""
         sidecar = os.path.splitext(file_path)[0] + ".json"
-        return (os.stat(file_path).st_mtime_ns, os.stat(sidecar).st_mtime_ns if os.path.isfile(sidecar) else None)
+        stamp = (os.stat(file_path).st_mtime_ns, os.stat(sidecar).st_mtime_ns if os.path.isfile(sidecar) else None)
+        recipe = _latent_recipe(file_path) or {}
+        links = recipe.get("h3_continuity")
+        if isinstance(links, dict) and links:
+            from ..py.h3_continuity import ROLES, linked_upscale
+            for role in ROLES:
+                path = linked_upscale(file_path, links, role, folder_paths.get_output_directory())
+                if path:
+                    stamp += ((path.name, path.stat().st_mtime_ns),)
+        return stamp
 
     @classmethod
-    def VALIDATE_INPUTS(cls, file_path):
-        if not file_path or not os.path.isfile(file_path):
-            return f"Latent file not found: {file_path}"
+    def VALIDATE_INPUTS(cls, file_path="", filename=None, use_filename=False):
+        if use_filename and filename is None:
+            # The filename can be connected and still unresolved at validation.
+            return True
+        path = cls.selected_path(file_path, filename, use_filename)
+        if path and not os.path.isfile(path):
+            return f"Latent file not found: {path}"
         return True
 
 
@@ -1324,8 +1367,16 @@ class LoadLTXLatentFile(LoadLatentFile):
     """Kept for older workflows: Load Latent+ keeps the LTX audio/video
     tensors too."""
 
+    RETURN_TYPES = ("LATENT",)
+    RETURN_NAMES = ("latent",)
     OUTPUT_NODE = False
     DEPRECATED = True
+
+    def load(self, file_path, filename=None, use_filename=False):
+        result = super().load(file_path, filename, use_filename)
+        if isinstance(result, dict):
+            return {**result, "result": result["result"][:1]}
+        return result[:1]
 
 
 class MonoToStereo:

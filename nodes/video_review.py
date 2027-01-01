@@ -268,6 +268,48 @@ async def ltx_review_decision(request):
     return web.json_response({"ok": True})
 
 
+def request_review(review_clip_path, unique_id, origin_graph_id, fps, timeout, on_timeout, *, batch_label=None):
+    """Wait for one workflow-scoped decision. Batch retries stay in this job."""
+    request_id = str(uuid.uuid4())
+    timeout = max(0, int(timeout or 0))
+    item = {
+        "event": threading.Event(),
+        "decision": None,
+        "deadline": time.monotonic() + timeout if timeout > 0 else None,
+    }
+    with _REVIEW_LOCK:
+        _PENDING_REVIEW_REQUESTS[request_id] = item
+
+    # Two browsers may have the same workflow open. Only the client that
+    # queued the job should play its review, just like its sampler preview.
+    client = server.PromptServer.instance.client_id
+    outcome = "interrupted"
+    try:
+        server.PromptServer.instance.send_sync("fbnodes.ltx_review.request", {
+            "request_id": request_id,
+            "node_id": str(_first(unique_id) or ""),
+            "graph_id": origin_graph_id,
+            "timeout": timeout,
+            "on_timeout": on_timeout,
+            "fps": float(fps),
+            "batch_label": batch_label,
+            "video_url": _temp_view_url(os.path.basename(review_clip_path)),
+        }, client)
+        outcome = _wait_for_review(item)
+    finally:
+        with _REVIEW_LOCK:
+            _PENDING_REVIEW_REQUESTS.pop(request_id, None)
+        server.PromptServer.instance.send_sync("fbnodes.ltx_review.review_done", {
+            "request_id": request_id,
+            "outcome": outcome,
+            "on_timeout": on_timeout,
+        }, client)
+
+    # Nobody answered in time: the node's timeout action.
+    decision = item["decision"] if outcome == "decided" else on_timeout
+    return decision
+
+
 class LTXReview:
     @classmethod
     def INPUT_TYPES(cls):
@@ -376,39 +418,7 @@ class LTXReview:
             except Exception as e:
                 raise RuntimeError(f"Video Review could not decode/encode the review clip: {e}") from e
 
-        request_id = str(uuid.uuid4())
-        timeout = max(0, int(timeout or 0))
-        item = {
-            "event": threading.Event(),
-            "decision": None,
-            "deadline": time.monotonic() + timeout if timeout > 0 else None,
-        }
-        with _REVIEW_LOCK:
-            _PENDING_REVIEW_REQUESTS[request_id] = item
-
-        outcome = "interrupted"
-        try:
-            server.PromptServer.instance.send_sync("fbnodes.ltx_review.request", {
-                "request_id": request_id,
-                "node_id": str(_first(unique_id) or ""),
-                "graph_id": origin_graph_id,
-                "timeout": timeout,
-                "on_timeout": on_timeout,
-                "fps": float(fps),
-                "video_url": _temp_view_url(os.path.basename(review_clip_path)),
-            })
-            outcome = _wait_for_review(item)
-        finally:
-            with _REVIEW_LOCK:
-                _PENDING_REVIEW_REQUESTS.pop(request_id, None)
-            server.PromptServer.instance.send_sync("fbnodes.ltx_review.review_done", {
-                "request_id": request_id,
-                "outcome": outcome,
-                "on_timeout": on_timeout,
-            })
-
-        # Nobody answered in time: the node's timeout action.
-        decision = item["decision"] if outcome == "decided" else on_timeout
+        decision = request_review(review_clip_path, unique_id, origin_graph_id, fps, timeout, on_timeout)
         if decision != "proceed":
             raise InterruptProcessingException()
         return (video_latent, audio_latent, VideoFromFile(review_clip_path))

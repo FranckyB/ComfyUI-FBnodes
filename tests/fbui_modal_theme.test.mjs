@@ -18,6 +18,8 @@ class Element {
   addEventListener() {}
   remove() { this.isConnected = false; }
   focus() {}
+  showModal() { assert.equal(this.isConnected, true); this.open = true; }
+  close() { this.open = false; }
   contains() { return false; }
   insertAdjacentHTML() {}
   getBoundingClientRect() { return { right: 0, bottom: 0, width: 0, height: 0 }; }
@@ -57,10 +59,15 @@ test("body-level kit surfaces retain their originating pack", () => {
   assert.equal(menu.menu.dataset.fbuiPack, "pack-b");
   const viewer = openViewer([{ url: "preview.png" }], 0, { source });
   assert.equal(body.children.at(-1).dataset.fbuiPack, "pack-b");
+  const surface = body.children.at(-1);
+  assert.equal(surface.tagName, "DIALOG");
+  assert.equal(surface.open, true);
   const closeHelp = openHelp(["Help"], { left: 0, top: 0, bottom: 0 }, { keep: source });
   assert.equal(body.children.at(-1).dataset.fbuiPack, "pack-b");
   closeHelp();
   viewer.close();
+  assert.equal(surface.open, false);
+  assert.equal(surface.isConnected, false);
   menu.close();
   modal.close();
 });

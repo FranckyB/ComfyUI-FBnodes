@@ -5,6 +5,7 @@ import { chainCallback, el } from "../fbui/dom.js";
 import { openViewer } from "../fbui/modal.js";
 import { RADIUS, ROW_GAP, ROW_HEIGHT, T } from "../fbui/theme.js";
 import { mediaFileUrl } from "../path_browser.js";
+import { mediaPreview, videoOpenButton } from "./load_plus.js";
 import { stem } from "./model_paths.js";
 
 function caption(text) {
@@ -38,10 +39,10 @@ function addStack(root, title, rows) {
 
 function addMedia(root, path, data) {
     const refs = data.references;
-    if (!data.cover && !refs.length) return;
+    if ((!data.cover || data.video_preview) && !refs.length) return;
     const url = mediaFileUrl(path);
     const items = [];
-    if (data.cover) items.push({ title: "Cover", url });
+    if (data.cover && !data.video_preview) items.push({ title: "Cover", url });
     for (const name of refs) {
         if (name.includes("audio_")) continue;
         const [kind, number] = name.split("_");
@@ -82,8 +83,26 @@ function addMedia(root, path, data) {
     }
 }
 
-function showContents(root, path, data) {
+function addPlayer(content, path) {
+    const stage = el("div", "fbui-stage");
+    stage.style.cssText = "height:164px;flex:none";
+    const item = mediaPreview(path, "output");
+    const video = el("video");
+    Object.assign(video, { controls: true, loop: true, playsInline: true, preload: "metadata",
+        poster: item.fallback, src: item.url });
+    video.addEventListener("error", () => { video.controls = false; });
+    const tools = el("div", "fbui-stage-tools");
+    tools.append(videoOpenButton(() => {
+        video.pause();
+        openViewer([item], 0, { source: stage });
+    }));
+    stage.append(video, tools);
+    content.append(stage);
+}
+
+export function showContents(root, path, data) {
     const content = document.createDocumentFragment();
+    if (data.video_preview) addPlayer(content, data.video_preview);
     const info = data.details.minimax ?? data.details.video;
     const summary = [data.conditioning.toUpperCase()];
     if (info) summary.push(`${info.width} × ${info.height}`, info.frame_count + " frames", Number(info.fps.toFixed(3)) + " fps");
@@ -93,6 +112,11 @@ function showContents(root, path, data) {
         model.title = data.model;
         model.style.cssText = `color:${T.label};white-space:nowrap;overflow:hidden;text-overflow:ellipsis`;
         content.append(model);
+    }
+    for (const [role, label] of [["keystone", "Keystone"], ["before", "Before"], ["after", "After"]]) {
+        const source = data.continuity?.[role];
+        const held = role === "before" ? data.continuity?.head : role === "after" ? data.continuity?.tail : 0;
+        if (source) content.append(caption(label + " · " + source + (held ? " · " + held + " frames" : "")));
     }
     for (const prompt of data.prompts) {
         const area = el("textarea", "fbui-text");
@@ -141,6 +165,7 @@ export function latentInspectorRow() {
         });
         observer.observe(element);
         chainCallback(node, "onRemoved", () => {
+            content.querySelector?.("video")?.pause();
             observer.disconnect();
             pending?.abort();
         });
@@ -149,6 +174,7 @@ export function latentInspectorRow() {
             path = next;
             reload.disabled = !path;
             title.textContent = path === null ? "File path connected" : "Latent contents";
+            content.querySelector?.("video")?.pause();
             content.replaceChildren();
             if (!path) return;
             const request = pending = new AbortController();
@@ -170,7 +196,7 @@ export function latentInspectorRow() {
         }
         return { element, sync(values) {
             const linked = node.inputs?.some(input => input.name === "file_path" && input.link != null);
-            const next = linked ? null : String(values.file_path ?? "").trim();
+            const next = linked ? null : values.file_path === "(none)" ? "" : String(values.file_path ?? "").trim();
             if (next !== path) inspect(next);
         } };
     } };

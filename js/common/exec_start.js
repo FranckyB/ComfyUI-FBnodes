@@ -5,9 +5,9 @@
 import { app } from "../../../scripts/app.js";
 
 const STAMPED = Symbol.for("fbnodes.execStart");
-const NODE_TYPES = new Set(["SaveImagePlus", "SaveVideoPlus", "SaveLatentPlus"]);
+const NODE_TYPES = new Set(["SaveImagePlus", "SaveVideoPlus", "SaveLatentPlus", "SaveLatentPlusV2"]);
 
-function* allNodes(graph, seen = new Set()) {
+export function* allNodes(graph, seen = new Set()) {
     if (!graph || seen.has(graph)) return;
     seen.add(graph);
     for (const node of graph._nodes ?? graph.nodes ?? []) {

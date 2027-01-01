@@ -2,7 +2,8 @@
 
 import ast
 import asyncio
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import functools
 import hashlib
 import io
@@ -42,13 +43,13 @@ class LatentPreviewTests(unittest.TestCase):
                  '_vhs_safe_previewer', '_FrameTaesd', '_FrameTaesdPreviewer',
                  '_ensure_preview_vae', '_FlatTAEDecoder', '_Flux2TAEDecoder', '_TAEHVDecoder',
                  '_note_prompt', 'update_live_settings', '_shrink_spatial', '_num', '_write_preview_clip',
-                 '_register_routes', '_latent_aspect_ratio', '_starting_latent', '_starting_audio', '_sampling_of', '_refining', '_preview_client_revision'}
+                 '_register_routes', '_workflow_audio_vae', '_latent_aspect_ratio', '_starting_latent', '_starting_audio', '_sampling_of', '_refining', '_preview_client_revision'}
         selected = [node for node in tree.body if
                     isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in names
                     or isinstance(node, ast.Assign) and any(
                         isinstance(target, ast.Name) and target.id in names
                         for target in node.targets)]
-        self.env = {'_latent_preview_module': SimpleNamespace(LatentPreviewer=object), 'math': math,
+        self.env = {'_latent_preview_module': SimpleNamespace(LatentPreviewer=object), 'math': math, 'os': os,
                     'refinement_soundtrack': UPSCALE['refinement_soundtrack'],
                     'weakref': weakref, '_audio_cache': None, '_live_settings': {}}
         exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), self.env)
@@ -321,7 +322,7 @@ class LatentPreviewTests(unittest.TestCase):
         owner.decode_latent_to_preview_image('JPEG', latent)
         self.assertEqual(events, ["placeholder", "decode", "decode"])
 
-    def test_audio_family_reaches_only_the_sampling_client_once_per_av_preview(self):
+    def test_audio_family_reports_changes_only_to_the_sampling_client(self):
         for model, family in (("MiniMaxH3AV", "minimax"), ("LTXAV", "ltx"), ("Wan21", None)):
             owner = self.env["WrappedPreviewer"].__new__(self.env["WrappedPreviewer"])
             owner.server = SimpleNamespace(client_id="client", send_sync=Mock())
@@ -337,9 +338,54 @@ class LatentPreviewTests(unittest.TestCase):
             owner._apply_live()
             if family:
                 owner.server.send_sync.assert_called_once_with(
-                    "fbnodes_preview_audio_family", {"family": family}, "client")
+                    "fbnodes_preview_audio_family", {"family": family, "active_vae": ""}, "client")
+                key = "ltx_audio_vae" if family == "ltx" else "audio_vae"
+                self.env["update_live_settings"]({key: "audio.safetensors", "muted": False})
+                owner._apply_live()
+                owner._apply_live()
+                self.assertEqual(owner.server.send_sync.call_count, 2)
+                self.assertEqual(owner.server.send_sync.call_args.args[1]["active_vae"], "audio.safetensors")
+                self.env["update_live_settings"]({"muted": True})
+                owner._apply_live()
+                self.assertEqual(owner.server.send_sync.call_args.args[1]["active_vae"], "")
             else:
                 owner.server.send_sync.assert_not_called()
+
+    def test_audio_vae_mismatch_is_reported_once_and_clears_when_loaded(self):
+        name = "minimax_h3_audio_vae_fp32.safetensors"
+        mt = "MiniMax/minimax_h3_audio_vae_mt_fp32.safetensors"
+        prompt = {
+            "1": {"class_type": "VAELoader", "inputs": {"vae_name": mt}},
+            "2": {"class_type": "VAELoader", "inputs": {"vae_name": "minimax_h3_video_vae.safetensors"}},
+            "3": {"class_type": "LTXVAudioVAELoader", "inputs": {"ckpt_name": "ltx.safetensors"}},
+        }
+        expected = self.env["_workflow_audio_vae"]
+        self.assertEqual(expected(prompt, "minimax"), mt)
+        self.assertEqual(expected(prompt, "ltx"), "ltx.safetensors")
+        prompt["4"] = {"class_type": "VAELoader", "inputs": {"vae_name": name}}
+        self.assertEqual(expected(prompt, "minimax"), "")
+        owner = self.previewer
+        owner.server = SimpleNamespace(client_id="client", send_sync=Mock())
+        owner.model_name = "MiniMaxH3AV"
+        owner._audio_vae_name = name
+        owner._workflow_audio_vae = mt
+        owner._play_audio = owner._audio_enabled = True
+        owner._muted = owner._paused = owner._audio_waiting = False
+        owner._audio_latent = object()
+        self.env["find_workflow_vae"] = Mock(side_effect=[None, None, object()])
+        with patch("builtins.print"):
+            owner._decode_preview_audio(1)
+            owner._decode_preview_audio(1)
+            owner.server.send_sync.assert_called_once_with(
+                "fbnodes_preview_audio_family",
+                {"family": "minimax", "active_vae": name, "unavailable": True, "workflow_vae": mt},
+                "client")
+            owner._audio_vae_name = mt
+            owner._model_patcher = Mock()
+            owner._model_patcher.get_model_object.side_effect = RuntimeError("unrelated decode failure")
+            owner._decode_preview_audio(1)
+            self.assertEqual(owner.server.send_sync.call_args.args[1],
+                             {"family": "minimax", "active_vae": mt, "workflow_vae": mt})
 
     def test_initial_latent_announces_video_ratio_without_decoding(self):
         owner = self.previewer
@@ -1116,6 +1162,25 @@ class LatentPreviewTests(unittest.TestCase):
             self.assertEqual(log.call_count, 2)  # One warning each for unavailable and failed.
             self.assertGreater(previewer._model_patcher.get_model_object.call_count, 1)
             self.assertLess(previewer._model_patcher.get_model_object.call_count, 5)
+
+    def test_batch_preview_off_skips_decoder_and_resets_after_interruption(self):
+        tree = ast.parse(SOURCE.read_text())
+        names = {"sampler_preview", "get_latent_video_previewer"}
+        hooks = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name in names]
+        self.env.update(functools=functools, contextmanager=contextmanager,
+                        _sampler_preview=ContextVar("preview", default=True), _active_previewer=self.previewer)
+        module = self.env["_latent_preview_module"]
+        decoder = object()
+        module.get_previewer = original = Mock(return_value=decoder)
+        exec(compile(ast.Module(body=hooks, type_ignores=[]), str(SOURCE), "exec"), self.env)
+        with self.assertRaises(InterruptedError):
+            with self.env["sampler_preview"](False):
+                self.assertIsNone(module.get_previewer("cpu", object()))
+                original.assert_not_called()
+                self.assertIsNone(self.env["_active_previewer"])
+                raise InterruptedError
+        self.assertIs(module.get_previewer("cpu", object()), decoder)
+        original.assert_called_once()
 
     def test_callback_keeps_its_own_previewer_after_another_sampler_is_prepared(self):
         tree = ast.parse(SOURCE.read_text())

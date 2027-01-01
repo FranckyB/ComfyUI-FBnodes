@@ -14,6 +14,32 @@ helpers = runpy.run_path(str(Path(__file__).resolve().parents[1] / "py" / "minim
 
 
 class MiniMaxUpscaleTests(unittest.TestCase):
+    def test_standalone_sources_and_seed(self):
+        root = Path(__file__).resolve().parents[1]
+        samplers = SimpleNamespace(KSampler=SimpleNamespace(SAMPLERS=["er_sde"], SCHEDULERS=["sgm_uniform"]))
+        modules = {
+            "comfy": SimpleNamespace(samplers=samplers), "comfy.samplers": samplers,
+            "folder_paths": SimpleNamespace(get_filename_list=lambda _: []),
+            "fb.py.minimax_upscale": SimpleNamespace(**helpers),
+            "fb.py.h3_continuity": SimpleNamespace(**runpy.run_path(str(root / "py" / "h3_continuity.py"))),
+            "fb.nodes.save_video": SimpleNamespace(_read_latent_file=None, _recipe_json=None,
+                                                   _video_details=None, _video_recipe=None),
+        }
+        with patch.dict(sys.modules, modules):
+            node = runpy.run_path(str(root / "nodes" / "minimax_upscale.py"),
+                                  run_name="fb.nodes.minimax_upscale")["MiniMaxH3UpscalerPlus"]()
+            optional = node.INPUT_TYPES()["optional"]
+        self.assertTrue(optional["video"][1]["lazy"])
+        self.assertFalse(optional["seed"][1].get("forceInput"))
+        self.assertTrue(optional["seed"][1]["control_after_generate"])
+        self.assertFalse({"keystone", "before", "after", "saved_context"}.intersection(optional))
+        inputs = dict(video=None, manager_data=None, references=None, prompt=None)
+        self.assertEqual(node.check_lazy_status(**inputs), ["video"])
+        self.assertEqual(node.check_lazy_status(latent={}, **inputs), [])
+        self.assertEqual(node.check_lazy_status(mode="Manual", latent={}, **inputs),
+                         ["manager_data", "references", "prompt"])
+        self.assertEqual(node.check_lazy_status(mode="Manual", video=None), ["video"])
+
     def test_preset_is_portable_and_refiner_is_optional(self):
         choices = helpers["file_choices"]
         for key, filename in helpers["PRESET"].items():

@@ -13,7 +13,7 @@ from PIL import Image
 from safetensors.torch import save_file
 import torch
 
-from test_save_video import load_functions
+from test_save_video import load_functions, media, references
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,6 +34,18 @@ def helpers():
 
 
 class SaveLatentTests(unittest.TestCase):
+    def test_collect_and_unpack(self):
+        collect = references["H3CollectReferences"].execute
+        unpack = references["H3UnpackReferences"].execute
+        self.assertEqual(unpack(collect()[0]), (None,) * 18)
+        with self.assertRaisesRegex(ValueError, "ref_video_audio_1"):
+            collect(ref_videos={"ref_video_0": "clip"}, ref_video_audios={"ref_video_audio_1": "orphan"})
+        entries, = collect({"ref_image_8": "last", "ref_image_0": "first"},
+                           {"ref_video_2": "clip"}, {"ref_video_audio_2": "track"}, {"ref_audio_1": "music"})
+        self.assertEqual([e["data"] for e in entries], ["first", "last", "clip", "music"])
+        self.assertEqual(unpack(entries), ("first",) + (None,) * 7 + ("last", None, None, "clip",
+                                           None, None, "track", None, "music", None))
+
     def test_inspect_saved_recipe_and_reference_frames(self):
         ns = helpers()
         block = {"positive_prompt": "A waterfall", "negative_prompt": "fog",
@@ -81,7 +93,11 @@ class SaveLatentTests(unittest.TestCase):
             save_file(tensors, path)
             cover = ns["_latent_thumbnail"](path)
             self.assertEqual(Image.open(io.BytesIO(cover)).size, (240, 480))
-            latent, = ns["LoadLatentFile"]().load(path)
+            latent, entries = ns["LoadLatentFile"]().load(path)
+            torch.testing.assert_close(media["collect_media"]({}, entries), refs)
+            outputs = references["H3UnpackReferences"].execute(entries)
+            torch.testing.assert_close((outputs[8], outputs[11], outputs[14], outputs[15]),
+                                       (frames[:1], frames, audio, audio))
             slots = "image_1,video_3,video_audio_3,audio_1,image_9,video_audio_1"
             result = ns["GetLatentComponentsPlus"]().get_components(latent, slots)
             self.assertEqual(result["result"][1:5], (48, 32, 22, 24.0))

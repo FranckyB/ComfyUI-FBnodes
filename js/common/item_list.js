@@ -5,9 +5,9 @@
  * removes one. The header counts what is on and switches them all; the
  * footer holds the node's own buttons.
  *
- * itemList({ title, empty, label(entry), tooltip?(entry), preview?(entry),
- *            extra?(entry), detail?(entry, index), menu?(entry, index),
- *            footer, onChange(entries) })
+ * itemList({ title, empty, label(entry), active?(entry), tooltip?(entry), preview?(entry),
+ *            afterGrip?(entry), extra?(entry), detail?(entry, index), menu?(entry, index),
+ *            columns?, summary?, footer, onChange(entries) })
  *   -> { element, entries, set(entries), refresh(), changed(), status(kind, text) }
  * detail, when it returns an element, sits under that row.
  * Entries are plain objects with `enabled`; onChange runs after any edit.
@@ -37,6 +37,14 @@ function ensureListCss() {
 .fbnodes-list .block{display:flex;flex-direction:column;gap:2px;flex:none}
 .fbnodes-list .item{position:relative;display:flex;align-items:center;gap:4px;flex:none;height:${ROW_HEIGHT}px;padding:0 2px;border-radius:${RADIUS}px;background:${T.fill}}
 .fbnodes-list .item:hover{background:${T.fillHover}}
+.fbnodes-list .item[aria-current="step"]{
+    --active-green:var(--p-green-400,hsl(from ${T.brand} 145 65% l));
+    background:color-mix(in srgb,var(--active-green) 24%,${T.fill});
+    box-shadow:inset 0 0 0 1px var(--active-green)
+}
+.fbnodes-list .item[aria-current="step"] .fbui-btn:disabled[aria-busy="true"]{
+    background:var(--active-green);color:${T.onBrand};opacity:1
+}
 .fbnodes-list .item.off .name{color:${T.faint}}
 .fbnodes-list .item.drop-before{box-shadow:inset 0 2px 0 ${T.brand}}
 .fbnodes-list .item.drop-after{box-shadow:inset 0 -2px 0 ${T.brand}}
@@ -101,7 +109,7 @@ function showPreview({ url, video = false, still = "" }, anchor) {
 
 // ---------------------------------------------------------------- list
 
-export function itemList({ title, empty, label, tooltip = null, preview = null, extra = null, detail = null, menu = null, footer = [], onChange }) {
+export function itemList({ title, empty, label, active = null, tooltip = null, preview = null, afterGrip = null, extra = null, detail = null, menu = null, columns = null, summary = null, footer = [], onChange }) {
     ensureListCss();
     const root = el("div", "fbnodes-list");
     const head = el("div", "head");
@@ -110,13 +118,17 @@ export function itemList({ title, empty, label, tooltip = null, preview = null, 
     all.type = "button";
     all.title = "Switch all on or off";
     all.innerHTML = ICONS.check;
-    head.append(el("span", "title", title), count, all);
+    head.append(el("span", "title", title), count);
+    if (columns) head.append(columns);
+    head.append(all);
     const items = el("div", "items");
     const status = el("div", "status");
     status.hidden = true;
     const foot = el("div", "foot");
     foot.append(...footer);
-    root.append(head, items, status, foot);
+    root.append(head, items, status);
+    if (summary) root.append(summary);
+    root.append(foot);
     // Presses on the rows (toggling, dragging, scrolling) stay out of the graph.
     items.addEventListener("pointerdown", (event) => event.stopPropagation());
 
@@ -184,6 +196,7 @@ export function itemList({ title, empty, label, tooltip = null, preview = null, 
     function row(entry, index) {
         const line = el("div", "item");
         line.classList.toggle("off", entry.enabled === false);
+        if (active?.(entry)) line.setAttribute("aria-current", "step");
         const grip = el("div", "grip");
         grip.innerHTML = ICONS.grip;
         grip.title = "Drag to reorder";
@@ -221,7 +234,9 @@ export function itemList({ title, empty, label, tooltip = null, preview = null, 
             list.entries.splice(index, 1);
             changed();
         });
-        line.append(grip, check, name);
+        line.append(grip);
+        if (afterGrip) line.append(afterGrip(entry));
+        line.append(check, name);
         const marker = extra?.(entry);
         if (marker) line.append(marker);
         line.append(remove);

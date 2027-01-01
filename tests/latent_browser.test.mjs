@@ -8,7 +8,7 @@ test("H3 Upscaler+ uses one card and keeps connected manual override sockets", a
         .replace(/^import .*;$/gm, "");
     let extension, rows, help;
     const context = vm.createContext({
-        app: { registerExtension(value) { extension = value; } },
+        stitchQualitySetting: {}, app: { registerExtension(value) { extension = value; } },
         chainCallback(target, key, fn) { target[key] = fn; },
         findWidget(node, name) { return node.widgets.find(w => w.name === name); },
         el(tag, className) { return { tag, className, addEventListener() {} }; },
@@ -17,7 +17,7 @@ test("H3 Upscaler+ uses one card and keeps connected manual override sockets", a
     });
     vm.runInContext(source, context);
     class Upscaler {
-        inputs = [{ name: "latent" }, { name: "seed", type: "INT" }];
+        inputs = [{ name: "latent" }];
         widgets = [{ name: "mode", value: "Automatic" }];
         addInput(name, type) { this.inputs.push({ name, type }); }
         removeInput(i) { this.inputs.splice(i, 1); }
@@ -26,24 +26,31 @@ test("H3 Upscaler+ uses one card and keeps connected manual override sockets", a
     const node = new Upscaler();
     node.onNodeCreated();
     await Promise.resolve();
-    assert.deepEqual(node.inputs.map(i => i.name), ["latent", "seed"]);
-    const seedLink = { target_slot: 1 };
+    assert.deepEqual(node.inputs.map(i => i.name), ["latent", "video"]);
     node.inputs[1].link = 5;
-    node.getInputLink = index => index === seedLink.target_slot ? seedLink : null;
     node.widgets[0].value = "Manual";
     node.widgets[0].callback();
     await Promise.resolve();
-    assert.deepEqual(node.inputs.map(i => i.name), ["latent", "video", "seed", "manager_data", "references", "prompt"]);
-    assert.equal(seedLink.target_slot, 2);
-    assert.equal(node.inputs[seedLink.target_slot].link, 5);
-    node.inputs[3].link = 7;
+    assert.deepEqual(node.inputs.map(i => i.name), ["latent", "video", "manager_data", "references", "prompt"]);
+    assert.equal(node.inputs[1].link, 5);
+    node.inputs.find(i => i.name === "manager_data").link = 7;
     node.widgets[0].value = "Automatic";
     node.onConfigure();
     await Promise.resolve();
-    assert.deepEqual(node.inputs.map(i => i.name), ["latent", "seed", "manager_data"]);
+    assert.deepEqual(node.inputs.map(i => i.name), ["latent", "video", "manager_data"]);
+    assert.equal(node.inputs[2].link, 7);
+    // A positional workflow has no named widget map and saved Mode just after Audio VAE.
+    const oldValues = ["Manual", false, "turbo.safetensors", 0.8, true, true];
+    node.widgets = ["seed", "control_after_generate", "mode", "filter_h3", "turbo_lora", "turbo_strength", "filter_upsamplers"]
+        .map((name, i) => ({ name, value: oldValues[i] }));
+    for (const name of ["keystone", "before", "after", "saved_context"]) node.addInput(name, "LATENT");
+    node.onConfigure({ widgets_values: oldValues });
+    await Promise.resolve();
+    assert.deepEqual(node.widgets.map(w => w.value), [0, "randomize", ...oldValues.slice(0, 5)]);
+    assert.deepEqual(node.inputs.map(i => i.name), ["latent", "video", "manager_data", "references", "prompt"]);
     assert.equal(node.inputs[2].link, 7);
     assert.deepEqual(Array.from(rows[0].widgets), ["mode", "megapixels"]);
-    assert.equal(rows.some(r => r.widget === "seed" || r.pair?.includes("seed")), false);
+    assert.equal(rows.some(r => r.widget === "saved_context"), false);
     assert.deepEqual(Array.from(help.filter(Array.isArray), pair => pair[0]),
         ["minimax_h3_latent_upscaler_3d_bf16.safetensors", "open_h3_regenerate_2k_r256pp_bf16.safetensors"]);
     const row = name => rows.find(r => r.widget === name);
@@ -53,7 +60,7 @@ test("H3 Upscaler+ uses one card and keeps connected manual override sockets", a
     assert.equal(row("denoise").group, "presets");
     const headers = rows.filter(r => r.group && !r.widget && !r.widgets && !r.pair);
     assert.deepEqual(Array.from(headers, r => r.group), ["presets", "models", "upsamplers"]);
-    assert.equal(rows[rows.indexOf(headers[0]) + 1], row("steps"));
+    assert.deepEqual(Array.from(rows[rows.indexOf(headers[0]) + 1].pair), ["seed", "control_after_generate"]);
     assert.equal(rows[rows.indexOf(headers[1]) + 1], row("filter_h3"));
     assert.equal(rows[rows.indexOf(headers[2]) + 1], row("filter_upsamplers"));
     assert.equal(row("filter_h3").group, "models");
@@ -73,7 +80,7 @@ test("H3 Upscaler+ uses one card and keeps connected manual override sockets", a
 test("Upscaler file filter shows the whole catalog and preserves a custom LoRA", () => {
     const source = fs.readFileSync(new URL("../js/minimax_upscaler.js", import.meta.url), "utf8")
         .replace(/^import .*;$/gm, "");
-    const context = vm.createContext({ app: { registerExtension() {} } });
+    const context = vm.createContext({ stitchQualitySetting: {}, app: { registerExtension() {} } });
     vm.runInContext(source, context);
     const custom = Array.from({ length: 250 }, (_, i) => "Other/file_" + i + ".safetensors");
     const h3 = ["MiniMax/refiner.safetensors", "Other/H3_turbo.safetensors"];
@@ -83,7 +90,7 @@ test("Upscaler file filter shows the whole catalog and preserves a custom LoRA",
     assert.deepEqual(context.menuFiles(paths, true, custom.at(-1)), [...h3, custom.at(-1)]);
 });
 
-test("Load Latent+ browses from the saved path and keeps manual edits", () => {
+test("Load LTX Latent File retains its original manual path control", () => {
     const source = fs.readFileSync(new URL("../js/simple_cards.js", import.meta.url), "utf8")
         .replace(/^import .*;$/gm, "");
     let browser;
@@ -142,6 +149,8 @@ test("Load Latent+ ignores stale previews and clears the recipe on a missing fil
     const [header, contents] = panel.element.children;
     const choose = file_path => panel.sync({ file_path });
     const flush = () => new Promise(resolve => setImmediate(resolve));
+    choose("(none)");
+    assert.equal(requests.length, 0);
     choose("old.latent");
     choose("new.latent");
     choose("new.latent");

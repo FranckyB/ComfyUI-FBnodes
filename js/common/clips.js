@@ -29,7 +29,7 @@ export function clipPreview(entry) {
 }
 
 // Several clips at once; the browser opens where the last clip came from.
-export async function pickClips(node, entries, onAdd) {
+export async function pickClips(node, entries, onAdd, latents = false) {
     const source = findWidget(node, "source_folder")?.value || "input";
     const roots = await getMediaRoots();
     const last = entries[entries.length - 1]?.file || "";
@@ -38,8 +38,9 @@ export async function pickClips(node, entries, onAdd) {
         : node.properties._browsePath || (source === "output" ? roots.output : roots.input);
     createFileBrowserModal("", () => {}, source, {
         initialPath,
-        navKind: "video",
-        allowedTypes: ["video"],
+        ...(latents
+            ? { navKind: "latent", allowedTypes: ["other"], filterTypeOptions: ["all"], videoPreviews: true, canDelete: false }
+            : { navKind: "video", allowedTypes: ["video"] }),
         multiSelect: true,
         onMultiSelect: (items) => {
             const added = [];
@@ -47,7 +48,8 @@ export async function pickClips(node, entries, onAdd) {
                 const meta = item?.meta;
                 if (meta?.dir) node.properties._browsePath = meta.dir;
                 const picked = meta?.absPath ? classifySelection(meta.absPath, meta.roots || roots) : null;
-                const file = picked?.value || meta?.absPath || item?.value;
+                // Load Latent+ and the header preview route use absolute paths.
+                const file = (latents && meta?.absPath) || picked?.value || meta?.absPath || item?.value;
                 if (file && file !== "(none)") added.push({ file, source: picked?.sourceFolder || source, enabled: true });
             }
             if (added.length) onAdd(added);

@@ -6,12 +6,21 @@ import math
 import os
 from pathlib import Path
 import re
+import runpy
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "nodes" / "save_video.py"
+
+
+# Exercise the real reference conversion without loading the ComfyUI server.
+io_stub = SimpleNamespace(ComfyNode=object, Image=object, Audio=object, NodeOutput=lambda *args: args)
+with patch.dict("sys.modules", {"comfy_api.latest": SimpleNamespace(io=io_stub)}):
+    references = runpy.run_path(str(SOURCE.with_name("h3_references.py")))
+media = runpy.run_path(str(SOURCE.parents[1] / "py" / "minimax_upscale.py"))
 
 
 class FakeComponents:
@@ -26,6 +35,7 @@ def load_functions():
     module.body.extend(node for node in tree.body if isinstance(node, ast.ClassDef)
                        and node.name in ("ReferenceOutputTypes", "LoadLatentFile", "GetLatentComponentsPlus"))
     namespace = {"math": math, "json": json, "os": os, "re": re, "InputImpl": SimpleNamespace(VideoFromComponents=FakeComponents)}
+    namespace.update(reference_entries=references["reference_entries"], reference_inputs=media["reference_inputs"])
     exec(compile(module, str(SOURCE), "exec"), namespace)
     return namespace
 
@@ -136,6 +146,26 @@ class TempPreviewTests(unittest.TestCase):
 
 
 class LatentLayoutTests(unittest.TestCase):
+    def test_load_latent_none_and_filename_selection(self):
+        ns = load_functions()
+        loader = ns["LoadLatentFile"]()
+        schema = loader.INPUT_TYPES()
+        self.assertTrue(loader.OUTPUT_NODE)
+        self.assertTrue(schema["optional"]["filename"][1]["forceInput"])
+        self.assertFalse(schema["optional"]["use_filename"][1]["default"])
+        for name in ("(none)", ""):
+            self.assertTrue(loader.VALIDATE_INPUTS(name))
+            self.assertEqual(loader.load(name), (None, []))
+            self.assertEqual(loader.IS_CHANGED(name), "")
+        def loaded(path):
+            return {"path": path, "fbnodes": {"images": {}}}
+        ns["_load_latent_bundle"] = loaded
+        self.assertEqual(loader.load("a.latent", "take.02.mp4", False), (loaded("a.latent"), []))
+        self.assertEqual(loader.load("a.latent", "", True), (loaded("a.latent"), []))
+        self.assertEqual(loader.load("a.latent", "take.02.mp4", True)["result"], (loaded("take.02.latent"), []))
+        self.assertEqual(loader.load("(none)", "b.latent", True)["result"], (loaded("b.latent"), []))
+
+
     def test_video_details_and_older_minimax_latents(self):
         import torch
         from safetensors.torch import save_file
@@ -154,17 +184,18 @@ class LatentLayoutTests(unittest.TestCase):
             self.assertEqual(read(path)[3], {"video": clip, "minimax": native})
             loader = functions["LoadLatentFile"]()
             components = functions["GetLatentComponentsPlus"]()
-            latent, = loader.load(path)
+            latent, refs = loader.load(path)
+            self.assertEqual(refs, [])
             self.assertEqual(components.get_components(latent)["result"][1:7], (672, 384, 124, 24.0, 124 / 24, None))
             scaled = {**latent, "samples": torch.zeros(1, 24, 37, 48, 84)}
             self.assertEqual(components.get_components(scaled)["result"][1:4], (1344, 768, 124))
             save_file({"latent_tensor": torch.ones(1)}, path, metadata={"fbnodes.video_info": json.dumps(clip)})
-            self.assertEqual(components.get_components(*loader.load(path))["result"][1:5], (1344, 768, 248, 47.952))
+            self.assertEqual(components.get_components(loader.load(path)[0])["result"][1:5], (1344, 768, 248, 47.952))
             save_file(payload, path, metadata={"fbnodes.video_info": json.dumps(native)})
             self.assertEqual(read(path)[3], {"video": native})
             save_file({"latent_tensor": torch.ones(1)}, path, metadata={"fbnodes.video_info": "bad"})
             self.assertEqual(read(path)[3], {})
-            self.assertEqual(components.get_components(*loader.load(path))["result"][1:7], (None,) * 6)
+            self.assertEqual(components.get_components(loader.load(path)[0])["result"][1:7], (None,) * 6)
 
     def test_missing_latent_returns_zero_video_values_and_empty_references(self):
         components = load_functions()["GetLatentComponentsPlus"]()
@@ -207,7 +238,8 @@ class LatentLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "refs.latent"
             save_file(pack(samples, {"image_2": image, "image_27": image}), path)
-            latent, = functions["LoadLatentFile"]().load(path)
+            latent, entries = functions["LoadLatentFile"]().load(path)
+            self.assertEqual([e["name"] for e in entries], ["ref_image_1", "ref_image_26"])
             self.assertFalse(any(key.startswith("fbnodes") for key in pack(latent)))
             result = functions["GetLatentComponentsPlus"]().get_components(latent, "image_2,image_27")
             self.assertEqual(result["ui"]["reference_names"], [["image_2", "image_27"]])

@@ -12,7 +12,7 @@
 import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 import { mountCard } from "./fbui/card.js";
-import { button, ICONS, rangeRail } from "./fbui/controls.js";
+import { button, helpBadge, ICONS, rangeRail } from "./fbui/controls.js";
 import { chainCallback, el } from "./fbui/dom.js";
 import { makeScrub } from "./fbui/scrub.js";
 import { confirm, openModal } from "./fbui/modal.js";
@@ -28,6 +28,8 @@ const DEFAULT_BLEND = 0;
 const MISSING = "This video wasn't found.";
 
 const infoCache = new Map();
+const latentFile = file => /\.latent$/i.test(file);
+const latentMode = values => values.source_mode === "H3 latents";
 
 function videoInfo(file, source) {
     const key = `${source}|${file}`;
@@ -35,13 +37,20 @@ function videoInfo(file, source) {
         const cached = infoCache.get(key);
         return cached && typeof cached.then === "function" ? cached : Promise.resolve(cached);
     }
-    const pending = api.fetchApi(`/fbnodes/video-info?${new URLSearchParams({ filename: file, source })}`)
+    const url = latentFile(file)
+        ? "/fbnodes/path-browser/latent-info?" + new URLSearchParams({ path: file })
+        : "/fbnodes/video-info?" + new URLSearchParams({ filename: file, source });
+    const pending = api.fetchApi(url)
         .then((response) => {
             if (response.status === 404) return { missing: true };
             return response.ok ? response.json() : null;
         })
         .catch(() => null)
         .then((info) => {
+            if (info?.details) {
+                const details = info.details.video ?? info.details.minimax;
+                info = { frames: details?.frame_count, fps: 24, preview: info.video_preview };
+            }
             infoCache.set(key, info);
             return info;
         });
@@ -97,7 +106,7 @@ function setupNode(node) {
         onClick: () => pickClips(node, list.entries, (added) => {
             list.entries.push(...added.map((entry) => clipOf({ ...entry, blend: 0 }, 0)));
             list.changed();
-        }),
+        }, findWidget(node, "source_mode")?.value === "H3 latents"),
     });
     const clear = button("Clear all", {
         grow: true, title: "Remove every clip from the list",
@@ -227,7 +236,7 @@ function setupNode(node) {
                     still.draggable = false;
                     still.style.pointerEvents = "none";
                 }
-                still.src = api.apiURL(`/fbnodes/video-frame?${new URLSearchParams({ filename: entry.file, source, position: String(index / count) })}`);
+                still.src = api.apiURL(`/fbnodes/video-frame?${new URLSearchParams({ filename: readyInfo()?.preview || entry.file, source, position: String(index / count) })}`);
                 if (!still.isConnected) stage.insertBefore(still, empty);
             }, 80);
         };
@@ -289,7 +298,7 @@ function setupNode(node) {
                 return;
             }
             video = el("video");
-            Object.assign(video, { controls: true, loop: true, playsInline: true, preload: "metadata", src: previewUrl(entry.file, source) });
+            Object.assign(video, { controls: true, loop: true, playsInline: true, preload: "metadata", src: previewUrl(info.preview || entry.file, source) });
             const jump = () => {
                 const { fps, start, stop } = spanOf(entry, info);
                 if (!(fps > 0) || video.paused) return;
@@ -443,6 +452,10 @@ function setupNode(node) {
         });
         trim.classList.toggle("primary", entry.trim === true || (isLead(entry) && Number(entry.fade_in) > 0));
         const info = readyOf(entry);
+        if (latentFile(entry.file) && !info?.preview) {
+            trim.disabled = true;
+            trim.title = "No matching video for the trim viewer. Use the In and Out controls.";
+        }
         const span = info ? spanOf(entry, info) : null;
         const fps = span?.fps || 0;
         const inSec = fps > 0 ? span.start / fps : 0;
@@ -486,7 +499,12 @@ function setupNode(node) {
         empty: "No clips yet. Add clips to stack some.",
         label: clipLabel,
         tooltip: clipTooltip,
-        preview: clipPreview,
+        preview: entry => {
+            if (!latentFile(entry.file)) return clipPreview(entry);
+            const video = readyOf(entry)?.preview;
+            const still = previewUrl(entry.file);
+            return video ? { url: previewUrl(video), video: true, still } : { url: still };
+        },
         extra: valueRow,
         footer: [add, clear],
         onChange: save,
@@ -495,9 +513,21 @@ function setupNode(node) {
     mountCard(node, {
         minWidth: NODE_WIDTH,
         rows: [
+            { widget: "source_mode", label: "Source", kind: "segment" },
+            { widget: "video_vae", label: "Video VAE", kind: "select", when: latentMode },
+            { widget: "audio_vae", label: "Audio VAE", kind: "select", when: latentMode },
+            { widget: "saved_overlaps", label: "Saved overlaps", when: latentMode },
+            { widget: "audio_fade", label: "Audio fade", suffix: "s", when: latentMode },
             { panel: () => ({ element: list.element }), grow: true, height: LIST_HEIGHT },
         ],
     });
+
+    helpBadge(node, [
+        "H3 latents decodes each saved shot with the selected VAEs. Add clips opens the latent browser. Existing video rows use their matching .latent files.",
+        "Saved overlaps counts shared frames once when adjacent shots match a Before or After link. Use full clips without Trim H3 Overlap+.",
+        "Audio fade crossfades within that overlap. Blend softens the picture. For unrelated shots, set Blend to create an overlap for both tracks.",
+        "A matching video enables visual trimming. In and Out also work with standalone latents.",
+    ]);
 
     const widen = () => {
         const width = node.size?.[0] ?? 0;
@@ -540,7 +570,8 @@ app.registerExtension({
     name: "FBnodes.ClipStitcher",
     beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== NODE_NAME) return;
-        hideInputsInDef(nodeData, ["source_folder", "clip_list", "clip_duration", "blend_duration"]);
+        hideInputsInDef(nodeData, ["source_folder", "clip_list", "clip_duration", "blend_duration",
+            "source_mode", "video_vae", "audio_vae", "saved_overlaps", "audio_fade"]);
         chainCallback(nodeType.prototype, "onNodeCreated", function () {
             setupNode(this);
         });

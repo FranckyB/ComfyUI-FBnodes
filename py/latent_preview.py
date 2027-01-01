@@ -4,6 +4,8 @@ Based on VideoHelperSuite implementation, with compatibility checks to avoid con
 """
 
 from PIL import Image
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import time
 import io
@@ -191,10 +193,21 @@ _LIVE_KEYS = ("enabled", "seconds", "max_res", "fps", "audio_vae", "ltx_audio_va
 # filename -> weakref of the VAE the workflow loader already built.
 _workflow_vaes = {}
 _active_previewer = None
+_sampler_preview = ContextVar("fbnodes_sampler_preview", default=True)
 _last_clip = None
 _review_full_clip = None
 _clip_prompt = None
 _audio_cache = None
+
+
+@contextmanager
+def sampler_preview(enabled):
+    """Gate preview decoding for this render without changing the workflow's preview method."""
+    token = _sampler_preview.set(enabled)
+    try:
+        yield
+    finally:
+        _sampler_preview.reset(token)
 
 
 def update_live_settings(data):
@@ -325,6 +338,32 @@ def remember_workflow_vae(name, vae):
         vae.fb_source_name = name
     except Exception:
         pass
+
+
+def _workflow_audio_vae(prompt, family):
+    """Suggest a filename only if the queued workflow has one clear audio loader."""
+    if family not in ("minimax", "ltx") or not isinstance(prompt, dict):
+        return ""
+    names = set()
+    for node in prompt.values():
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+            continue
+        kind = node.get("class_type")
+        inputs = node["inputs"]
+        if family == "ltx" and kind == "LTXVAudioVAELoader":
+            name = inputs.get("ckpt_name")
+        elif kind == "VAELoader":
+            name = inputs.get("vae_name")
+            if not isinstance(name, str):
+                continue
+            filename = os.path.basename(name).lower()
+            if "audio" not in filename or family not in filename:
+                continue
+        else:
+            continue
+        if isinstance(name, str) and name:
+            names.add(name)
+    return next(iter(names)) if len(names) == 1 else ""
 
 
 def find_workflow_vae(name):
@@ -748,7 +787,7 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         """Pull the menu's latest values. Returns False when animated preview is off."""
         if getattr(self, "_client_revision", None) != _preview_client_revision:
             self._client_revision = _preview_client_revision
-            self._audio_family_sent = False
+            self._audio_status_sent = None
             self._jpeg_loop = False
             self._video_started = False
             self._video_idle = False
@@ -781,14 +820,21 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         return True
 
     def _announce_audio_family(self):
-        # The toolbar checks its own live VAE selection, even when audio
-        # decoding is skipped. Only report samplers with an audio stream.
-        if getattr(self, "_audio_family_sent", False):
+        # The sampling client needs to know when a previously missing VAE
+        # becomes available. A decode error is separate from a lookup failure.
+        family = _FORMAT_TO_INJECTION.get(getattr(self, "model_name", None))
+        if family not in ("minimax", "ltx") or not getattr(getattr(self, "server", None), "client_id", None):
             return
-        family = _FORMAT_TO_INJECTION.get(self.model_name)
-        if family in ("minimax", "ltx") and self.server and self.server.client_id:
-            self.server.send_sync("fbnodes_preview_audio_family", {"family": family}, self.server.client_id)
-            self._audio_family_sent = True
+        active = self._audio_vae_name if self._play_audio and not self._muted and not self._paused else ""
+        status = {"family": family, "active_vae": active}
+        if active and getattr(self, "_audio_waiting", False):
+            status["unavailable"] = True
+        expected = getattr(self, "_workflow_audio_vae", "")
+        if expected:
+            status["workflow_vae"] = expected
+        if status != getattr(self, "_audio_status_sent", None):
+            self.server.send_sync("fbnodes_preview_audio_family", status, self.server.client_id)
+            self._audio_status_sent = status
 
     def decode_latent_to_preview_image(self, preview_format, x0):
         """
@@ -1049,9 +1095,12 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         if vae is None:
             if not self._audio_waiting:
                 self._audio_waiting = True
+                self._announce_audio_family()
                 print(f"[FBnodes] Audio VAE '{name}' is not loaded yet. Audio preview will retry on later sampling steps; load this VAE in the workflow.")
             return None
-        self._audio_waiting = False
+        if getattr(self, "_audio_waiting", False):
+            self._audio_waiting = False
+            self._announce_audio_family()
         try:
             scale = 1.0
             patcher = self._model_patcher
@@ -1922,10 +1971,17 @@ def install_latent_preview_hook():
         def get_latent_video_previewer(device, latent_format, *args, **kwargs):
             """Wrapped previewer that checks settings and returns animated previewer if enabled."""
             global _active_previewer
+            if not _sampler_preview.get():
+                # Keep Comfy's progress and x0 callback, but skip both native and FB previews.
+                _active_previewer = None
+                return None
             previewer = get_latent_video_previewer.__wrapped__(device, latent_format, *args, **kwargs)
 
+            prompt = None
             try:
-                extra_info = next(serv.prompt_queue.currently_running.values().__iter__())[3]['extra_pnginfo']['workflow']['extra']
+                item = next(iter(serv.prompt_queue.currently_running.values()))
+                prompt = item[2]
+                extra_info = item[3]['extra_pnginfo']['workflow']['extra']
                 prev_setting = extra_info.get('PM_latentpreview', False)
             except:
                 # For safety since there's lots of keys, any of which can fail
@@ -1969,6 +2025,7 @@ def install_latent_preview_hook():
                 preview_images=extra_info.get('FB_preview_images', True),
                 preview_audio=extra_info.get('FB_preview_audio', True),
             )
+            wrapped._workflow_audio_vae = _workflow_audio_vae(prompt, family_key)
             _active_previewer = wrapped
             return wrapped
 

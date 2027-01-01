@@ -1,15 +1,15 @@
 // What the review screens share (Save Image+, Video Review): the screen
 // itself, the floating panel at its right and the countdown pill that pauses.
-// One review is on screen at a time; reviews announced meanwhile wait.
+// Each workflow keeps its own pending reviews while another tab is active.
 import { app } from "../../../scripts/app.js";
 import { ICONS } from "../fbui/controls.js";
 import { el } from "../fbui/dom.js";
-import { ensureKitCss, FONT, RADIUS_CARD, T, Z_MODAL } from "../fbui/theme.js";
+import { ensureKitCss, FONT, RADIUS_CARD, T, themePackElement, Z_MODAL } from "../fbui/theme.js";
 
 export const MARGIN = 20;
 export const PANEL_WIDTH = 220;
 const DING_URL = new URL("../audio/ding.mp3", import.meta.url).href;
-const CSS_ID = "fbnodes-review-shell-css-v2";
+const CSS_ID = "fbnodes-review-shell-css-v3";
 
 export function ensureReviewCss() {
     ensureKitCss();
@@ -17,7 +17,7 @@ export function ensureReviewCss() {
     const style = document.createElement("style");
     style.id = CSS_ID;
     style.textContent = `
-.fbnodes-review{position:fixed;inset:0;z-index:${Z_MODAL};background:rgba(5,6,8,.95);font:12px ${FONT};color:${T.inkSoft};user-select:none}
+.fbnodes-review{position:fixed;overflow:hidden;z-index:${Z_MODAL};background:${T.overlay};font:12px ${FONT};color:${T.inkSoft};user-select:none}
 .fbnodes-review-panel{position:absolute;right:${MARGIN}px;top:${MARGIN}px;width:${PANEL_WIDTH}px;box-sizing:border-box;display:flex;flex-direction:column;gap:8px;padding:12px;border:1px solid ${T.plateEdge};border-radius:${RADIUS_CARD}px;background:${T.panel};box-shadow:0 12px 40px rgba(0,0,0,.6)}
 .fbnodes-review-panel .title{color:${T.ink};font:600 13px ${FONT};overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
 .fbnodes-review-panel .count{color:${T.label};font-variant-numeric:tabular-nums}
@@ -46,8 +46,21 @@ export const formatTime = (seconds) => {
     return total >= 60 ? `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}` : `${total}s`;
 };
 
-export function nodeTitle(nodeId, fallback) {
-    const node = app.graph?.getNodeById?.(nodeId) ?? app.graph?.getNodeById?.(Number(nodeId));
+function workflowId(workflow) {
+    return workflow?.graph?.id ?? workflow?.activeState?.id ?? workflow?.initialState?.id;
+}
+
+function activeId() {
+    return workflowId(app.extensionManager?.workflow?.activeWorkflow) ?? app.rootGraph?.id ?? app.graph?.id;
+}
+
+export function nodeTitle(detail, fallback) {
+    const owner = app.extensionManager?.workflow?.openWorkflows?.find(w => workflowId(w) === detail.graph_id);
+    let graph = owner?.graph ?? app.rootGraph ?? app.graph;
+    const ids = String(detail.node_id).split(":");
+    const lookup = id => graph?.getNodeById?.(id) ?? graph?.getNodeById?.(Number(id));
+    for (const id of ids.slice(0, -1)) graph = lookup(id)?.subgraph;
+    const node = lookup(ids.at(-1));
     return node?.title || fallback;
 }
 
@@ -56,7 +69,7 @@ export const ding = () => new Audio(DING_URL).play().catch(() => {});
 // The countdown: a pill that pauses and resumes it, and a bar that empties.
 // countdown({ timeout, running(time), onPause(), onResume(seconds) })
 //   -> { pill, bar, pause(), stop() }. A timeout of 0 never runs out.
-export function countdown({ timeout, running, onPause, onResume }) {
+export function countdown({ timeout, running, onPause, onResume, remind = false }) {
     const pill = el("button", "fbnodes-review-timer");
     pill.type = "button";
     const bar = el("div", "fbnodes-review-bar");
@@ -64,6 +77,9 @@ export function countdown({ timeout, running, onPause, onResume }) {
     bar.append(fill);
     let remaining = timeout;
     let paused = timeout === 0;
+    let deadline = performance.now() + timeout * 1000;
+    let nextReminder = remind ? performance.now() + 30000 : Infinity;
+    const acknowledge = () => { nextReminder = Infinity; };
 
     function show() {
         if (timeout === 0) {
@@ -84,6 +100,8 @@ export function countdown({ timeout, running, onPause, onResume }) {
 
     function pause() {
         if (paused) return;
+        acknowledge();
+        remaining = secondsLeft();
         paused = true;
         onPause();
         show();
@@ -92,158 +110,115 @@ export function countdown({ timeout, running, onPause, onResume }) {
     pill.addEventListener("click", () => {
         if (!paused) return pause();
         paused = false;
+        deadline = performance.now() + remaining * 1000;
         onResume(remaining);
         show();
     });
+    // Background browser tabs can throttle timers. Keep pace with the server.
+    const secondsLeft = () => Math.max(0, Math.ceil((deadline - performance.now()) / 1000));
     const ticker = setInterval(() => {
         if (paused) return;
-        remaining -= 1;
+        remaining = secondsLeft();
+        if (remaining > 0 && performance.now() >= nextReminder) {
+            nextReminder = performance.now() + 30000;
+            ding();
+        }
         show();
     }, 1000);
     show();
-    return { pill, bar, pause, stop: () => clearInterval(ticker) };
+    return { pill, bar, pause, acknowledge, stop: () => clearInterval(ticker) };
 }
 
-// One review on screen at a time: show(detail) opens one, or queues it
-// while another is open. The opened review calls done() when it closes.
-export function reviewQueue(open) {
-    let current = null; // the request id on screen
-    let close = null;
-    const waiting = [];
-    function show(detail) {
-        if (current) {
-            waiting.push(detail);
-            return;
-        }
-        current = String(detail.request_id);
-        close = open(detail, () => {
-            current = close = null;
-            const next = waiting.shift();
-            if (next) show(next);
+// Keep the workflow tabs clickable. Only the owning graph can see the
+// review, play its clip or consume shortcuts. Its server timer keeps running.
+export function mountReview(root, detail, { onKey, layout, visibility, acknowledge }) {
+    themePackElement(root);
+    root.hidden = true;
+    document.body.append(root);
+    const active = () => activeId() === detail.graph_id;
+    const handleKey = event => {
+        if (root.hidden || !active() || event.ctrlKey || event.metaKey || event.altKey) return;
+        acknowledge?.();
+        onKey(event);
+    };
+    const position = () => {
+        if (root.hidden) return;
+        const canvas = app.canvas?.canvas?.getBoundingClientRect();
+        const tabs = document.querySelector(".workflow-tabs-container")?.getBoundingClientRect();
+        const top = Math.max(canvas?.top ?? 0, tabs?.bottom ?? 0);
+        Object.assign(root.style, {
+            left: (canvas?.left ?? 0) + "px", top: top + "px",
+            width: (canvas?.width ?? window.innerWidth) + "px",
+            height: Math.max(0, (canvas?.bottom ?? window.innerHeight) - top) + "px",
         });
+        layout();
+    };
+    const observer = new ResizeObserver(position);
+    if (app.canvas?.canvas) observer.observe(app.canvas.canvas);
+    const tabs = document.querySelector(".workflow-tabs-container");
+    if (tabs) observer.observe(tabs);
+    let frame;
+    function sync() {
+        const visible = active();
+        if (root.hidden === visible) {
+            root.hidden = !visible;
+            if (visible) position();
+            visibility?.(visible);
+        }
+        frame = requestAnimationFrame(sync);
     }
-    // The run ended a review itself (timed out, or the queue was cancelled).
+    document.addEventListener("keydown", handleKey, true);
+    if (acknowledge) root.addEventListener("pointerdown", acknowledge, true);
+    window.addEventListener("resize", position);
+    sync();
+    return () => {
+        cancelAnimationFrame(frame);
+        observer.disconnect();
+        document.removeEventListener("keydown", handleKey, true);
+        window.removeEventListener("resize", position);
+        root.remove();
+    };
+}
+
+export function reviewQueue(open) {
+    const queues = new Map();
+    function show(detail) {
+        // Review events are broadcast to all clients. A different browser's
+        // graph must not open a dialog or start its reminder here.
+        const workflows = app.extensionManager?.workflow?.openWorkflows;
+        const id = detail.graph_id;
+        if (!id || (id !== activeId() && !workflows?.some(w => workflowId(w) === id))) return;
+        const queue = queues.get(id) ?? [];
+        if (queue.some(item => item.request_id === detail.request_id)) return;
+        queues.set(id, queue);
+        const item = { request_id: detail.request_id };
+        item.start = () => {
+            item.close = open(detail, () => {
+                if (queue[0] !== item) return;
+                queue.shift();
+                if (queue.length) queue[0].start();
+                else queues.delete(id);
+            });
+        };
+        queue.push(item);
+        if (queue.length === 1) item.start();
+    }
     function end(requestId) {
-        const index = waiting.findIndex((detail) => String(detail.request_id) === String(requestId));
-        if (index >= 0) waiting.splice(index, 1);
-        if (current !== String(requestId)) return false;
-        close();
-        return true;
+        for (const [id, queue] of queues) {
+            const index = queue.findIndex(item => item.request_id === requestId);
+            if (index === -1) continue;
+            if (index > 0) queue.splice(index, 1);
+            else queue[0].close();
+            return index === 0 && id === activeId();
+        }
+        return false;
     }
     return { show, end };
 }
 
-// ---------------------------------------------------------------- requeue
-
-// Requeue queues the workflow the review came from, so its tab is brought
-// to the front first. Save Image+ and Video Review share this.
-const WORKFLOW_ID_TO_TAB = new Map();
-let tabsWatched = false;
-
-function getActiveWorkflowId() {
-    try {
-        if (typeof app?.graph?.serialize === "function") {
-            const serialized = app.graph.serialize();
-            const workflowId = String(serialized?.id || "").trim();
-            if (workflowId) return workflowId;
-        }
-    } catch {
-        // Ignore and fall through to empty id.
-    }
-    return "";
-}
-
-function getActiveTabElement() {
-    return document.getElementsByClassName("p-togglebutton-checked")[0] || null;
-}
-
-export function rememberActiveWorkflowTab() {
-    const workflowId = getActiveWorkflowId();
-    if (!workflowId) return;
-    const tab = getActiveTabElement();
-    if (tab) WORKFLOW_ID_TO_TAB.set(workflowId, tab);
-}
-
-function getTabClickTarget(tab) {
-    if (!tab) return null;
-    const roleButton = tab.querySelector("[role='button']");
-    if (roleButton && typeof roleButton.click === "function") return roleButton;
-    const button = tab.querySelector("button");
-    if (button && typeof button.click === "function") return button;
-    if (typeof tab.click === "function") return tab;
-    return null;
-}
-
-function waitFrames(count = 1) {
-    return new Promise((resolve) => {
-        const step = (remaining) => {
-            if (remaining <= 0) {
-                resolve();
-                return;
-            }
-            requestAnimationFrame(() => step(remaining - 1));
-        };
-        step(count);
-    });
-}
-
-function dispatchSafeClick(target) {
-    if (!target) return false;
-    try {
-        target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0 }));
-        target.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0 }));
-        target.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true, button: 0 }));
-        target.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 }));
-        return true;
-    } catch {
-        try {
-            target.click();
-            return true;
-        } catch {
-            return false;
-        }
-    }
-}
-
-async function tryActivateWorkflowTab(workflowId) {
-    const targetWorkflowId = String(workflowId || "").trim();
-    if (!targetWorkflowId) return true;
-    if (getActiveWorkflowId() === targetWorkflowId) return true;
-
-    const tab = WORKFLOW_ID_TO_TAB.get(targetWorkflowId);
-    if (!tab || !tab.isConnected) return false;
-    const clickTarget = getTabClickTarget(tab);
-    if (!clickTarget) return false;
-    if (!dispatchSafeClick(clickTarget)) {
-        console.warn("[Review] Failed to activate source workflow tab: click dispatch failed");
-        return false;
-    }
-    await waitFrames(4);
-    // Some tab systems attach handlers to parent wrappers instead of the inner button.
-    if (getActiveWorkflowId() !== targetWorkflowId) {
-        dispatchSafeClick(tab);
-        await waitFrames(4);
-    }
-    return getActiveWorkflowId() === targetWorkflowId;
-}
-
-// Remember the open workflow's tab, once, as tabs change.
-export function installWorkflowTabMemory() {
-    rememberActiveWorkflowTab();
-    if (tabsWatched) return;
-    tabsWatched = true;
-    document.addEventListener("click", () => {
-        waitFrames(1).then(() => rememberActiveWorkflowTab());
-    }, true);
-}
-
-// Queue the workflow this review came from. False when its tab could not be opened.
+// Requeue is only available from the originating tab.
 export async function tryRequeuePrompt(originWorkflowId) {
-    const switched = await tryActivateWorkflowTab(originWorkflowId);
-    if (!switched) {
-        console.warn("[Review] Requeue aborted: could not activate source workflow tab.", { originWorkflowId });
-        return false;
-    }
+    if (originWorkflowId !== activeId()) return false;
     if (typeof app?.queuePrompt === "function") {
         try {
             await app.queuePrompt(0);

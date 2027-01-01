@@ -21,7 +21,7 @@ import { button, ICONS, rangeRail } from "./fbui/controls.js";
 import { chainCallback, el } from "./fbui/dom.js";
 import { commitWidgetValue, findWidget, hideInputsInDef, hideWidget, suppressCorePreview } from "./fbui/widgets.js";
 import { CAPTION_HEIGHT } from "./fbui/theme.js";
-import { BLANK, loadPlus, NONE, sourceLabel } from "./common/load_plus.js";
+import { BLANK, loadPlus, NONE, openInSystemPlayer, sourceLabel, videoOpenButton } from "./common/load_plus.js";
 
 const NODE_NAME = "LoadVideoPlus";
 const PLACEHOLDER_IMAGE_PATH = new URL("./placeholder.png", import.meta.url).href;
@@ -147,21 +147,7 @@ async function showFile(node, filename) {
 }
 
 async function openInPlayer(node) {
-    const path = await files.absolutePath(node);
-    if (!path) return;
-    try {
-        const response = await api.fetchApi("/fbnodes/open-in-player", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ path }),
-        });
-        if (!response.ok) {
-            const body = await response.json().catch(() => ({}));
-            throw new Error(body.error || `Request failed (${response.status})`);
-        }
-    } catch (error) {
-        toast(`Could not open the system player: ${error.message}`, { severity: "warn" });
-    }
+    return openInSystemPlayer(await files.absolutePath(node));
 }
 
 // The player: a <video> (or a still <img>) fitted into the media frame, with
@@ -174,8 +160,7 @@ function stagePanel(node) {
     const tools = el("div", "fbui-stage-tools");
     // A large preview in the browser; the system player for a video the
     // browser cannot play (shown as its first frame).
-    const large = button("", { icon: ICONS.open, small: true, onClick: () => (fb.unplayable ? openInPlayer(node) : files.openPreview(node)) });
-    large.classList.add("open-preview");
+    const large = videoOpenButton(() => fb.unplayable ? openInPlayer(node) : files.openPreview(node));
     tools.append(large);
     const notice = el("div", "fbui-stage-empty");
     notice.style.cssText = "inset:auto 0 0 0;padding:8px;background:rgba(10,12,15,.78);pointer-events:auto;gap:6px";

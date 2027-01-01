@@ -20,6 +20,8 @@ function setup() {
         findWidget(node, name) { return node.widgets.find((widget) => widget.name === name); },
         installExecStart() {},
     });
+    const helper = fs.readFileSync(new URL("../js/common/exec_start.js", import.meta.url), "utf8");
+    vm.runInContext(helper.slice(helper.indexOf("function* allNodes"), helper.indexOf("export function installExecStart")), context);
     const source = fs.readFileSync(new URL("../js/save_video_plus.js", import.meta.url), "utf8")
         .replace(/^import .*;\r?\n/gm, "");
     vm.runInContext(source, context);
@@ -198,7 +200,8 @@ test("SaveVideoPlus keeps the preview when loading old and new widget values", (
         target.onConfigure();
         assert.equal(recipeRow, undefined);
         assert.equal(rows.some(row => row.label === "Player"), false);
-        assert.deepEqual([...rows.find(row => row.label === "Output").widgets], ["save", "custom_encoding", "auto_play"]);
+        assert.deepEqual([...rows.find(row => row.label === "Output").widgets], ["save", "save_latent"]);
+        assert.deepEqual([...rows.find(row => row.label === "Video").widgets], ["custom_encoding", "auto_play"]);
         const compat = target.widgets.find(widget => widget.name === "browser_compat");
         assert.ok(hidden.has(compat));
         assert.equal(compat.serializeValue(), false);
@@ -264,17 +267,91 @@ test("Get Video Components+ tracks the recipe independently of latent decoding",
     assert.equal(node.outputs.length, 11);
 });
 
-test("Save Video+ leaves data controls to Save Latent+ and retains existing wires", () => {
+test("Save Video+ exposes one reference input with Data and retains existing wires", () => {
     const { context } = setup();
     const target = {
         widgets: [{ name: "save_latent", value: true }],
         inputs: [{name: "video"}, {name: "latent"}, {name: "manager_data"}, {name: "image_1", link: 4}],
+        addInput(name, type) { this.inputs.push({ name, type }); },
         removeInput(i) { this.inputs.splice(i, 1); },
     };
+    context.syncReferenceInputs(target);
+    assert.deepEqual(target.inputs.map(slot => slot.name), ["video", "latent", "manager_data", "image_1", "references"]);
+    assert.equal(target.inputs.at(-1).type, "H3_REFMOD_REFERENCES");
+    target.widgets[0].value = false;
     context.syncReferenceInputs(target);
     assert.deepEqual(target.inputs.map(slot => slot.name), ["video", "image_1"]);
     assert.equal(target.inputs[1].link, 4);
     target.inputs[1].link = null;
     context.syncReferenceInputs(target);
     assert.deepEqual(target.inputs.map(slot => slot.name), ["video"]);
+    target.widgets[0].value = true;
+    context.syncReferenceInputs(target);
+    context.syncReferenceInputs(target);
+    assert.deepEqual(target.inputs.map(slot => slot.name), ["video", "latent", "manager_data", "references"]);
+});
+
+test("only paired saves advance Load Latent+ in the same workflow, including subgraphs", () => {
+    const { context, app } = setup();
+    const save = node(4);
+    const accepted = [];
+    const loader = { type: "LoadLatentFile", _fb: { acceptSaved: path => accepted.push(path) } };
+    const nested = { nodes: [save] };
+    save.graph = nested;
+    nested.rootGraph = { nodes: [{ subgraph: nested }, loader] };
+    app.graph = { nodes: [loader] };
+    context.setResult(save, output("unpaired"));
+    assert.deepEqual(accepted, []);
+    context.setResult(save, { ...output("one.mp4"), saved_latent_path: ["/shots/one.latent"] });
+    context.setResult(save, output("preview"));
+    assert.deepEqual(accepted, ["/shots/one.latent"]);
+    assert.equal(context.readResult(save).lastLatent, "/shots/one.latent");
+    nested.rootGraph.nodes.pop();
+    context.setResult(save, { ...output("two.mp4"), saved_latent_path: ["/shots/two.latent"] });
+    assert.deepEqual(accepted, ["/shots/one.latent"]);
+    assert.equal(context.readResult(save).lastLatent, "/shots/two.latent");
+});
+
+function loaderContext() {
+    const { context } = setup();
+    Object.assign(context, { URLSearchParams, loadPlus: () => ({}), NONE: "(none)" });
+    const source = fs.readFileSync(new URL("../js/load_latent.js", import.meta.url), "utf8")
+        .replace(/^import .*;\r?\n/gm, "");
+    vm.runInContext(source, context);
+    return context;
+}
+
+test("Use last saved verifies older video paths and picks the latest readable latent", async () => {
+    const context = loaderContext();
+    const checked = [];
+    context.api.fetchApi = async url => {
+        const path = new URL(url, "http://test").searchParams.get("path");
+        checked.push(path);
+        return { ok: path !== "missing.latent", json: async () => ({ modified: path === "take.02.latent" ? 7 : 2 }) };
+    };
+    const save = result => ({ type: "SaveVideoPlus", _fb: { result } });
+    const rootGraph = { nodes: [
+        save({ path: "take.02.mp4" }), save({ path: "missing.mov" }),
+        save({ path: "temp.mp4", preview: { type: "temp" } }),
+        save({ path: "unpaired.mp4", lastLatent: null }),
+        { subgraph: { nodes: [save({ path: "preview.mp4", lastLatent: "other.latent" })] } },
+    ] };
+    assert.equal(await context.latestSaved({ rootGraph }), "take.02.latent");
+    assert.deepEqual(checked, ["take.02.latent", "missing.latent", "other.latent"]);
+    assert.equal(await context.latestSaved({ nodes: [] }), undefined);
+});
+
+test("old Save Video+ feedback links are retired while other STRING links remain", () => {
+    const context = loaderContext();
+    const loader = {
+        inputs: [{ name: "filename", link: 12 }],
+        getInputNode() { return { type: this.type }; },
+        removeInput(index) { this.inputs.splice(index, 1); },
+    };
+    loader.type = "OtherSource";
+    context.migrateFilename(loader);
+    assert.equal(loader.inputs.length, 1);
+    loader.type = "SaveVideoPlus";
+    context.migrateFilename(loader);
+    assert.equal(loader.inputs.length, 0);
 });

@@ -1,6 +1,6 @@
 /**
  * Save Image+ review: when the node's `review` is on, the run pauses and the
- * images waiting in temp fill the screen. Click the ones to keep, then Send:
+ * images waiting in temp fill the workflow. Click the ones to keep, then Send:
  * the picked ones move to the output folder (none picked sends none). A single
  * image starts picked. Cancel (or Esc) stops the run; Requeue stops it and
  * queues the workflow again. When the node's timer runs out, every image is saved.
@@ -17,7 +17,7 @@ import { button, ICONS } from "./fbui/controls.js";
 import { el } from "./fbui/dom.js";
 import { FONT, RADIUS, T } from "./fbui/theme.js";
 import { bestGrid } from "./common/grid_math.js";
-import { countdown, ding, ensureReviewCss, installWorkflowTabMemory, MARGIN, nodeTitle, PANEL_WIDTH, rememberActiveWorkflowTab, reviewQueue, tryRequeuePrompt } from "./common/review.js";
+import { countdown, ding, ensureReviewCss, mountReview, MARGIN, nodeTitle, PANEL_WIDTH, reviewQueue, tryRequeuePrompt } from "./common/review.js";
 
 const CSS_ID = "fbnodes-review-css-v4";
 const GAP = 10;
@@ -84,11 +84,11 @@ function showReview(detail, done) {
 
     // ---- the floating panel
     const panel = el("div", "fbnodes-review-panel");
-    const title = el("div", "title", nodeTitle(detail.node_id, "Save Image+"));
+    const title = el("div", "title", nodeTitle(detail, "Save Image+"));
     const count = el("div", "count");
     // Picking pauses the timer: a review in progress is never cut short.
     const timer = countdown({
-        timeout,
+        timeout, remind: true,
         running: (time) => `Saving all in ${time}`,
         onPause: () => answer(requestId, { action: "pause" }),
         onResume: (seconds) => answer(requestId, { action: "resume", seconds }),
@@ -130,10 +130,10 @@ function showReview(detail, done) {
     next.style.right = `${MARGIN * 2 + PANEL_WIDTH + 8}px`;
     const where = el("div", "fbnodes-review-where");
     root.append(area, prev, next, where, panel);
-    document.body.append(root);
 
     // All of them as large as the screen allows, or one at the full size.
     function layout() {
+        if (root.hidden) return;
         const first = pics.find((entry) => entry.img.naturalWidth)?.img;
         if (!first) return;
         const boxW = area.clientWidth;
@@ -185,10 +185,10 @@ function showReview(detail, done) {
     }
 
     function close() {
+        if (!root.isConnected) return;
+        finished = true;
         timer.stop();
-        document.removeEventListener("keydown", onKey, true);
-        window.removeEventListener("resize", layout);
-        root.remove();
+        unmount();
         done();
     }
 
@@ -204,7 +204,7 @@ function showReview(detail, done) {
         if (finished) return;
         timer.pause();
         if (!(await tryRequeuePrompt(String(detail.graph_id || "").trim()))) {
-            toast("Could not switch to the workflow this review came from: open its tab, then press Requeue again.", { severity: "warn" });
+            toast("Could not requeue this workflow. Try again in its tab.", { severity: "warn" });
             return;
         }
         finish({ action: "requeue" });
@@ -212,7 +212,6 @@ function showReview(detail, done) {
 
     // ---- keys
     function onKey(event) {
-        if (event.ctrlKey || event.metaKey || event.altKey) return;
         const key = event.key;
         let handled = true;
         if (key === " ") {
@@ -230,8 +229,7 @@ function showReview(detail, done) {
         event.stopPropagation();
         if (handled) event.preventDefault();
     }
-    document.addEventListener("keydown", onKey, true);
-    window.addEventListener("resize", layout);
+    const unmount = mountReview(root, detail, { onKey, layout, acknowledge: timer.acknowledge });
 
     refresh();
     ding();
@@ -242,13 +240,8 @@ const reviews = reviewQueue(showReview);
 
 app.registerExtension({
     name: "FBnodes.SaveImageReview",
-    afterConfigureGraph() {
-        rememberActiveWorkflowTab();
-    },
     setup() {
-        installWorkflowTabMemory();
         api.addEventListener("fbnodes.save_image.review", (event) => {
-            rememberActiveWorkflowTab();
             const detail = event.detail ?? {};
             if (detail.request_id) reviews.show(detail);
         });

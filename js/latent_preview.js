@@ -20,6 +20,17 @@ let animateIntervals = {};
 // while its own player is up. User pauses persist until explicitly resumed. Sound starts on
 // when the page loads, then stays where it was left, on the preview in front of you.
 let playbackPaused = false;
+let reviewRequest = null;
+// The active graph can change while a clip is playing. Keep the actual media
+// elements for this run so a handoff can also silence a detached widget.
+const previewPlayers = new Set();
+
+function silencePreviewPlayers() {
+    for (const player of previewPlayers) {
+        player.muted = true;
+        player.pause();
+    }
+}
 let userPaused = false;
 let previewMuted = false;
 // Which preview node is allowed to make sound. The outermost one until a mute button is clicked.
@@ -342,6 +353,7 @@ function playPreview(video, id) {
         video.pause();
         return;
     }
+    previewPlayers.add(video);
     // Replacing or clearing a clip aborts pending play() calls. Their
     // callbacks must never change the sound on the next step or run.
     const source = video.dataset.src;
@@ -410,7 +422,7 @@ function paintTransport() {
         box.wrap.classList.toggle("waiting", !playbackPaused && Boolean(box.waitingFor) && executionActive);
         box.wrap.classList.toggle("waiting-audio", !playbackPaused && box.waitingFor === "audio" && Boolean(box.pictureReady) && !box.wrap.classList.contains("audio-only"));
         const silenced = !audible || !wantsSound(id);
-        if (audible) applyVideoSound(box.video, silenced);
+        if (audible) applyVideoSound(box.video, playbackPaused || silenced);
         const icon = silenced ? MUTED_ICON : SOUND_ICON;
         const label = silenced ? "Unmute" : "Mute";
         box.mute.dataset.muted = silenced ? "1" : "0";
@@ -431,7 +443,8 @@ function paintTransport() {
 
 function setPlaybackPaused(paused, userInitiated = false) {
     if (userInitiated) userPaused = paused;
-    playbackPaused = paused || userPaused;
+    playbackPaused = paused || userPaused || reviewRequest !== null;
+    if (playbackPaused) silencePreviewPlayers();
     if (userInitiated) {
         const channels = previewChannels();
         const kind = playbackPaused ? null : channels.video ? "video" : channels.audio && !previewMuted ? "audio" : null;
@@ -547,11 +560,11 @@ function ensurePreviewBox(node) {
     mute.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (!executionActive || wrap.inert) return;
+        if (!executionActive || wrap.inert || reviewRequest !== null) return;
         audibleId = widget._fb.previewId || String(node.id);
         setPreviewMuted(!previewMuted);
         applyVideoSound(widget._fb.video, previewMuted);
-        if (!previewMuted && !playbackPaused) widget._fb.video.play()?.catch(() => {});
+        if (!previewMuted && !playbackPaused) playPreview(widget._fb.video, audibleId);
     });
     wrap.addEventListener("pointerdown", (event) => {
         if (event.target.closest(".fb-latent-mute, .fb-latent-ear")) return;
@@ -560,7 +573,7 @@ function ensurePreviewBox(node) {
     wrap.addEventListener("click", (event) => {
         if (event.target.closest(".fb-latent-mute, .fb-latent-ear")) return;
         if (wrap.classList.contains("still") || (wrap.classList.contains("audio-only") && !playbackPaused)) return;
-        if (!executionActive || wrap.inert) return;
+        if (!executionActive || wrap.inert || reviewRequest !== null) return;
         event.stopPropagation();
         setPlaybackPaused(!playbackPaused, true);
     });
@@ -713,6 +726,8 @@ function showPreviewClip(id, url, picture = true) {
     video.onloadeddata = ready;
     video.ondurationchange = armLoop;
     if (swapping) {
+        // Track even a clip waiting for metadata or a seek before first play.
+        previewPlayers.add(video);
         video.dataset.src = url;
         video.src = url;
     } else if (video.readyState >= 2) {
@@ -774,6 +789,33 @@ function showPreviewPlaceholder(id, aspectRatio = null) {
     paintTransport();
 }
 
+// Unlike a user pause, review hands audio over to a different player.
+// Invalidate pending seeks/play promises and release the old decoder even
+// when the next batch item will reuse this very same node.
+function unloadPreview(video) {
+    previewPlayers.delete(video);
+    video.dataset.src = "";
+    video.dataset.holding = "";
+    video.muted = true;
+    video.pause();
+    video.onloadedmetadata = null;
+    video.onloadeddata = null;
+    video.ondurationchange = null;
+    video.onplay = null;
+    video.removeAttribute("src");
+    video.load();
+}
+
+function handOffToReview() {
+    setPlaybackPaused(true);
+    for (const id of latentPreviewNodes) {
+        const box = previewBox(id);
+        if (box?.video.dataset.src) clearLatentPreview(id);
+    }
+    // Widgets from another workflow can no longer be found by node ID.
+    for (const player of previewPlayers) unloadPreview(player);
+}
+
 function clearLatentPreview(id, finished = false) {
     const node = getNodeById(id);
     const widget = node?.widgets?.find((w) => w.name === "pmlatentpreview");
@@ -790,15 +832,7 @@ function clearLatentPreview(id, finished = false) {
         if (box.wrap.classList.contains("audio-only")) box.wrap.style.display = "none";
         else if (box.video.style.display !== "none" && box.video.videoWidth > 0) parkFrame(widget);
     } else if (video) parkFrame(widget);
-    box.video.pause();
-    box.video.muted = true;
-    box.video.onloadedmetadata = null;
-    box.video.onloadeddata = null;
-    box.video.ondurationchange = null;
-    box.video.onplay = null;
-    box.video.removeAttribute("src");
-    box.video.load();
-    box.video.dataset.src = "";
+    unloadPreview(box.video);
     box.video.style.display = "none";
     box.audioReady = false;
     box.wrap.classList.remove("still", "sound", "audio-only");
@@ -894,6 +928,7 @@ function stopStillAnimations() {
 
 function resetLatentPreviews() {
     executionActive = true;
+    reviewRequest = null;
     executingId = null;
     playbackPaused = userPaused;
     samplingId = null;
@@ -926,6 +961,8 @@ function resetLatentPreviews() {
 }
 
 function releasePreviewFrames() {
+    silencePreviewPlayers();
+    previewPlayers.clear();
     for (const id of Object.keys(animateIntervals)) {
         clearInterval(animateIntervals[id]);
         delete animateIntervals[id];
@@ -1237,10 +1274,23 @@ app.registerExtension({
     async init() {
         postPreviewSettings(true);
         api.addEventListener('execution_start', resetLatentPreviews);
-        window.addEventListener("fbnodes-pause-latent-preview", () => setPlaybackPaused(true));
+        // Pause on the request itself, even if the review tab is in the
+        // background. Late preview packets must not start a second soundtrack.
+        api.addEventListener("fbnodes.ltx_review.request", ({ detail }) => {
+            if (!executionActive || !detail?.request_id) return;
+            reviewRequest = detail.request_id;
+            handOffToReview();
+        });
+        api.addEventListener("fbnodes.ltx_review.review_done", ({ detail }) => {
+            if (reviewRequest !== detail?.request_id) return;
+            reviewRequest = null;
+            // Wait for the next sampler instead of replaying the reviewed clip.
+            samplingId = null;
+        });
         const stopPlayback = () => {
             if (!executionActive) return;
             executionActive = false;
+            reviewRequest = null;
             executingId = samplingId = null;
             playbackPaused = true;
             releasePreviewFrames();
@@ -1276,7 +1326,7 @@ app.registerExtension({
         
         // Handler for latent preview init events (shared by PM and VHS-compatible sources)
         function handleLatentPreviewInit(detail) {
-            if (!executionActive || detail.id == null) {
+            if (!executionActive || reviewRequest !== null || detail.id == null) {
                 return;
             }
             
@@ -1311,7 +1361,7 @@ app.registerExtension({
         api.addEventListener('PM_latentpreview', ({ detail }) => handleLatentPreviewInit(detail));
 
         api.addEventListener('PM_latentpreview_clip', ({ detail }) => {
-            if (!executionActive || !detail?.id || isVHSLatentPreviewActive()) return;
+            if (!executionActive || reviewRequest !== null || !detail?.id || isVHSLatentPreviewActive()) return;
             if (!detail.url && detail.picture !== false && !detail.placeholder) return;
             // The full Video Review file is a different clip. It stays off this widget.
             if (String(detail.url || "").includes("fb_latent_review")) return;

@@ -32,7 +32,7 @@ Watch your video take shape while it renders, with sound. Instead of a single st
 Turn it on in **Settings > FBnodes > Video Sampling > Animated Latent Preview**, and set ComfyUI's **Settings > Execution > Live preview method** to **TAESD** or **Auto**. The film strip shows a yellow warning until that's set.
 
 - **Starts right away**: a new video shows its starting noise; an upscale or refine pass shows the video it's improving, with its sound
-- **Audio previews** normally need the same audio VAE selected in the menu and loaded in the workflow. **MiniMax H3 Upscaler+** reuses the locked soundtrack decoded for the final video. Keep Audio enabled and select a MiniMax audio VAE to hear it. A yellow **!** flags an empty audio VAE selection for a model with audio.
+- **Audio previews** normally need the same audio VAE selected in the menu and loaded in the workflow. **MiniMax H3 Upscaler+** reuses the locked soundtrack decoded for the final video. Keep Audio enabled and select a MiniMax audio VAE to hear it. A yellow **!** means no audio VAE is selected. A red **!** means the selected VAE is missing or differs from the workflow’s audio VAE.
 - **Click to pause**: pausing skips preview work, so your render runs a little faster. Mute keeps the picture and skips the sound
 - **True-color previews** for MiniMax, LTX, Krea2 and MOSS Image, downloaded automatically the first time you use them
 - **Light on your render**: if memory gets tight, the preview shrinks or skips an update; it never stops your render
@@ -101,7 +101,7 @@ Save video with its workflow, date-stamped filenames, and a player right on the 
 - **Encoding: custom**: H.264 (8-bit) or H.265 (10-bit), with your choice of chroma and quality (CRF)
 - **Save off**: just preview the result without filling your output folder
 - **Browser playback**: if the browser can't play the video, open it in the system player or enable **Create H.264 previews for unsupported videos** in **Settings > FBnodes > Save Video+**. This creates a temporary copy and is off by default
-- Connect `filename` to **Save Latent+** to save a matching `.latent` beside the video
+- Turn on **Data** and connect the sampled `latent` to save a matching `.latent` beside the video. Connect `manager_data` from **Prompt Manager** and `references` from **Collect H3 References** to include the recipe and media.
 - **Filename tokens**: `%date%` (26-11-22), `%time%` (14-05-09), `%yy%` `%year%` `%month%` `%day%` `%hour%` `%minute%` `%second%`, `%width%` `%height%`, `%elapsed%` (seconds the run took). The (i) beside Filename lists them
 
 ### Save Image+
@@ -111,7 +111,7 @@ Save video with its workflow, date-stamped filenames, and a player right on the 
 Save images with date-stamped filenames, an optional before/after compare, and an optional review before anything is written. Settings sit under **Options**.
 
 - **Formats**: PNG (8 or 16-bit), EXR (16 or 32-bit float, for compositing and grading) and AVIF (small files, with HDR support)
-- **Review**: the run pauses and your images fill the screen. Click the ones to keep and Send. If the timer runs out, everything is saved; picking pauses the timer
+- **Review**: the run pauses and your images appear in this workflow tab. Pick the ones to keep and click **Send**. The timer keeps running across tabs until you pick an image. A reminder sounds every 30 seconds until you interact. If it runs out, everything is saved
 - **Compare**: hover the preview to wipe between the result and the Compare image; a batch shows as a grid
 - **Workflow included**: every format keeps the workflow. Drop a saved EXR back onto ComfyUI to reopen its workflow, just like a PNG
 - **Filename tokens**: same as Save Video+
@@ -122,10 +122,10 @@ EXR, AVIF and 16-bit PNG need a recent ComfyUI (one with Save Image (Advanced)).
 
 <p align="center"><img src="docs/images/nodes/video_review.png" alt="Video Review" width="340"></p>
 
-A checkpoint for multi-pass video workflows (formerly LTX Review): check the first pass before spending time on the upscale. The run pauses and the video plays full screen with its sound; it goes on only when you say so.
+Check the first pass before spending time on the upscale. Video Review opens in the workflow that queued it. Small clips zoom to roughly 800 px on the long edge, using whole-number steps when space allows.
 
 - **Proceed, Cancel or Requeue**, with a countdown you can pause. <kbd>Space</kbd> plays / pauses, <kbd>←</kbd> <kbd>→</kbd> step a frame, <kbd>Enter</kbd> proceeds
-- **Timeout**: what happens when nobody answers (proceed or cancel); 0 waits for you
+- **Timeout** controls what happens if nobody answers. The countdown continues in other tabs. Set it to 0 to wait indefinitely
 - **Use Preview VAE** (on): plays the clip the live preview already made, so there's nothing extra to decode. Turn it off and connect `video_vae` and `audio_vae` for a full-resolution review
 - **Outputs**: the latents, unchanged, and `video`: the review clip. Plug it into **Save Video+** with Save off to keep it on the canvas. It's a quick preview-quality copy; save your final video from the latents
 
@@ -175,9 +175,9 @@ Join several video clips into one, with optional cross-dissolves. No generation,
 - **Pick clips** from input, output or anywhere on disk; it remembers the last folder
 - **Select several**: Shift-click for a range, or click and drag across files
 - **Reorder** by dragging, switch clips on or off, hover to preview
-- **Clip duration**: give every clip the same length, handy when your sources vary. Short clips are padded with black
-- **Blend duration**: seconds of cross-dissolve between clips (0 = hard cut); the audio crossfades too
-- **Output**: a 10-bit video
+- Use **Trim** for in and out points. **Blend** crossfades into the next shot or fades the last shot to black.
+- **H3 latents** decodes the original video and audio with both H3 VAEs. Add `.latent` files or use existing video rows with matching latents. Connect to **Save Video+** for the final encode.
+- **Saved overlaps** counts shared frames once for adjacent Before and After links. Use full shots of the same resolution. **Audio fade** crossfades within the overlap, even with a hard picture cut. For unrelated shots, set **Blend** to create an overlap.
 
 ### Crop Audio+
 Trim an incoming audio between two points in seconds. Kept for older workflows: use the core **Trim Audio Duration** node, or Trim on Load Audio+ / Load Video+.
@@ -202,28 +202,62 @@ Generate smooth AI transitions between video clips, all in one node, using Wan 2
 Inspired by [__Bob__](https://civitai.com/user/__Bob__)'s [Wan VACE Clip Joiner workflow](https://civitai.com/models/2024299/wan-vace-clip-joiner-smooth-ai-video-transitions-for-wan-ltx-2-hunyuan-and-any-other-video-source) on CivitAI.
 
 
+### Collect H3 References
+
+Connect the same `references` output to **Save Video+** or **Save Latent+**. Each collector accepts up to 9 images, 3 videos (frame batches), 3 matching soundtracks and 3 standalone audio clips. Pair each soundtrack with its video by number. The collector works with FBnodes alone or with H3RefModPicker installed.
+
+### Unpack H3 References
+
+Connect `references` from **Collect H3 References** or **Load Latent+** to get the individual numbered inputs back. Unused outputs return `None`.
+
 ### Save Latent+
 
 Save a latent for another pass or an automatic upscale. Type a filename or connect `filename` from **Save Video+** to use the same folder and name. Preview-only runs skip the linked save.
 
 - Connect `manager_data` from [Prompt Manager V2](https://github.com/FranckyB/ComfyUI-Prompt-Manager) to keep prompts, LoRAs and RefMods. The recipe also includes the model, sampler settings and MiniMax H3 conditioning mode when detected.
-- Add up to 9 images, 3 videos (frame batches), 3 matching soundtracks and 3 standalone audio clips. Use the first two images for first and last frames. Video frames keep their original precision and can make large files.
+- Connect **Collect H3 References** or leave `references` empty to keep media already in the latent. Use the first two images for first and last frames. Video frames keep their original precision and can make large files.
 - Supply an optional `thumbnail` for the file browser. Otherwise a linked video supplies its first frame.
 
 ### Load Latent+
 
-Choose a `.latent` file or paste its path to preview the saved prompts, LoRAs, RefMods and reference images before running. Click a thumbnail to enlarge it. The single `latent` output carries the samples, recipe, saved video settings and references. No matching video is needed. Keep any separate recipe JSON beside the latent.
+Choose a `.latent` file with the folder button or step through the folder with the arrows. Preview the saved prompts, LoRAs, RefMods and reference images before running. Click a thumbnail to enlarge it or use the open button on the matching video. The `latent` output carries the samples, recipe, saved video settings and references. The `references` output provides the saved media directly, or an empty collection if none were saved. No matching video is needed. Keep any separate recipe JSON beside the latent.
+
+For automatic **Before** updates, start with `(none)` and enable **Use last saved** on **Load Latent+**. Turn on **Save** and **Data** in **Save Video+** and connect the sampled latent. Each paired save in this workflow selects the next shot’s starting point. Queue one shot at a time. Run **Load Latent+** alone to refresh, or turn the toggle off to pick a shot manually.
+
+### MiniMax H3 Continuity+ (WIP)
+
+Build a sequence one shot at a time. Inspired by Geiru Context Suite. Put **Continuity+** between H3 conditioning and the sampler. Route its `positive` to the guider and its `latent` to the sampler. Keep your own prompt and sampling controls.
+
+- Start with all three optional inputs empty. Save the sampled AV latent with **Save Video+ → Data**. Use **Load Latent+** to pick any saved shot for each role.
+- **Keystone** adds the first frame as an H3 image reference. **Before** holds the previous shot’s ending at the start. **After** holds the next shot’s opening at the end. Use both to insert a shot. Match the draft dimensions for both neighbours.
+- The holds include audio by default and count toward the shot length. Keep full drafts for upscaling. For an editing copy, connect the full video and its latent to **Trim H3 Overlap+** on a separate branch. It removes the repeated frames and corresponding audio at 24 fps. For manual cuts, use `trim_start` and `trim_end`.
+
+Try the [draft workflow](example_workflows/H3_Continuity.json) at 416 × 256 (about 0.1 MP), then the [upscale workflow](example_workflows/H3_Upscale.json). The draft uses Prompt Manager and H3RefModPicker. Select your H3 Ref2VA model, encoders and matching sampler settings before running.
 
 ### MiniMax H3 Upscaler+
 
 Connect **Load Latent+ → MiniMax H3 Upscaler+ → Save Video+**. The node reuses the saved prompt, LoRAs and references, keeps the original audio and frame count, and scales to the target megapixels. Prompt Manager is optional. Active RefMods need H3RefModPicker.
 
 - **Automatic** reads the saved conditioning mode. For older files with only one or two images, it treats them as first and last frames.
-- **Manual** accepts a `video` directly when no `latent` is supplied. Frames are treated as 24 fps. The node encodes the video and locks its soundtrack during refinement. The output video keeps the source frame count. The latent can include extra frames to fit H3’s timing.
-- A supplied latent takes priority over video. With video alone, **Manual** checks the matching latent, JSON sidecar and video metadata for a recipe. Connect `manager_data` to override it, or replace just the `prompt` or references.
-- Connect a **seed** for repeatable results. Leave it disconnected for a random seed each run. **Presets** contains the sampler settings.
+- Both modes prefer `latent`. With only `video`, the node encodes at 24 fps and looks for a recipe in the matching latent, JSON sidecar or video metadata.
+- **Manual** lets you choose conditioning and override `manager_data`, `prompt` or references.
+- **Presets** contains the seed and sampler settings. Choose **fixed** to repeat a seed or **randomize** for a new one.
 - **Models** groups the diffusion model, CLIP, both VAEs and the optional Turbo LoRA. **Upsamplers** contains the upscaler and optional Refiner LoRA. Each section has its own file filter. Click a recommended filename in **?** to copy it.
-- Connect the output latent to **Save Latent+** to keep the new recipe.
+- Connect both `video` and `latent` to **Save Video+** with **Data** on. A draft under the output folder saves alongside the original as `name_Upscale`.
+- Use **MiniMax H3 Batch Upscaler+** for keystones and matching frames between clips.
+
+### MiniMax H3 Batch Upscaler+ (WIP)
+
+**Add clips** selects draft `.latent` files. Drag to set the cut order. Click **ⓘ** to check each prompt and its references. Use the same **Project** to resume under `output/H3 Upscales`.
+
+- **Pass 1** defaults to 0.4 MP, 4 steps and 0.75 denoise. **Pass 2** refines the approved first pass at 1 MP, 2 steps and 0.35 denoise. Adjust either row or run **Both**.
+- Include the keystone or upscale it first in this project. Children use the approved keystone for their pass. Retakes use matching neighbours and saved overlaps.
+- **Preview** uses your latent preview settings for **Run** and individual clips. Turn it off to skip preview decoding while keeping **Review** available.
+- **Review** lets you approve each MP4 and latent pair or **Requeue** just that take with a new seed. Timeout cancels the run. Set it to 0 to wait indefinitely. With Review off, takes save automatically.
+- **▶** beside **Generate** or **Retake** runs just that clip. Beside a take number it plays the video. Click the number to choose another take or mark a **Retake** for the next run.
+- Preview saved takes with **▶** and click a take to use it. Pass 2 follows the selected Pass 1 take and shows **Generate** until it has an upscale. Further upscales of that take show **v2**, **v3**, and so on. Requeued takes stay available without replacing your selection.
+- Click **Stitch** under either pass to assemble enabled clips from approved latents in list order. The adjacent **▶** plays that pass’s latest cut. Audio crossfades for 0.12 seconds within saved overlaps.
+- Choose **Stitch quality** beside **Stitch clips**. **Draft** and **Standard** save H.264 at CRF 23 and 16. **Final** saves 10-bit H.265 4:2:2 at CRF 12. If your browser can’t play it, **▶** opens the system player. New nodes start on **Standard** unless changed in **Settings → FBnodes → MiniMax H3 Batch Upscaler+**.
 
 ### Get Latent Components+
 
@@ -345,7 +379,7 @@ GPL-3.0
 - **Load Image+ / Video+ / Audio+**: Previous / next file buttons and keys; Trim for video (frame-exact) and audio; frame-exact video frames in Load Image+
 - **Save Image+**: Review before saving, Compare wipe and grid, date and time filename tokens
 - **Save Video+**: Encoding auto keeps Create Video's settings; previews already playable videos without encoding
-- **Video Review** (was LTX Review): full-screen review with a pausable timer; outputs the review clip as `video` (review_path removed)
+- **Video Review** (was LTX Review): review in the originating workflow tab with a pausable timer and a `video` output
 - **Outpainting**: Pad in Load Image+, and Outpaint H3 Prepare / H3 Anchor Latent / Stitch for MiniMax H3 Image (Stitch also with Qwen Image 2.1)
 - **Merge LoRA+**: Combines the enabled entries from LoRA List+ into one LoRA, in memory or saved as `.safetensors`
 - **If/Else Switch+** (was Switch Any Bool); **Replace with …+** on the right-click menu of core Load / Save Image and Video nodes

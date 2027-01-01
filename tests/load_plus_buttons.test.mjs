@@ -71,3 +71,44 @@ test("media browsers select existing none and blank values and remember the brow
         await new Promise((resolve) => setImmediate(resolve));
     }
 });
+
+test("Load Latent+ keeps absolute file values, supports none and locks manual steps", async () => {
+    let browser, locked = false;
+    const context = vm.createContext({
+        ICONS: {}, URLSearchParams, stripAnnotation: value => value,
+        findWidget: (node, name) => node.widgets.find(w => w.name === name),
+        getMediaRoots: async () => ({ output: "/out" }), isAbsolutePath: value => value.startsWith("/"),
+        classifySelection: () => ({ value: "a.latent", sourceFolder: "output" }),
+        createFileBrowserModal: (...args) => { browser = args; },
+        api: { fetchApi: async () => ({ ok: true, json: async () => ({
+            files: ["/out/a.latent", "/out/b.latent", "/out/b.mp4"],
+        }) }) },
+    });
+    vm.runInContext(source, context);
+    const files = context.loadPlus({
+        widget: "file_path", navKind: "latent", absolute: true, defaultFolder: "output",
+        sentinels: ["(none)"], accepts: path => path.endsWith(".latent"), locked: () => locked,
+        browserOptions: { videoPreviews: true, canDelete: false },
+    });
+    const target = { name: "file_path", value: "(none)", options: {} };
+    const node = { widgets: [target], properties: {}, _fb: { card: {
+        setWidget(name, value) { target.value = value; }, refresh() {},
+    } } };
+    files.seal(node);
+    await files.refreshOptions(node);
+    assert.deepEqual([...target.options.values], ["(none)", "/out/a.latent", "/out/b.latent"]);
+    assert.equal(Object.keys(target.options).includes("values"), false);
+    files.step(node, 1);
+    assert.equal(target.value, "/out/a.latent");
+    await files.openBrowser(node);
+    assert.equal(browser[2], "output");
+    assert.equal(browser[3].videoPreviews, true);
+    browser[1]("/out/b.latent", { dir: "/out", absPath: "/out/b.latent", roots: {} });
+    assert.equal(target.value, "/out/b.latent");
+    locked = true;
+    assert.equal(files.step(node, -1), false);
+    assert.equal(target.value, "/out/b.latent");
+    locked = false;
+    browser[3].onSelectNone({ dir: "/out" });
+    assert.equal(target.value, "(none)");
+});

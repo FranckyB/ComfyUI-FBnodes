@@ -7,7 +7,8 @@
 import { api } from "../../../scripts/api.js";
 import { createFileBrowserModal } from "../file_browser.js";
 import { basenameOf, classifySelection, getMediaRoots, isAbsolutePath, isVideoFile, previewUrl, stripAnnotation } from "../path_browser.js";
-import { ICONS } from "../fbui/controls.js";
+import { toast } from "../fbui/comfy.js";
+import { button, ICONS } from "../fbui/controls.js";
 import { chainCallback } from "../fbui/dom.js";
 import { modalOpen, openViewer } from "../fbui/modal.js";
 import { findWidget } from "../fbui/widgets.js";
@@ -33,14 +34,49 @@ export function sourceLabel(value, values) {
     return labels.get(value) ?? basenameOf(value);
 }
 
+export async function openInSystemPlayer(path) {
+    if (!path) return;
+    try {
+        const response = await api.fetchApi("/fbnodes/open-in-player", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ path }),
+        });
+        if (!response.ok) {
+            const body = await response.json().catch(() => ({}));
+            throw new Error(body.error || `Request failed (${response.status})`);
+        }
+    } catch (error) {
+        toast(`Could not open the system player: ${error.message}`, { severity: "warn" });
+    }
+}
+
+export function videoOpenButton(onClick) {
+    const large = button("", { icon: ICONS.open, small: true, title: "Open a large preview", onClick });
+    large.classList.add("open-preview");
+    return large;
+}
+
+export function mediaPreview(filename, source) {
+    const video = isVideoFile(filename);
+    return {
+        url: previewUrl(filename, source),
+        title: basenameOf(filename),
+        video,
+        // H265 / yuv444 cannot play in some browsers. Show the first frame.
+        fallback: video ? api.apiURL(`/fbnodes/video-frame?${new URLSearchParams({ filename, source, position: "0" })}`) : null,
+    };
+}
+
 // loadPlus({ widget, navKind, allowedTypes, accepts, sentinels, uploadType })
 //   widget       the file widget's name ("image", "video", "audio")
 //   navKind      what the file browser and the file list show
 //   accepts      (value) => bool, keeps only the node's own files from a listing
 //   sentinels    the values that are not files, first in the list
-export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = () => true, sentinels = [NONE, BLANK] }) {
+export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = () => true, sentinels = [NONE, BLANK],
+    absolute = false, defaultFolder = "input", browserOptions = {}, locked = () => false }) {
     const isFile = (value) => Boolean(value) && !sentinels.includes(value);
-    const sourceFolder = (node) => findWidget(node, "source_folder")?.value || "input";
+    const sourceFolder = (node) => findWidget(node, "source_folder")?.value || defaultFolder;
     const current = (node) => stripAnnotation(findWidget(node, widget)?.value);
 
     // The dropdown reads this list. It is not enumerable, so a workflow draft
@@ -69,9 +105,13 @@ export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = ()
         const target = findWidget(node, widget);
         const values = target?.options?.values;
         if (target && Array.isArray(values)) publishValues(target, values);
+        else if (target && absolute) publishValues(target, [...sentinels]);
     }
 
+    const requests = new WeakMap();
     async function refreshForBrowsePath(node, path, preferred = null) {
+        const request = {};
+        requests.set(node, request);
         try {
             const roots = await getMediaRoots();
             const params = new URLSearchParams({ path, kind: navKind });
@@ -81,10 +121,10 @@ export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = ()
             const files = [];
             for (const item of Array.isArray(data?.files) ? data.files : []) {
                 const absPath = typeof item === "string" ? item : item?.path;
-                const value = absPath && (classifySelection(absPath, roots)?.value || absPath);
+                const value = absolute ? absPath : absPath && (classifySelection(absPath, roots)?.value || absPath);
                 if (value && !files.includes(value)) files.push(value);
             }
-            setOptions(node, files, preferred);
+            if (requests.get(node) === request) setOptions(node, files, preferred);
         } catch (error) {
             console.warn("[FBnodes] Could not list the browsed folder:", error);
         }
@@ -119,6 +159,7 @@ export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = ()
     }
 
     async function openBrowser(node) {
+        if (locked(node)) return;
         const roots = await getMediaRoots();
         const source = sourceFolder(node);
         const value = current(node);
@@ -142,10 +183,11 @@ export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = ()
             node.properties._browsePath = meta.dir;
             node.properties._browseSelectedAbsPath = meta.absPath;
             setSourceFolder(node, picked.sourceFolder);
-            setFile(node, picked.value);
-            refreshForBrowsePath(node, meta.dir, picked.value);
+            const path = absolute ? meta.absPath : picked.value;
+            setFile(node, path);
+            refreshForBrowsePath(node, meta.dir, path);
         }, source, {
-            initialPath, selectedAbsPath, navKind, allowedTypes, showUpTile: true,
+            initialPath, selectedAbsPath, navKind, allowedTypes, showUpTile: true, ...browserOptions,
             selectedSpecial: value === BLANK ? "blank" : !isFile(value) ? "none" : "",
             onSelectNone: sentinels.includes(NONE) ? (meta) => selectSpecial(NONE, meta) : undefined,
             onSelectBlank: sentinels.includes(BLANK) ? (meta) => selectSpecial(BLANK, meta) : undefined,
@@ -153,9 +195,10 @@ export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = ()
     }
 
     function step(node, direction) {
+        if (locked(node)) return false;
         const values = (findWidget(node, widget)?.options?.values ?? []).filter(isFile);
-        if (values.length <= 1) return false;
         const index = values.indexOf(current(node));
+        if (!values.length || (values.length === 1 && (!absolute || index === 0))) return false;
         const next = index < 0 ? (direction > 0 ? 0 : values.length - 1) : (index + direction + values.length) % values.length;
         setFile(node, values[next]);
         return true;
@@ -217,15 +260,9 @@ export function loadPlus({ widget, navKind = "media", allowedTypes, accepts = ()
     function previewItem(node) {
         const filename = current(node);
         if (!isFile(filename)) return null;
-        const source = sourceFolder(node);
-        const video = isVideoFile(filename);
         const list = (findWidget(node, widget)?.options?.values ?? []).filter(isFile);
         return {
-            url: previewUrl(filename, source),
-            title: basenameOf(filename),
-            video,
-            // H265 / yuv444 cannot play in the browser: show the backend's first frame.
-            fallback: video ? api.apiURL(`/fbnodes/video-frame?${new URLSearchParams({ filename, source, position: "0" })}`) : null,
+            ...mediaPreview(filename, sourceFolder(node)),
             where: list.length > 1 ? `${list.indexOf(filename) + 1} / ${list.length}` : "",
         };
     }
