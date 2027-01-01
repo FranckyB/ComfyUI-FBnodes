@@ -12,13 +12,17 @@ Routes:
 
 from __future__ import annotations
 
+import asyncio
+import io
 import os
 from typing import List
 
 import folder_paths
 import server
 
+from ..py.latent_recipe import recipe_preview
 from ..py.lora_utils import LORA_EXTENSIONS
+from .save_video import REFERENCE_PREFIX, _is_reference, _latent_recipe, _latent_video_details
 
 
 _WIN = os.name == "nt"
@@ -259,6 +263,8 @@ async def path_browser_list(request):
         if preview_names is not None:
             for file in files:
                 file["preview"] = _matching_preview(file["path"], preview_names)
+                if kind == "latent" and not file["preview"]:
+                    file["preview"] = file["path"]
 
         dirs.sort(key=lambda x: x["name"].lower())
         files.sort(key=lambda x: x["name"].lower())
@@ -281,6 +287,85 @@ async def path_browser_list(request):
         return server.web.json_response({"ok": False, "error": str(e)}, status=500)
 
 
+def _latent_info(path):
+    """Inspect the safetensors header without loading samples or reference media."""
+    from safetensors import safe_open
+
+    with safe_open(path, framework="pt", device="cpu") as handle:
+        metadata = handle.metadata() or {}
+        keys = set(handle.keys())
+        shape = handle.get_slice("latent_tensor").get_shape() if "latent_tensor" in keys else None
+        refs = [key[len(REFERENCE_PREFIX):] for key in keys if key.startswith(REFERENCE_PREFIX)]
+        refs = [name for name in refs if _is_reference(name)]
+    info = recipe_preview(_latent_recipe(path, metadata))
+    info["references"] = sorted(refs, key=lambda name: (name.rsplit("_", 1)[0], len(name), name))
+    info["details"] = _latent_video_details(metadata, {}, video_shape=shape)
+    info["cover"] = REFERENCE_PREFIX + "thumbnail" in keys
+    return info
+
+
+@server.PromptServer.instance.routes.get("/fbnodes/path-browser/latent-info")
+async def latent_info(request):
+    path = os.path.realpath(_safe_abspath(request.query.get("path", "").strip()))
+    if not path.lower().endswith(".latent"):
+        return server.web.Response(status=400)
+    if not os.path.isfile(path):
+        return server.web.Response(status=404)
+    try:
+        info = await asyncio.to_thread(_latent_info, path)
+    except Exception:
+        return server.web.Response(status=422)
+    return server.web.json_response(info, headers={"Cache-Control": "no-store"})
+
+
+def _latent_reference_preview(path, name):
+    """Only read the first frame of a named image or video reference."""
+    from PIL import Image
+    from safetensors import safe_open
+
+    if not _is_reference(name) or "audio_" in name:
+        return None
+    with safe_open(path, framework="pt", device="cpu") as handle:
+        key = REFERENCE_PREFIX + name
+        if key not in handle.keys():
+            return None
+        view = handle.get_slice(key)
+        shape = view.get_shape()
+        if (len(shape) != 4 or min(shape) < 1 or shape[3] not in (3, 4)
+                or shape[1] * shape[2] > 32 * 1024 * 1024
+                or view.get_dtype() not in ("F16", "BF16", "F32", "U8")):
+            return None
+        frame = view[0]
+        # Subsample very large frames before converting to float. Never modify the mapped data.
+        step = max(1, max(shape[1:3]) // 768)
+        pixels = frame[::step, ::step, :3]
+        if view.get_dtype() != "U8":
+            pixels = pixels.float().clamp(0, 1).mul(255).round().byte()
+        image = Image.fromarray(pixels.contiguous().numpy())
+        image.thumbnail((768, 768))
+        buffer = io.BytesIO()
+        image.save(buffer, format="JPEG", quality=88)
+        return buffer.getvalue()
+
+
+def _latent_thumbnail(path):
+    """Read only the bounded RGB preview, never serve the latent itself."""
+    from safetensors import safe_open
+    from PIL import Image
+
+    with safe_open(path, framework="pt", device="cpu") as handle:
+        key = "fbnodes.reference.thumbnail"
+        if key not in handle.keys():
+            return None
+        view = handle.get_slice(key)
+        shape = view.get_shape()
+        if len(shape) != 3 or shape[2] != 3 or not all(0 < n <= 480 for n in shape) or view.get_dtype() != "U8":
+            return None
+        buffer = io.BytesIO()
+        Image.fromarray(handle.get_tensor(key).numpy()).save(buffer, format="PNG")
+        return buffer.getvalue()
+
+
 @server.PromptServer.instance.routes.get("/fbnodes/path-browser/file")
 async def path_browser_file(request):
     """Serve a single media file by absolute path (extension-guarded)."""
@@ -300,6 +385,19 @@ async def path_browser_file(request):
 
         # Only ever serve known media extensions, never arbitrary files.
         ext = os.path.splitext(real_path)[1].lower()
+        if ext == ".latent":
+            reference = request.query.get("reference")
+            try:
+                if reference:
+                    thumbnail = await asyncio.to_thread(_latent_reference_preview, real_path, reference)
+                else:
+                    thumbnail = await asyncio.to_thread(_latent_thumbnail, real_path)
+            except Exception:
+                thumbnail = None
+            if not thumbnail:
+                return server.web.Response(status=404)
+            return server.web.Response(body=thumbnail, content_type="image/jpeg" if reference else "image/png",
+                                       headers={"Cache-Control": "no-cache"})
         if ext not in ALL_MEDIA_EXTS:
             return server.web.json_response(
                 {"ok": False, "error": "Unsupported file type"}, status=403

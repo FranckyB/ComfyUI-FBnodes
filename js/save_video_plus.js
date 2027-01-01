@@ -23,6 +23,7 @@ import { CAPTION_HEIGHT } from "./fbui/theme.js";
 import { installExecStart } from "./common/exec_start.js";
 
 const NODE_NAME = "SaveVideoPlus";
+const BROWSER_PREVIEW = "FBnodes.SaveVideoBrowserPreview";
 const LAST_RESULT_WIDGET = "_fbSaveVideoLastResult";
 const MIN_WIDTH = 380;
 const STAGE_MIN_HEIGHT = 200;
@@ -35,8 +36,7 @@ const SAVE_VIDEO_HELP = [
     ["%elapsed%", "time in seconds the run took"],
     ["%width% %height%", "the video size"],
     "ComfyUI's own keywords work too, such as %year% or %date:yyyy-MM-dd%.",
-    "With Save and Data on, connect both latent and manager_data to embed the manager data in the .latent file. Connect Load Latent+ to Get Latent Components+ to retrieve the manager data.",
-    "Connect one still per image input to save references in the latent. Get Latent Components+ restores each image at its original size and slot number.",
+    "Connect filename to Save Latent+ to save a matching latent and recipe beside the video.",
 ];
 
 const first = (value) => (Array.isArray(value) ? value[0] : value);
@@ -44,12 +44,12 @@ const first = (value) => (Array.isArray(value) ? value[0] : value);
 const saving = (node) => findWidget(node, "save")?.value !== false;
 const customEncoding = (node) => saving(node) && findWidget(node, "custom_encoding")?.value === true;
 
-// Save, Data and Custom encoding; the last two grey out with Save off.
+// Custom encoding is available when saving to disk.
 function outputControl(node, card) {
     const chips = [
         chip(node, card, "save", { text: "Save", icon: ICONS.save, title: "Lit: save to the output folder. Unlit: a preview only, in temp." }),
-        chip(node, card, "save_latent", { text: "Data", icon: ICONS.tiles, active: () => saving(node), title: "Show data inputs and save the latent with manager data and reference images. Without a latent, save manager data as JSON." }),
         chip(node, card, "custom_encoding", { text: "Custom", icon: ICONS.film, active: () => saving(node), title: "Lit: encode with the codec, chroma and CRF below. Unlit: ComfyUI's own encoder, with the incoming video's settings." }),
+        chip(node, card, "auto_play", { text: "Autoplay", icon: ICONS.play, title: "Play the video on the node when a new result arrives." }),
     ];
     return { element: chipRow(...chips), sync: () => chips.forEach((item) => item.sync()) };
 }
@@ -73,20 +73,6 @@ function encodingControl(node, card) {
             crf.set(Number(findWidget(node, "crf")?.value) || 0);
         },
     };
-}
-
-// The on-node player: Autoplay, and Preview (a browser-playable copy, for
-// what the browser cannot play: the auto encoder's or H.265 output).
-function playerControl(node, card) {
-    const chips = [
-        chip(node, card, "auto_play", { text: "Autoplay", icon: ICONS.play, title: "Lit: the video plays on the node as soon as it is shown." }),
-        chip(node, card, "browser_compat", {
-            text: "Preview", icon: ICONS.eye,
-            active: () => saving(node) && (!customEncoding(node) || findWidget(node, "codec")?.value === "h265"),
-            title: "Lit: a clip the browser cannot play gets an H.264 copy for the node's player.",
-        }),
-    ];
-    return { element: chipRow(...chips), sync: () => chips.forEach((item) => item.sync()) };
 }
 
 // ---------------------------------------------------------------- result
@@ -350,30 +336,12 @@ function migrateMetadataInput(node) {
     delete input.widget;
 }
 
-// Keep one spare image socket while Data is enabled. When disabled, keep
-// the linked prefix so no existing references are disconnected or reordered.
+// Keep existing data wires on saved graphs. New graphs use Save Latent+.
 function syncReferenceInputs(node) {
-    if (!node.inputs || !node.addInput) return;
-    const data = findWidget(node, "save_latent");
-    const enabled = data?.value === true || node.inputs.some(input => input.name === "save_latent" && input.link != null);
-    const inputs = new Map(node.inputs.map(input => [input.name, input]));
-    const slots = [inputs.get("latent"), inputs.get("manager_data")];
-    for (const [name, input] of inputs) {
-        const match = /^image_([1-9]\d*)$/.exec(name);
-        if (match) slots[Number(match[1]) + 1] = input;
-    }
-    const last = slots.reduce((max, slot, i) => slot?.link == null ? max : i + 1, 0);
-    const count = enabled ? Math.max(3, last + 1) : last;
-    const shape = slots.find(Boolean)?.shape ?? node._fb?.dataShape;
-    if (node._fb && shape != null) node._fb.dataShape = shape;
-    for (let i = slots.length - 1; i >= count; i--) {
-        if (slots[i]) node.removeInput(node.inputs.indexOf(slots[i]));
-    }
-    for (let i = 0; i < count; i++) {
-        if (slots[i]) continue;
-        const [name, type] = i === 0 ? ["latent", "LATENT"]
-            : i === 1 ? ["manager_data", "MANAGER_DATA"] : [`image_${i - 1}`, "IMAGE"];
-        node.addInput(name, type, { shape });
+    if (!node.inputs || !node.removeInput) return;
+    for (let i = node.inputs.length - 1; i >= 0; i--) {
+        const input = node.inputs[i];
+        if (input.link == null && /^(latent|manager_data|image_[1-9]\d*)$/.test(input.name)) node.removeInput(i);
     }
 }
 
@@ -393,6 +361,14 @@ function setupNode(node) {
     hideWidget(lastResult);
     hideWidget(findWidget(node, "exec_start"));
     hideWidget(findWidget(node, "recipe_format"));
+    hideWidget(findWidget(node, "save_latent"));
+    // Keep the old position in widgets_values. Read the current preference
+    // when building a prompt, including for workflows saved with Preview on.
+    const browserCompat = findWidget(node, "browser_compat");
+    if (browserCompat) {
+        hideWidget(browserCompat);
+        browserCompat.serializeValue = () => app.ui.settings.getSettingValue(BROWSER_PREVIEW) === true;
+    }
 
     fb.card = mountCard(node, {
         minWidth: MIN_WIDTH,
@@ -400,9 +376,8 @@ function setupNode(node) {
             { group: "options", label: "Options" },
             { label: "Folder", control: prefixControl(0, { name: "vid" }), widgets: ["filename_prefix"], group: "options" },
             { label: "Name", control: prefixControl(1, { name: "vid" }), group: "options" },
-            { label: "Output", control: outputControl, widgets: ["save", "save_latent", "custom_encoding", "recipe_format"], group: "options" },
+            { label: "Output", control: outputControl, widgets: ["save", "custom_encoding", "auto_play"], group: "options" },
             { label: "Encoding", control: encodingControl, widgets: ["codec", "chroma", "crf"], group: "options", when: (_values, n) => customEncoding(n) },
-            { label: "Player", control: playerControl, widgets: ["auto_play", "browser_compat"], group: "options" },
             { panel: stagePanel, grow: true, height: STAGE_MIN_HEIGHT },
             { panel: captionPanel, height: CAPTION_HEIGHT },
         ],
@@ -410,8 +385,6 @@ function setupNode(node) {
     helpBadge(node, SAVE_VIDEO_HELP);
 
     const refreshInputs = () => queueMicrotask(() => syncReferenceInputs(node));
-    const dataWidget = findWidget(node, "save_latent");
-    if (dataWidget) chainCallback(dataWidget, "callback", refreshInputs);
     chainCallback(node, "onConnectionsChange", refreshInputs);
     chainCallback(node, "onConfigure", refreshInputs);
     refreshInputs();
@@ -454,6 +427,14 @@ function setupNode(node) {
 
 app.registerExtension({
     name: "FBnodes.SaveVideoPlus",
+    settings: [{
+        id: BROWSER_PREVIEW,
+        category: ["FBnodes", "Save Video+", "Browser playback"],
+        name: "Create H.264 previews for unsupported videos",
+        tooltip: "Create a temporary H.264 copy for on-node playback when the saved format may not play in the browser. The saved video stays unchanged. This adds encoding time.",
+        type: "boolean",
+        defaultValue: false,
+    }],
     setup() {
         installExecStart();
         api.addEventListener("executed", (event) => routeResult(event.detail ?? {}));

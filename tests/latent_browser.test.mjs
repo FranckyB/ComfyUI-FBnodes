@@ -3,6 +3,86 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
+test("H3 Upscaler+ uses one card and keeps connected manual override sockets", async () => {
+    const source = fs.readFileSync(new URL("../js/minimax_upscaler.js", import.meta.url), "utf8")
+        .replace(/^import .*;$/gm, "");
+    let extension, rows, help;
+    const context = vm.createContext({
+        app: { registerExtension(value) { extension = value; } },
+        chainCallback(target, key, fn) { target[key] = fn; },
+        findWidget(node, name) { return node.widgets.find(w => w.name === name); },
+        el(tag, className) { return { tag, className, addEventListener() {} }; },
+        queueMicrotask, hideInputsInDef() {}, helpBadge(node, lines) { help = lines; },
+        mountCard(node, options) { rows = options.rows; return { refresh() {} }; },
+    });
+    vm.runInContext(source, context);
+    class Upscaler {
+        inputs = [{ name: "latent" }, { name: "seed", type: "INT" }];
+        widgets = [{ name: "mode", value: "Automatic" }];
+        addInput(name, type) { this.inputs.push({ name, type }); }
+        removeInput(i) { this.inputs.splice(i, 1); }
+    }
+    extension.beforeRegisterNodeDef(Upscaler, { name: "MiniMaxH3UpscalerPlus" });
+    const node = new Upscaler();
+    node.onNodeCreated();
+    await Promise.resolve();
+    assert.deepEqual(node.inputs.map(i => i.name), ["latent", "seed"]);
+    const seedLink = { target_slot: 1 };
+    node.inputs[1].link = 5;
+    node.getInputLink = index => index === seedLink.target_slot ? seedLink : null;
+    node.widgets[0].value = "Manual";
+    node.widgets[0].callback();
+    await Promise.resolve();
+    assert.deepEqual(node.inputs.map(i => i.name), ["latent", "video", "seed", "manager_data", "references", "prompt"]);
+    assert.equal(seedLink.target_slot, 2);
+    assert.equal(node.inputs[seedLink.target_slot].link, 5);
+    node.inputs[3].link = 7;
+    node.widgets[0].value = "Automatic";
+    node.onConfigure();
+    await Promise.resolve();
+    assert.deepEqual(node.inputs.map(i => i.name), ["latent", "seed", "manager_data"]);
+    assert.equal(node.inputs[2].link, 7);
+    assert.deepEqual(Array.from(rows[0].widgets), ["mode", "megapixels"]);
+    assert.equal(rows.some(r => r.widget === "seed" || r.pair?.includes("seed")), false);
+    assert.deepEqual(Array.from(help.filter(Array.isArray), pair => pair[0]),
+        ["minimax_h3_latent_upscaler_3d_bf16.safetensors", "open_h3_regenerate_2k_r256pp_bf16.safetensors"]);
+    const row = name => rows.find(r => r.widget === name);
+    assert.equal(row("refiner_strength").when({ refiner: "None" }, node), false);
+    assert.equal(row("turbo_strength").when({ turbo_lora: "H3/turbo.safetensors" }, node), true);
+    assert.equal(row("conditioning").when({ mode: "Automatic" }, node), false);
+    assert.equal(row("denoise").group, "presets");
+    const headers = rows.filter(r => r.group && !r.widget && !r.widgets && !r.pair);
+    assert.deepEqual(Array.from(headers, r => r.group), ["presets", "models", "upsamplers"]);
+    assert.equal(rows[rows.indexOf(headers[0]) + 1], row("steps"));
+    assert.equal(rows[rows.indexOf(headers[1]) + 1], row("filter_h3"));
+    assert.equal(rows[rows.indexOf(headers[2]) + 1], row("filter_upsamplers"));
+    assert.equal(row("filter_h3").group, "models");
+    assert.equal(row("filter_upsamplers").group, "upsamplers");
+    assert.equal(node.properties.fbui_open_presets, true);
+    assert.deepEqual(Array.from(rows.filter(r => r.group === "models" && r.widgets), r => r.widgets[0]),
+        ["model", "clip", "video_vae", "audio_vae", "turbo_lora"]);
+    assert.deepEqual(Array.from(rows.filter(r => r.group === "upsamplers" && r.widgets), r => r.widgets[0]),
+        ["upscaler", "refiner"]);
+    for (const row of rows.filter(r => r.widgets?.length === 1)) {
+        const { element } = row.control(node, {});
+        assert.equal(element.tag, "select", row.label);
+        assert.equal(element.className, "fbui-select", row.label);
+    }
+});
+
+test("Upscaler file filter shows the whole catalog and preserves a custom LoRA", () => {
+    const source = fs.readFileSync(new URL("../js/minimax_upscaler.js", import.meta.url), "utf8")
+        .replace(/^import .*;$/gm, "");
+    const context = vm.createContext({ app: { registerExtension() {} } });
+    vm.runInContext(source, context);
+    const custom = Array.from({ length: 250 }, (_, i) => "Other/file_" + i + ".safetensors");
+    const h3 = ["MiniMax/refiner.safetensors", "Other/H3_turbo.safetensors"];
+    const paths = ["None", ...h3, ...custom];
+    assert.deepEqual(context.menuFiles(paths, false, "None"), paths.slice(1));
+    assert.deepEqual(context.menuFiles(paths, true, "None"), h3);
+    assert.deepEqual(context.menuFiles(paths, true, custom.at(-1)), [...h3, custom.at(-1)]);
+});
+
 test("Load Latent+ browses from the saved path and keeps manual edits", () => {
     const source = fs.readFileSync(new URL("../js/simple_cards.js", import.meta.url), "utf8")
         .replace(/^import .*;$/gm, "");
@@ -38,6 +118,49 @@ test("Load Latent+ browses from the saved path and keeps manual edits", () => {
     assert.equal(widget.value, input.value);
 });
 
+test("Load Latent+ ignores stale previews and clears the recipe on a missing file", async () => {
+    const source = fs.readFileSync(new URL("../js/common/latent_inspector.js", import.meta.url), "utf8")
+        .replace(/^import .*;$/gm, "").replace(/^export /gm, "");
+    const requests = [];
+    const element = (_tag, _className, textContent) => ({
+        style: {}, textContent, children: [],
+        append(...items) { this.children.push(...items); },
+        replaceChildren(...items) { this.children = items; },
+    });
+    const context = vm.createContext({
+        api: { fetchApi(url, options) {
+            return new Promise(resolve => requests.push({ url, signal: options.signal, resolve }));
+        } },
+        AbortController, URLSearchParams, ROW_HEIGHT: 26, ROW_GAP: 8, ICONS: {},
+        ResizeObserver: class { observe() {} disconnect() {} },
+        el: element, button: element, chainCallback(node, key, callback) { node[key] = callback; },
+    });
+    vm.runInContext(source, context);
+    context.showContents = (root, path, data) => root.replaceChildren(data.prompt);
+    const node = { inputs: [] };
+    const panel = context.latentInspectorRow().panel(node, {});
+    const [header, contents] = panel.element.children;
+    const choose = file_path => panel.sync({ file_path });
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    choose("old.latent");
+    choose("new.latent");
+    choose("new.latent");
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].signal.aborted, true);
+    requests[1].resolve({ ok: true, json: () => ({ prompt: "New" }) });
+    await flush();
+    requests[0].resolve({ ok: true, json: () => ({ prompt: "Old" }) });
+    await flush();
+    assert.deepEqual(contents.children, ["New"]);
+    choose("missing.latent");
+    assert.deepEqual(contents.children, []);
+    requests[2].resolve({ ok: false, status: 404 });
+    await flush();
+    assert.match(header.children[0].textContent, /not found/i);
+    node.onRemoved();
+    assert.equal(requests[2].signal.aborted, true);
+});
+
 test("Get Latent Components+ grows before execution and keeps linked slots across files", async () => {
     const source = fs.readFileSync(new URL("../js/simple_cards.js", import.meta.url), "utf8")
         .replace(/^import .*;$/gm, "");
@@ -55,12 +178,21 @@ test("Get Latent Components+ grows before execution and keeps linked slots acros
     };
     const count = context.embeddedImageCount(node, {refresh() {}});
     await Promise.resolve();
-    assert.equal(node.image_slots.value, "image_1");
+    assert.equal(node.image_slots.value, "image_1,video_1,video_audio_1,audio_1");
+    const output = name => node.outputs.find(slot => slot.name === name);
     for (let i = 1; i <= 12; i++) {
-        node.outputs.at(-1).links = [i];
+        output("image_" + i).links = [i];
         node.onConnectionsChange();
         await Promise.resolve();
-        assert.equal(node.outputs.at(-1).name, `image_${i + 1}`);
+        assert.ok(output("image_" + (i + 1)));
+    }
+    for (const kind of ["video", "video_audio", "audio"]) {
+        for (let i = 1; i <= 3; i++) {
+            output(kind + "_" + i).links = [100 + i];
+            node.onConnectionsChange();
+            await Promise.resolve();
+        }
+        assert.equal(output(kind + "_4"), undefined);
     }
     node.onExecuted({reference_names:[["image_2","image_25"]]});
     assert.equal(count.element.textContent, "2 embedded");
@@ -69,15 +201,14 @@ test("Get Latent Components+ grows before execution and keeps linked slots acros
     node.onConfigure();
     await Promise.resolve();
     node.onExecuted({reference_names:[[]]});
-    assert.equal(node.outputs[18].name, "image_12");
-    assert.deepEqual(node.outputs[18].links, [12]);
-    assert.equal(node.outputs.length, 20);
+    assert.deepEqual(output("image_12").links, [12]);
+    assert.deepEqual(output("video_audio_3").links, [103]);
+    assert.equal(node.outputs.length, 29);
     for (const slot of node.outputs.slice(7)) slot.links = [];
     node.onConnectionsChange();
     await Promise.resolve();
-    assert.equal(node.outputs.length, 8);
-    assert.equal(node.image_slots.value, "image_1");
-    assert.equal(count.element.textContent, "0 embedded");
+    assert.equal(node.outputs.length, 11);
+    assert.equal(node.image_slots.value, "image_1,video_1,video_audio_1,audio_1");
 });
 
 test("Get Latent Components+ shows size and timing only when available", () => {

@@ -32,7 +32,7 @@ Watch your video take shape while it renders, with sound. Instead of a single st
 Turn it on in **Settings > FBnodes > Video Sampling > Animated Latent Preview**, and set ComfyUI's **Settings > Execution > Live preview method** to **TAESD** or **Auto**. The film strip shows a yellow warning until that's set.
 
 - **Starts right away**: a new video shows its starting noise; an upscale or refine pass shows the video it's improving, with its sound
-- **Audio previews** need the same audio VAE selected in the menu and loaded in the workflow. If a MiniMax or LTX run has an audio stream and Audio is on, a yellow **!** flags an empty audio VAE selection for that model. Select the VAE or turn Audio off to clear the warning.
+- **Audio previews** normally need the same audio VAE selected in the menu and loaded in the workflow. **MiniMax H3 Upscaler+** reuses the locked soundtrack decoded for the final video. Keep Audio enabled and select a MiniMax audio VAE to hear it. A yellow **!** flags an empty audio VAE selection for a model with audio.
 - **Click to pause**: pausing skips preview work, so your render runs a little faster. Mute keeps the picture and skips the sound
 - **True-color previews** for MiniMax, LTX, Krea2 and MOSS Image, downloaded automatically the first time you use them
 - **Light on your render**: if memory gets tight, the preview shrinks or skips an update; it never stops your render
@@ -100,9 +100,8 @@ Save video with its workflow, date-stamped filenames, and a player right on the 
 - **Encoding: auto** (default): keeps the quality settings you chose in Create Video (bit depth, HDR, H.264 / AV1 / ProRes). An already encoded video is saved as is, without re-encoding
 - **Encoding: custom**: H.264 (8-bit) or H.265 (10-bit), with your choice of chroma and quality (CRF)
 - **Save off**: just preview the result without filling your output folder
-- **Plays anywhere**: if the browser can't play your format, the node shows a playable copy, or a still with an "open in system player" button
-- **Data** (off by default): turn it on and connect your latent, reference images and `manager_data` from [Prompt Manager V2](https://github.com/FranckyB/ComfyUI-Prompt-Manager). Save Video+ saves the images and recipe in the `.latent` file so your upscale workflow can automatically reuse the same images, prompts, LoRAs and RefMods
-- **Without a latent**: the recipe is saved beside the video as JSON, without images
+- **Browser playback**: if the browser can't play the video, open it in the system player or enable **Create H.264 previews for unsupported videos** in **Settings > FBnodes > Save Video+**. This creates a temporary copy and is off by default
+- Connect `filename` to **Save Latent+** to save a matching `.latent` beside the video
 - **Filename tokens**: `%date%` (26-11-22), `%time%` (14-05-09), `%yy%` `%year%` `%month%` `%day%` `%hour%` `%minute%` `%second%`, `%width%` `%height%`, `%elapsed%` (seconds the run took). The (i) beside Filename lists them
 
 ### Save Image+
@@ -203,9 +202,28 @@ Generate smooth AI transitions between video clips, all in one node, using Wan 2
 Inspired by [__Bob__](https://civitai.com/user/__Bob__)'s [Wan VACE Clip Joiner workflow](https://civitai.com/models/2024299/wan-vace-clip-joiner-smooth-ai-video-transitions-for-wan-ltx-2-hunyuan-and-any-other-video-source) on CivitAI.
 
 
+### Save Latent+
+
+Save a latent for another pass or an automatic upscale. Type a filename or connect `filename` from **Save Video+** to use the same folder and name. Preview-only runs skip the linked save.
+
+- Connect `manager_data` from [Prompt Manager V2](https://github.com/FranckyB/ComfyUI-Prompt-Manager) to keep prompts, LoRAs and RefMods. The recipe also includes the model, sampler settings and MiniMax H3 conditioning mode when detected.
+- Add up to 9 images, 3 videos (frame batches), 3 matching soundtracks and 3 standalone audio clips. Use the first two images for first and last frames. Video frames keep their original precision and can make large files.
+- Supply an optional `thumbnail` for the file browser. Otherwise a linked video supplies its first frame.
+
 ### Load Latent+
 
-Browse for a `.latent` file or paste its path. The single `latent` output carries the samples, recipe, saved video settings and reference images. No matching video is needed. Keep any separate recipe JSON beside the latent.
+Choose a `.latent` file or paste its path to preview the saved prompts, LoRAs, RefMods and reference images before running. Click a thumbnail to enlarge it. The single `latent` output carries the samples, recipe, saved video settings and references. No matching video is needed. Keep any separate recipe JSON beside the latent.
+
+### MiniMax H3 Upscaler+
+
+Connect **Load Latent+ → MiniMax H3 Upscaler+ → Save Video+**. The node reuses the saved prompt, LoRAs and references, keeps the original audio and frame count, and scales to the target megapixels. Prompt Manager is optional. Active RefMods need H3RefModPicker.
+
+- **Automatic** reads the saved conditioning mode. For older files with only one or two images, it treats them as first and last frames.
+- **Manual** accepts a `video` directly when no `latent` is supplied. Frames are treated as 24 fps. The node encodes the video and locks its soundtrack during refinement. The output video keeps the source frame count. The latent can include extra frames to fit H3’s timing.
+- A supplied latent takes priority over video. With video alone, **Manual** checks the matching latent, JSON sidecar and video metadata for a recipe. Connect `manager_data` to override it, or replace just the `prompt` or references.
+- Connect a **seed** for repeatable results. Leave it disconnected for a random seed each run. **Presets** contains the sampler settings.
+- **Models** groups the diffusion model, CLIP, both VAEs and the optional Turbo LoRA. **Upsamplers** contains the upscaler and optional Refiner LoRA. Each section has its own file filter. Click a recommended filename in **?** to copy it.
+- Connect the output latent to **Save Latent+** to keep the new recipe.
 
 ### Get Latent Components+
 
@@ -214,7 +232,7 @@ Connect `latent` from **Load Latent+** or **Get Video Components+**. For an upsc
 - Send `latent` to the next sampling or upscaling stage. Connect `manager_data` to a blank Prompt Manager to restore the prompt, LoRAs and RefMods.
 - Use `width`, `height`, `frame_count`, `fps` and `duration` (seconds) for timing and size. MiniMax H3 uses the current tensor shape and native 24 FPS. Other formats use the saved video details when available. Unknown values are empty.
 - For MiniMax conditioning, connect `frame_count` to `length`. Use the upscaler’s target dimensions or unpack the upscaled MiniMax latent to obtain the new width and height.
-- Connect `image_1` to reveal `image_2`, and continue as needed. Each output returns the image saved in that numbered slot or `None` if absent. MiniMax accepts these on optional image inputs. The embedded count updates when you run the node.
+- Connect `image_1`, `video_1`, `video_audio_1` or `audio_1` to reveal the next output of that type. Match video and soundtrack by number. Missing references return `None`. The count updates when you run the node.
 
 ### Get Video Components+
 Get what you need from a video: `images`, `audio`, `fps`, `width`, `height`, `frame_count`, `duration`, the file path and info. It only reads frames or audio when those outputs are connected, so checking a video's size or length is instant and light on memory. Connect `latent` to load the matching latent. Connect `manager_data` to read the matching latent header, then JSON, then video metadata. With Prompt Manager installed, Recipe Extractor can also recover a saved Prompt Manager V2 recipe or infer settings from older workflows. Reading the recipe alone skips the latent tensors and video frames.

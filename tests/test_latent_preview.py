@@ -9,6 +9,7 @@ import io
 import math
 import os
 from pathlib import Path
+import runpy
 import sys
 import weakref
 from types import ModuleType, SimpleNamespace
@@ -26,6 +27,7 @@ except ModuleNotFoundError as error:
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'py' / 'latent_preview.py'
+UPSCALE = runpy.run_path(str(SOURCE.with_name("minimax_upscale.py")))
 
 
 class LatentPreviewTests(unittest.TestCase):
@@ -47,6 +49,7 @@ class LatentPreviewTests(unittest.TestCase):
                         isinstance(target, ast.Name) and target.id in names
                         for target in node.targets)]
         self.env = {'_latent_preview_module': SimpleNamespace(LatentPreviewer=object), 'math': math,
+                    'refinement_soundtrack': UPSCALE['refinement_soundtrack'],
                     'weakref': weakref, '_audio_cache': None, '_live_settings': {}}
         exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), 'exec'), self.env)
         self.comfy = ModuleType('comfy')
@@ -633,6 +636,28 @@ class LatentPreviewTests(unittest.TestCase):
         self.env['_note_prompt']()
         self.assertIsNone(self.env['_audio_cache'])
         self.assertIsNone(self.env['_last_clip'])
+
+    @unittest.skipIf(_torch is None, "Requires audio tensors")
+    def test_h3_refinement_reuses_locked_soundtrack_only_during_its_sampler(self):
+        owner = self.previewer
+        owner.model_name = "MiniMaxH3AV"
+        owner._audio_enabled, owner._audio_dead = True, False
+        owner._audio_vae_name = "different.safetensors"
+        owner._audio_latent = None
+        wave = _torch.linspace(-0.5, 0.5, 40).view(1, 2, 20)
+        sound = {"waveform": wave, "sample_rate": 48000}
+        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+            with UPSCALE["preview_soundtrack"](sound):
+                clip, rate = owner._decode_preview_audio(0.5)
+                self.assertEqual(rate, 48000)
+                self.assertTrue(_torch.equal(_torch.from_numpy(clip), wave[0, :, :10]))
+                owner._audio_latent = _torch.zeros(1, 32, 2, 20)
+                full, _ = owner._decode_preview_audio(1)
+                self.assertTrue(_torch.equal(_torch.from_numpy(full), wave[0]))
+                owner._audio_enabled = False
+                self.assertIsNone(owner._decode_preview_audio(1))
+                raise RuntimeError("interrupted")
+        self.assertIsNone(UPSCALE["refinement_soundtrack"](1))
 
     def test_audio_cache_compares_unscaled_contents_and_invalidates_vae_and_window(self):
         if _torch is None:

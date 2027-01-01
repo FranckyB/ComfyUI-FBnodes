@@ -2,6 +2,8 @@
 ComfyUI-FBnodes - nodes subpackage
 """
 from .save_video import SaveVideoPlus, LoadLatentFile, GetLatentComponentsPlus, LoadLTXLatentFile, MonoToStereo, GetVideoComponentsPlus
+from .save_latent import SaveLatentPlus
+from .minimax_upscale import MiniMaxH3UpscalerPlus
 from .free_memory import FreeMemory
 from .switch_any import IfAny, SwitchAny, SwitchAnyBool
 from .apply_lora import ApplyLoraPlus, ApplyLTXLoraPlus

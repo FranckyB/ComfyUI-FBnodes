@@ -51,7 +51,7 @@ A run that pauses for a choice (Save Image+ review; Video Review next) uses the 
   - The code is `socketY` and the loop below it in `fbui/card.js`, which put a `y` getter on each widget with an input slot. A node without a card gets none of this, so hide widgets by hand only on carded nodes.
   - To check: lay out a scratch node with `node.arrange()`, then read `node.getConnectionPos(true, i)` for each input. Hidden sockets should sit at or below the card's top edge, never level with a real input.
   - Links already made to hidden inputs stay in saved workflows and must be deleted by hand.
-- Prove each conversion with a fixture in `test/` that asserts `widgets_values` survives configure and serialize unchanged. Real saved workflows are checked by the maintainer; tools and agents never read ComfyUI's `user/` folder.
+- Prove each conversion with a fixture in `test/` that asserts `widgets_values` survives configure and serialize unchanged. You may read saved workflows and other files in `ComfyUI-Dev/user/` for the task. Keep that directory read-only.
 - If a node's Python inputs really must change:
   - Keep the old class under its old key, with `DEPRECATED = True` and the display name `"… (legacy)"`.
   - Register the new class under a new key (such as `LoadImagePlusV2`), using the original display name.

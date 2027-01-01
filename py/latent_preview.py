@@ -16,6 +16,8 @@ import math
 import torch
 import torch.nn.functional as F
 
+from .minimax_upscale import refinement_soundtrack
+
 # Native video rate and nominal temporal stride. H3's actual window uses its
 # 17-frame/5-latent grid in preview_window rather than this nominal stride.
 _VIDEO_RATE = {
@@ -1028,6 +1030,12 @@ class WrappedPreviewer(_latent_preview_module.LatentPreviewer):
         global _audio_cache
         if not self._audio_enabled or self._audio_dead:
             return None
+        # The H3 upscaler already decoded the original audio for export. Its
+        # zero mask keeps that track fixed, regardless of the callback's x0.
+        if getattr(self, "model_name", None) in ("MiniMaxH3AV", "MiniMaxH3Video"):
+            source = refinement_soundtrack(fraction)
+            if source is not None:
+                return source
         latent = self._audio_latent
         if latent is None:
             return None

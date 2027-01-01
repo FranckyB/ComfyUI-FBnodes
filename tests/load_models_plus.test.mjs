@@ -3,6 +3,7 @@ import fs from "node:fs";
 import vm from "node:vm";
 import test from "node:test";
 import { chainCallback } from "../js/fbui/dom.js";
+import { compareModelPaths, folderOf, modelMenu, stem } from "../js/common/model_paths.js";
 
 const source = fs.readFileSync(new URL("../js/load_models_plus.js", import.meta.url), "utf8")
     .replace(/^import .*;\r?\n/gm, "");
@@ -13,7 +14,7 @@ function setup(paths, { type = "LoadDiffusionModelPlus", filter = "", selected =
     const name = { LoadCheckpointPlus: "ckpt_name", LoadDiffusionModelPlus: "unet_name", LoadLoraPlus: "lora_name" }[type];
     const context = vm.createContext({
         app: { registerExtension(value) { extension = value; } },
-        chainCallback,
+        chainCallback, compareModelPaths, folderOf, stem,
         findWidget: (node, key) => node.widgets.find((widget) => widget.name === key),
         hideInputsInDef() {},
         mountCard(_node, options) {
@@ -47,7 +48,36 @@ function setup(paths, { type = "LoadDiffusionModelPlus", filter = "", selected =
     };
 }
 
+test("H3 dropdown labels match Load Model+ for duplicate names and nested folders", () => {
+    const paths = ["H3/Old/B.gguf", "H3/B.safetensors", "H3/Old/Other/A.pt", "H3/C.sft"];
+    const menu = modelMenu(paths);
+    const loader = setup(paths);
+    assert.deepEqual(menu.map(o => o.value), loader.values());
+    assert.deepEqual(menu.map(o => o.folder || null), loader.groups());
+    assert.deepEqual(menu.map(o => o.label), loader.values().map(loader.model.options.getOptionLabel));
+});
+
 for (const type of ["LoadCheckpointPlus", "LoadDiffusionModelPlus", "LoadLoraPlus"]) {
+    test(`${type} refresh keeps the promoted menu visible and the source combo hidden`, async () => {
+        const selected = "H3/b.safetensors";
+        const loader = setup([selected], { type, filter: "H3" });
+        const surfaces = { canvas: "never", vueNode: "never", panel: "shown" };
+        // FBUI copies option descriptors when it hides the source widget.
+        const options = Object.defineProperties({}, Object.getOwnPropertyDescriptors(loader.model.options));
+        options.surfaces = surfaces;
+        loader.model.options = options;
+        for (const file of ["H3/a.gguf", "H3/c.gguf"]) {
+            options.values = ["Other/model.gguf", selected, file];
+            await new Promise((resolve) => queueMicrotask(resolve));
+            // ComfyUI syncs promoted combo options with a shallow copy after R.
+            const promoted = { ...options };
+            assert.equal(promoted.surfaces, undefined);
+            assert.equal(options.surfaces, surfaces);
+            assert.deepEqual(Array.from(promoted.values), [selected, file].sort(compareModelPaths));
+            assert.equal(loader.model.value, selected);
+        }
+    });
+
     test(`${type} keeps parent models together before their subfolders`, () => {
         const paths = [
             "MiniMax/H3.safetensors",

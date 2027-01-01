@@ -78,6 +78,18 @@ class RecipeTests(unittest.TestCase):
             registry["RecipeExtractor"] = SimpleNamespace(recipe_from_metadata=lambda p, w: (p, w))
             self.assertEqual(read(tags), (prompt, workflow))
 
+    def test_in_memory_video_metadata_and_file_priority(self):
+        read = load_functions()["_video_recipe"]
+        embedded = {"models": {"model_a": {"positive_prompt": "from video"}}}
+        tags = {"manager_data": json.dumps(embedded)}
+        self.assertEqual(read(None, tags), embedded)
+        self.assertIsNone(read(None, {}))
+        with tempfile.TemporaryDirectory() as folder:
+            video = Path(folder) / "source.mp4"
+            override = {"models": {"model_a": {"positive_prompt": "sidecar"}}}
+            video.with_suffix(".json").write_text(json.dumps(override), encoding="utf-8")
+            self.assertEqual(read(video, tags), override)
+
     def test_corrupt_sidecars_fall_through_to_the_next_source(self):
         from unittest.mock import MagicMock
         functions = load_functions()

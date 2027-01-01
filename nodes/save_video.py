@@ -175,12 +175,13 @@ REFERENCE_PREFIX = "fbnodes.reference."
 class ReferenceOutputTypes(tuple):
     def __getitem__(self, index):
         if isinstance(index, int) and index >= len(self):
-            return "IMAGE"
+            # The frontend types dynamic outputs and serializes their names in image_slots.
+            return "*"
         return super().__getitem__(index)
 
 
 def _is_reference(name):
-    return isinstance(name, str) and re.fullmatch(r"image_[1-9][0-9]*", name) is not None
+    return isinstance(name, str) and re.fullmatch(r"(?:image_[1-9][0-9]*|(?:video|video_audio|audio)_[1-3])", name) is not None
 
 
 def _reference_results(images, requested=(), image_slots=""):
@@ -188,6 +189,8 @@ def _reference_results(images, requested=(), image_slots=""):
     # Only explicit workflow links can extend the positional output range.
     count = max(len(SCHEMA_REFERENCES), len(images), *(int(name[6:]) for name in requested))
     order = dict.fromkeys(name for name in image_slots.split(",") if _is_reference(name))
+    if any(not name.startswith("image_") for name in order):
+        return tuple(images.get(name) for name in order)
     for i in range(1, count + 1):
         order.setdefault(f"image_{i}")
     return tuple(images.get(name) for name in order)
@@ -206,12 +209,22 @@ def _linked_references(prompt, unique_id, offset):
 
 
 def _reference_tensors(inputs):
-    """Keep the original resolution and precision of each independent still."""
+    """Keep source precision and slot numbers, including paired soundtracks."""
     tensors = {}
     for name, image in inputs.items():
         if not _is_reference(name) or image is None:
             continue
-        if not torch.is_tensor(image) or image.ndim != 4 or image.shape[0] != 1:
+        if "audio_" in name:
+            wave = image.get("waveform") if isinstance(image, dict) else None
+            if not torch.is_tensor(wave) or wave.ndim != 3 or int(image.get("sample_rate", 0)) <= 0:
+                raise ValueError(f"{name} needs an audio waveform and sample rate.")
+            tensors[REFERENCE_PREFIX + name] = wave.detach().cpu()
+            tensors[REFERENCE_PREFIX + name + ".rate"] = torch.tensor(int(image["sample_rate"]))
+            continue
+        if name.startswith("video_"):
+            if not torch.is_tensor(image) or image.ndim != 4 or not image.shape[0]:
+                raise ValueError(f"{name} needs a batch of video frames.")
+        elif not torch.is_tensor(image) or image.ndim != 4 or image.shape[0] != 1:
             raise ValueError(f"{name} needs one reference image. Split batches across image inputs.")
         tensors[REFERENCE_PREFIX + name] = image.detach().cpu()
     return tensors
@@ -225,7 +238,7 @@ def _video_details(width, height, frame_count, fps):
             "fps": fps, "duration": frame_count / fps}
 
 
-def _latent_video_details(metadata, samples):
+def _latent_video_details(metadata, samples, video_shape=None):
     """Keep saved clip settings distinct from MiniMax's native conditioning grid."""
     details = {}
     try:
@@ -241,10 +254,12 @@ def _latent_video_details(metadata, samples):
     video = samples.get("samples")
     if _is_comfy_nested_tensor(video) and video.tensors:
         video = video.tensors[0]
+    if torch.is_tensor(video):
+        video_shape = video.shape
     if (metadata.get("latent_format", "MiniMaxH3") == "MiniMaxH3"
-            and torch.is_tensor(video) and video.ndim == 5 and video.shape[1] == 24):
+            and video_shape is not None and len(video_shape) == 5 and video_shape[1] == 24):
         # Invert MiniMax H3 video_latent_t: 2 + 5k steps encode 5 + 17k frames.
-        steps, h, w = video.shape[-3:]
+        steps, h, w = video_shape[-3:]
         if steps >= 2 and (steps - 2) % 5 == 0:
             native = _video_details(w * 16, h * 16, 5 + (steps - 2) // 5 * 17, 24)
             if native != details.get("video"):
@@ -253,7 +268,7 @@ def _latent_video_details(metadata, samples):
 
 
 def _read_latent_file(path, load_samples=True, references=None):
-    """Read only requested fields. Reference images never enter the sampler."""
+    """Read only requested fields. Reference media never enter the sampler."""
     from safetensors import safe_open
 
     with safe_open(path, framework="pt", device="cpu") as handle:
@@ -268,7 +283,11 @@ def _read_latent_file(path, load_samples=True, references=None):
             if key.startswith(REFERENCE_PREFIX):
                 name = key[len(REFERENCE_PREFIX):]
                 if _is_reference(name) and (references is None or name in references):
-                    images[name] = handle.get_tensor(key)
+                    if "audio_" in name:
+                        images[name] = {"waveform": handle.get_tensor(key),
+                                        "sample_rate": int(handle.get_tensor(key + ".rate").item())}
+                    else:
+                        images[name] = handle.get_tensor(key)
         metadata = handle.metadata() or {}
         details = _latent_video_details(metadata, samples) if load_samples else {}
     return samples, images, metadata.get("latent_format"), details
@@ -558,10 +577,11 @@ def _sidecar_recipe(file_path):
     return recipe if isinstance(recipe, dict) else None
 
 
-def _latent_recipe(file_path):
-    from safetensors import safe_open
-    with safe_open(file_path, framework="pt", device="cpu") as handle:
-        metadata = handle.metadata() or {}
+def _latent_recipe(file_path, metadata=None):
+    if metadata is None:
+        from safetensors import safe_open
+        with safe_open(file_path, framework="pt", device="cpu") as handle:
+            metadata = handle.metadata() or {}
     try:
         if metadata.get("manager_data_sidecar") == "json":
             return _sidecar_recipe(file_path)
@@ -613,13 +633,14 @@ class SaveVideoPlus:
                     "default": True,
                     "tooltip": "Save to output folder.\nOff = preview only (saves to temp with fast encoding)."
                 }),
+                # Keep serialized widget positions and existing wired workflows.
                 "save_latent": ("BOOLEAN", {
                     "default": False,
-                    "tooltip": "Save the connected latent and manager data. Turn Data off to save only the video."
+                    "tooltip": "Older workflow setting. Connect filename to Save Latent+ for new saves."
                 }),
                 "browser_compat": ("BOOLEAN", {
-                    "default": True,
-                    "tooltip": "When ON, non-browser-compatible clips get an auto-generated H.264 preview for UI playback.\nWhen OFF, UI uses the original file and may not preview in browser."
+                    "default": False,
+                    "tooltip": "Create a temporary H.264 copy for browser playback. Set in Settings > FBnodes > Save Video+."
                 }),
                 "auto_play": ("BOOLEAN", {
                     "default": True,
@@ -642,7 +663,7 @@ class SaveVideoPlus:
                     "default": "Embed in latent",
                     "tooltip": "Ignored. Manager data is embedded whenever a latent is saved."
                 }),
-                **{name: ("IMAGE", {"tooltip": "One reference image to embed when saving a latent with Data enabled."})
+                **{name: ("IMAGE", {"tooltip": "Reference from an older workflow. Use Save Latent+ for new saves."})
                    for name in SCHEMA_REFERENCES},
             },
             "hidden": {
@@ -656,7 +677,7 @@ class SaveVideoPlus:
     FUNCTION = "save_video"
     OUTPUT_NODE = True
     CATEGORY = "FBnodes/Video"
-    DESCRIPTION = "Saves video with H.264 or H.265 codec and quality control. Includes audio and workflow metadata. Data embeds the recipe in the latent, or writes JSON when no latent is connected."
+    DESCRIPTION = "Save video with audio and workflow metadata. Connect filename to Save Latent+ to save a matching latent package."
 
     @staticmethod
     def _patch_embedded_workflow_saved_path(metadata_dict, new_path):
@@ -714,7 +735,7 @@ class SaveVideoPlus:
 
         return patched
 
-    def save_video(self, video, filename_prefix, codec, chroma, crf, save, save_latent, browser_compat=True, auto_play=True, latent=None, manager_data=None, prompt=None, extra_pnginfo=None, exec_start="", custom_encoding=False, recipe_format="Embed in latent", **references):
+    def save_video(self, video, filename_prefix, codec, chroma, crf, save, save_latent, browser_compat=False, auto_play=True, latent=None, manager_data=None, prompt=None, extra_pnginfo=None, exec_start="", custom_encoding=False, recipe_format="Embed in latent", **references):
         # Nothing came in (e.g. Video Review with review off).
         if video is None:
             return {"ui": {}, "result": ("",)}
@@ -1219,7 +1240,7 @@ class SaveVideoPlus:
 
 
 def _load_latent_bundle(path, video_path=None):
-    """Carry the recipe and stills through a single LATENT link, including subgraphs."""
+    """Carry the recipe and references through a single LATENT link, including subgraphs."""
     samples, images, fmt, details = _read_latent_file(path)
     recipe = _video_recipe(video_path) if video_path else _latent_recipe(path)
     samples["fbnodes"] = {"images": images, "manager_data": recipe,
@@ -1236,7 +1257,7 @@ class LoadLatentFile:
     RETURN_NAMES = ("latent",)
     FUNCTION = "load"
     CATEGORY = "FBnodes/Latent"
-    DESCRIPTION = "Load a latent. Connect Get Latent Components+ to access its dimensions, timing, recipe and references."
+    DESCRIPTION = "Select a latent to preview its recipe and references. Connect Get Latent Components+ to use them separately."
 
     def load(self, file_path):
         return (_load_latent_bundle(file_path),)
@@ -1272,7 +1293,7 @@ class GetLatentComponentsPlus:
     FUNCTION = "get_components"
     OUTPUT_NODE = True
     CATEGORY = "FBnodes/Latent"
-    DESCRIPTION = "Extract native MiniMax settings, saved video details, manager data and embedded images from a latent."
+    DESCRIPTION = "Extract size, timing, manager data and reference images, video frames and audio from a latent."
 
     def get_components(self, latent, image_slots="", prompt=None, unique_id=None):
         bundle = latent.get("fbnodes", {}) if latent is not None else {}
@@ -1292,7 +1313,8 @@ class GetLatentComponentsPlus:
         requested = _linked_references(prompt, unique_id, self.MANAGER_OUTPUT_INDEX)
         outputs = _reference_results(images, requested or (), image_slots)
         return {
-            "ui": {"embedded_images": [len(found)], "reference_names": [found], "video_details": [details]},
+            "ui": {"embedded_images": [sum(name.startswith("image_") for name in found)],
+                   "reference_names": [found], "video_details": [details]},
             "result": (latent, info.get("width"), info.get("height"), info.get("frame_count"),
                        info.get("fps"), info.get("duration"), bundle.get("manager_data"), *outputs),
         }
@@ -1373,14 +1395,14 @@ def _recipe_from_tags(tags):
     return extract(prompt, workflow) if callable(extract) else None
 
 
-def _video_recipe(video_path):
+def _video_recipe(video_path, tags=None):
     """Prefer editable sidecars, then the video itself. Never decode frames."""
-    if not video_path:
+    if not video_path and not tags:
         return None
-    stem = os.path.splitext(video_path)[0]
+    stem = os.path.splitext(video_path or "")[0]
     for suffix, reader in ((".latent", _latent_recipe), (".json", _sidecar_recipe)):
         path = stem + suffix
-        if not os.path.isfile(path):
+        if not stem or not os.path.isfile(path):
             continue
         try:
             recipe = reader(path)
@@ -1388,13 +1410,14 @@ def _video_recipe(video_path):
                 return recipe
         except Exception as exc:
             _log(f"Could not read {suffix} recipe: {exc}")
-    if os.path.isfile(video_path):
-        try:
+    try:
+        if tags is None and video_path and os.path.isfile(video_path):
             with av.open(video_path) as container:
                 tags = dict(container.metadata)
+        if tags:
             return _recipe_from_tags(tags)
-        except Exception as exc:
-            _log(f"Could not recover the video recipe: {exc}")
+    except Exception as exc:
+        _log(f"Could not recover the video recipe: {exc}")
     return None
 
 

@@ -27,6 +27,8 @@ They browse files the same way as Load Image+, including previous / next, drag a
 
 - **Save Image+** can pause so you can look before anything is written. Pick the ones to keep, then Send, or Skip, Cancel, or Requeue. If the timer runs out, everything is saved, and picking one pauses the clock. Hover the preview to wipe between your image and a Compare image. A batch can show as a grid
 - **Save Video+** can leave encoding on **auto**, so a video made by Create Video keeps its own settings. If the browser can already play it, you see that file directly. The settings sit under Options
+- **Save Latent+** saves the latent, Prompt Manager recipe and references for a later pass. Type a name or connect `filename` from Save Video+. Use **Load Latent+** and **Get Latent Components+** to unpack it
+- **MiniMax H3 Upscaler+** goes between Load Latent+ and Save Video+. Automatic reads the saved recipe and references. Switch to Manual to change conditioning or supply replacements. The source audio stays intact
 
 ## Video Review
 

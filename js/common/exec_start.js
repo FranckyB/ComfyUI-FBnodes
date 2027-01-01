@@ -5,7 +5,7 @@
 import { app } from "../../../scripts/app.js";
 
 const STAMPED = Symbol.for("fbnodes.execStart");
-const NODE_TYPES = new Set(["SaveImagePlus", "SaveVideoPlus"]);
+const NODE_TYPES = new Set(["SaveImagePlus", "SaveVideoPlus", "SaveLatentPlus"]);
 
 function* allNodes(graph, seen = new Set()) {
     if (!graph || seen.has(graph)) return;

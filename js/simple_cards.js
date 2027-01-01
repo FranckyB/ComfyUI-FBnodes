@@ -9,7 +9,8 @@ import { mountCard } from "./fbui/card.js";
 import { createFileBrowserModal } from "./file_browser.js";
 import { button, helpBadge, ICONS } from "./fbui/controls.js";
 import { chainCallback, el, keepKeyInField } from "./fbui/dom.js";
-import { findWidget, hideInputsInDef } from "./fbui/widgets.js";
+import { findWidget, hideInputsInDef, hideWidget } from "./fbui/widgets.js";
+import { latentInspectorRow } from "./common/latent_inspector.js";
 import { textPanel } from "./common/text_panel.js";
 
 // Prompt Batcher's prompts come from its text input: the typed ones are ghosted.
@@ -49,16 +50,22 @@ function latentFileControl(node, card) {
 
 const FIRST_REFERENCE = 7;
 
+const REFERENCE_GROUPS = [
+    ["image", "IMAGE", Infinity], ["video", "IMAGE", 3],
+    ["video_audio", "AUDIO", 3], ["audio", "AUDIO", 3],
+];
+
 function syncImageOutputs(node) {
     if (!node.outputs) return;
-    // Keep one spare after the last link. Removing only trailing sockets
-    // preserves the position of every reference when a middle link is cut.
-    let last = node.outputs.length - 1;
-    while (last >= FIRST_REFERENCE && !node.outputs[last].links?.length) last--;
-    const length = last + 2;
-    while (node.outputs.length > length) node.removeOutput(node.outputs.length - 1);
-    while (node.outputs.length < length) {
-        node.addOutput(`image_${node.outputs.length - FIRST_REFERENCE + 1}`, "IMAGE");
+    // Append only at the end. LiteGraph updates link indices on removal.
+    for (const [prefix, type, limit] of REFERENCE_GROUPS) {
+        const slots = node.outputs.slice(FIRST_REFERENCE).filter(slot =>
+            slot.name.slice(0, slot.name.lastIndexOf("_")) === prefix);
+        let last = slots.length - 1;
+        while (last >= 0 && !slots[last].links?.length) last--;
+        const count = Math.min(limit, last + 2);
+        while (slots.length > count) node.removeOutput(node.outputs.indexOf(slots.pop()));
+        for (let i = slots.length; i < count; i++) node.addOutput(prefix + "_" + (i + 1), type);
     }
     const order = findWidget(node, "image_slots");
     if (order) order.value = node.outputs.slice(FIRST_REFERENCE).map(slot => slot.name).join(",");
@@ -120,7 +127,7 @@ const LATENT_COMPONENTS = [
     latentDetailRow("minimax", "Native", latentTime),
     latentDetailRow("video", "Video", latentSize),
     latentDetailRow("video", "Time", latentTime),
-    { label: "Images", widgets: ["image_slots"], control: embeddedImageCount },
+    { label: "References", widgets: ["image_slots"], control: embeddedImageCount },
 ];
 
 const CARDS = {
@@ -147,6 +154,10 @@ const CARDS = {
     SwitchAnyBool: [{ widget: "condition", label: "Condition", offText: "false", onText: "true" }],
     OutpaintStitch: [{ widget: "tone_match", label: "Tone match" }],
     OutpaintH3Prepare: [{ widget: "megapixels", label: "Megapixels", suffix: "MP" }],
+    SaveLatentPlus: [{ widget: "filename", kind: "text", label: "Filename", info: [
+        ["%date% %time%", "Current date and time"], ["%width% %height%", "Latent dimensions when known"],
+        ["%elapsed%", "Elapsed seconds"],
+    ] }],
     LoadLatentFile: LATENT_FILE,
     GetLatentComponentsPlus: LATENT_COMPONENTS,
     LoadLTXLatentFile: LATENT_FILE,
@@ -178,7 +189,8 @@ const MIN_WIDTHS = {
     SwitchAnyBool: 190,
     OutpaintStitch: 190,
     OutpaintH3Prepare: 200,
-    LoadLatentFile: 240,
+    LoadLatentFile: 420,
+    SaveLatentPlus: 340,
     GetLatentComponentsPlus: 280,
     LoadLTXLatentFile: 240,
     VACEStitcher_Options: 260,
@@ -191,17 +203,31 @@ app.registerExtension({
         if (!rows) return;
         hideInputsInDef(nodeData, rows.flatMap((row) => row.pair ?? row.widgets ?? (row.widget ? [row.widget] : [])));
         chainCallback(nodeType.prototype, "onNodeCreated", function () {
-            const card = mountCard(this, { minWidth: MIN_WIDTHS[nodeData.name] ?? 200, rows });
+            if (nodeData.name === "SaveLatentPlus") {
+                hideWidget(findWidget(this, "exec_start"));
+                helpBadge(this, [
+                    "Connect filename from Save Video+ or type a name under the output folder. Preview-only video saves skip the package.",
+                    "Use the first two images for first and last frames. Pair video soundtracks by slot number. Reference video frames retain their original precision and can make large files.",
+                    "Thumbnail is optional. Otherwise a connected saved video supplies the cover.",
+                ]);
+            }
+            const card = mountCard(this, {
+                minWidth: MIN_WIDTHS[nodeData.name] ?? 200,
+                rows: nodeData.name === "LoadLatentFile" ? [...rows, latentInspectorRow()] : rows,
+            });
             if (nodeData.name === "LoadLatentFile") {
-                helpBadge(this, ["Connect latent to Get Latent Components+ to read the size, timing, manager data and embedded images. You can pass this single connection into a subgraph."]);
+                helpBadge(this, [
+                    "Choose a file to inspect its saved recipe and references before running. Click an image to enlarge it. Video previews show the first frame.",
+                    "Connect latent directly to MiniMax H3 Upscaler+ or use Get Latent Components+ for separate outputs. Use Prompt Manager to edit the recipe.",
+                ]);
             }
             if (nodeData.name === "GetLatentComponentsPlus") {
                 helpBadge(this, [
                     "Connect latent from Load Latent+ or Get Video Components+. You can wire the image outputs before running the workflow.",
                     "Video shows the saved clip settings. When they differ or are unavailable, H3 shows the size and frame count from the MiniMax latent at its native 24 fps.",
                     "Connect frame_count to MiniMax length. For an upscale, use the target dimensions for conditioning. Width and height here describe the source latent.",
-                    "When the node runs, Images shows how many reference images the file contains. Run it again after changing files to refresh the count.",
-                    "Connecting image_1 reveals image_2, and so on. Missing images return None. Use optional inputs that accept missing images.",
+                    "Connect a reference output to reveal the next one. Missing references return None. Video outputs are frame batches. Match video_audio to video by number.",
+                    "image_1 and image_2 correspond to the first two saved images. Use them for first and last frames.",
                 ]);
             }
             // The received prompts become the typed ones, so they stay to reuse

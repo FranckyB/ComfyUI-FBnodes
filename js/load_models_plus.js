@@ -17,40 +17,15 @@ import { app } from "../../scripts/app.js";
 import { mountCard } from "./fbui/card.js";
 import { chainCallback } from "./fbui/dom.js";
 import { findWidget, hideInputsInDef } from "./fbui/widgets.js";
+import { compareModelPaths, folderOf, stem } from "./common/model_paths.js";
 
 const MODEL_WIDGETS = { LoadCheckpointPlus: "ckpt_name", LoadDiffusionModelPlus: "unet_name", LoadLoraPlus: "lora_name" };
 const MODEL_LABELS = { ckpt_name: "Checkpoint", unet_name: "Model", lora_name: "LoRA" };
 // The inputs these nodes hide behind the card, promotion aside.
 const FINDABLE = new Set(["filter", "ckpt_name", "unet_name", "lora_name", "strength_model"]);
-const EXTENSION = /\.(safetensors|ckpt|pt|bin|pth|gguf|sft)$/i;
 // What earlier versions stored as the value: a display label.
 const OLD_HEADER = /^----(.*)----$/;
 const OLD_COUNT = /^(.*) \(\d+\)$/;
-
-const parts = (path) => String(path).split(/[\\/]/);
-const stem = (path) => parts(path).pop().replace(EXTENSION, "");
-
-function compareModelPaths(left, right) {
-    const a = parts(left);
-    const b = parts(right);
-    const fileA = a.pop();
-    const fileB = b.pop();
-    // Compare folders separately so a parent's files precede its subfolders.
-    for (let i = 0; i < Math.min(a.length, b.length); i++) {
-        const order = a[i].localeCompare(b[i]);
-        if (order) return order;
-    }
-    return a.length - b.length || fileA.localeCompare(fileB);
-}
-
-// The folder a path sits in, below the folders every model shares.
-function folderOf(path, values) {
-    const dirs = parts(path).slice(0, -1);
-    let shared = 0;
-    const others = values.map((value) => parts(value).slice(0, -1));
-    while (shared < dirs.length && others.every((other) => other[shared] === dirs[shared])) shared++;
-    return dirs.slice(shared).join(" / ");
-}
 
 const splitTerms = (raw) => String(raw || "").toLowerCase().replace(/\band\b/g, " ").split(/[\s,]+/).filter(Boolean);
 
@@ -81,6 +56,11 @@ function setupNode(node, name) {
         set(next) {
             values = next;
             if (internal) return;
+            // R spreads the live combo options onto the subgraph widget after
+            // filtering. Keep the card's visibility local to the source combo.
+            if (Object.hasOwn(this, "surfaces")) {
+                Object.defineProperty(this, "surfaces", { enumerable: false });
+            }
             all = [...(Array.isArray(next) ? next : [])];
             queueMicrotask(applyFilter);
         },

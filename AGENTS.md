@@ -35,7 +35,7 @@ Reserve `test/` for personal work. Add automated regressions exclusively under `
 - `python -m unittest discover -s tests -p 'test_*.py'`
 - `node --test tests/*.test.mjs`
 
-Verify each conversion preserves `widgets_values` through configure and serialize using fixtures. Check Classic and Nodes 2.0. Maintainers verify saved workflows. Never access `user/`.
+Verify each conversion preserves `widgets_values` through configure and serialize using fixtures. Check Classic and Nodes 2.0. You may read saved workflows and other files in `ComfyUI-Dev/user/` for the task. Keep that directory read-only.
 
 ## Commits and Pull Requests
 
