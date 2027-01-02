@@ -3,17 +3,19 @@
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 import { mountCard } from "../fbui/card.js";
+import { isGroupHeader } from "../fbui/card_math.js";
 import { notifyChange, toast } from "../fbui/comfy.js";
 import { button, helpBadge, ICONS, segmented } from "../fbui/controls.js";
 import { chainCallback, el } from "../fbui/dom.js";
-import { confirm, modalOpen, openModal, openViewer } from "../fbui/modal.js";
-import { T, ROW_GAP, themePackElement } from "../fbui/theme.js";
+import { confirm, modalOpen, openViewer } from "../fbui/modal.js";
+import { T, themePackElement } from "../fbui/theme.js";
 import { makeScrub, scrubSteps } from "../fbui/scrub.js";
 import { findWidget, hideInputsInDef, hideWidget, widgetLinked } from "../fbui/widgets.js";
 import { previewUrl, getMediaRoots } from "../path_browser.js";
 import { clipLabel, clipTooltip, parseClips, pickClips } from "./clips.js";
+import { projectControl } from "./h3_projects.js";
 import { itemList } from "./item_list.js";
-import { showContents } from "./latent_inspector.js";
+import { inspectLatent } from "./latent_inspector.js";
 import { mediaPreview, openInSystemPlayer } from "./load_plus.js";
 
 export const stitchQualitySetting = {
@@ -29,20 +31,6 @@ export const stitchQualitySetting = {
 function defaultQuality() {
     const value = app.ui.settings.getSettingValue(stitchQualitySetting.id);
     return stitchQualitySetting.options.includes(value) ? value : stitchQualitySetting.defaultValue;
-}
-
-async function inspect(path, source) {
-    try {
-        const response = await api.fetchApi("/fbnodes/path-browser/latent-info?" + new URLSearchParams({ path }));
-        if (!response.ok) throw new Error();
-        const body = el("div");
-        body.style.cssText = `display:flex;flex-direction:column;gap:${ROW_GAP}px;min-width:0;width:100%`;
-        showContents(body, path, await response.json());
-        openModal({ body, title: clipLabel({ file: path }), width: 560, source,
-            onClose: () => body.querySelector("video")?.pause() });
-    } catch {
-        toast("Could not open the latent recipe.", { severity: "warn" });
-    }
 }
 
 // Change only the submitted copy. No edits to the user's selected run mode,
@@ -157,6 +145,7 @@ function batchList(node, card) {
         }, true);
     } });
     card.reloadProject = reload;
+    card.batchBusy = () => !!(job || running || selecting);
     const clear = button("Clear list", { grow: true, onClick: async () => {
         if (!list.entries.length || !await confirm({ title: "Clear list", message: "Remove all drafts from this list? Saved takes stay on disk.", confirmText: "Clear" })) return;
         list.entries.length = 0;
@@ -323,7 +312,7 @@ function batchList(node, card) {
     function clipInfo(entry) {
         const state = approvals.get(entry.file) ?? {};
         const recipe = button("", { icon: ICONS.info, small: true,
-            title: state.error || "View draft, prompt, references and continuity", onClick: () => inspect(entry.file, card.root) });
+            title: state.error || "View draft, prompt, references and continuity", onClick: () => inspectLatent(entry.file, card.root) });
         if (state.error) recipe.style.color = T.dangerInk;
         return recipe;
     }
@@ -412,6 +401,10 @@ function batchList(node, card) {
     function update({ detail }) {
         if (detail.project !== project || String(node.id) !== detail.node_id.split(":").at(-1)) return;
         if (detail.graph_id && (node.graph?.rootGraph ?? node.graph)?.id !== detail.graph_id) return;
+        if (detail.status === "Warning") {
+            toast(detail.message, { severity: "warn", life: 10000 });
+            return;
+        }
         if (detail.status === "Refresh") {
             running = null;
             reload();
@@ -438,10 +431,12 @@ function batchList(node, card) {
         running = null;
         if (result.movie) job = null;
         reload();
+        if (result.warning) toast(result.warning, { severity: "warn", life: 10000 });
         toast(result.movie ? "Stitch saved. Press play beside Stitch to watch it." :
             result.generated ? "Approved takes saved to " + project : "All selected takes are already approved.");
     });
     return { element: list.element, sync(values) {
+        if (card.applyingProject) return;
         mode = values.run_mode;
         quality.value = values.stitch_quality ?? "Standard";
         quality.disabled = widgetLinked(node, "stitch_quality");
@@ -493,11 +488,17 @@ function passRow(stage) {
 
 export function registerBatch(nodeType, nodeData, singleRows) {
     const modes = ["Pass 1", "Both", "Pass 2"];
+    const options = [
+        { group: "passes", label: "Upscale passes" },
+        passRow(1), passRow(2),
+        ...singleRows.filter(row => row.group === "presets"
+            && !["steps", "denoise"].includes(row.widget) && !row.pair?.includes("seed")),
+        { widget: "attach_workflow", group: "presets", label: "Attach Workflow",
+            title: "Keep the original workflow in each new video. Drag it into ComfyUI to reopen the workflow. Stitches use the first enabled clip." },
+        ...singleRows.filter(row => ["models", "upsamplers"].includes(row.group)),
+    ];
     const rows = [
-        { widget: "project", label: "Project",
-            info: ["Saved under output/H3 Upscales. Use the same name to resume approvals or a new name to start fresh."],
-            button: { text: "", icon: ICONS.refresh, title: "Reload project takes and stitches from disk",
-                onClick: (_, card) => card.reloadProject() } },
+        { widgets: ["project"], label: "Project", control: (node, card) => projectControl(node, card, nodeData.input) },
         { widgets: ["run_mode"], label: "Run", control(node, card) {
             const picker = segmented(modes.map(value => ({ value })), { onPick: value => card.setWidget("run_mode", value) });
             return { element: picker.root, sync: values => picker.set(values.run_mode) };
@@ -506,10 +507,8 @@ export function registerBatch(nodeType, nodeData, singleRows) {
             title: "Preview shows sampling progress. Review lets you approve each finished clip." },
         { widget: "timeout", label: "Timeout", suffix: "s", when: v => !!v.review,
             info: ["Timeout stops the batch and keeps earlier approvals. Set 0 to wait indefinitely."] },
-        { group: "passes", label: "Upscale passes" },
-        passRow(1), passRow(2),
-        ...singleRows.filter(row => ["models", "upsamplers", "presets"].includes(row.group)
-            && !["steps", "denoise"].includes(row.widget) && !row.pair?.includes("seed")),
+        { group: "options", label: "Options" },
+        ...options.map(row => isGroupHeader(row) ? { ...row, inGroup: "options" } : row),
         { panel: batchList, widgets: ["clip_list", "stitch_quality"], height: 258, grow: true },
     ];
     const hidden = ["stitch", "audio_fade"];
@@ -530,6 +529,7 @@ export function registerBatch(nodeType, nodeData, singleRows) {
         });
         mountCard(this, { minWidth: 540, rows });
         helpBadge(this, [
+            "Click the project name to open a saved project or create one from this node. Update project saves settings and the draft list. The refresh button reloads takes and stitches.",
             "Add draft latents and drag them into playback order. Click the info icon to check the saved prompt and references.",
             "Run Pass 1 first or Both for two passes. Pass 2 refines the approved first pass. Include each keystone so it can run before its children.",
             "Preview shows sampling progress using your latent preview settings. Turn it off to skip preview decoding for this node.",

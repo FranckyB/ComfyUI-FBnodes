@@ -5,8 +5,8 @@ import { notifyChange } from "./fbui/comfy.js";
 import { helpBadge, info, toggleSwitch } from "./fbui/controls.js";
 import { chainCallback, el } from "./fbui/dom.js";
 import { makeScrub, scrubSteps } from "./fbui/scrub.js";
-import { comboValues, findWidget, hideInputsInDef } from "./fbui/widgets.js";
-import { modelMenu } from "./common/model_paths.js";
+import { findWidget, hideInputsInDef } from "./fbui/widgets.js";
+import { fileRow, filterRow } from "./common/h3_files.js";
 import { registerBatch, stitchQualitySetting } from "./common/h3_batch.js";
 
 const OVERRIDES = [
@@ -97,57 +97,7 @@ function modeTarget(node, card) {
     } };
 }
 
-const FILTERS = { models: "filter_h3", upsamplers: "filter_upsamplers" };
-
-function filterRow(group) {
-    return { widget: FILTERS[group], group, label: "File Filter", offText: "All files", onText: "MiniMax / H3",
-        title: "Filter files in this section by folder or filename." };
-}
-
-function menuFiles(paths, narrow, current) {
-    return paths.filter(path => path !== "None" && path !== "(select a file)" &&
-        (!narrow || path === current || /minimax|h3/i.test(path)));
-}
-
-function fileRow(name, label, group) {
-    return { widgets: [name], label, group, control(node, card) {
-        const widget = findWidget(node, name);
-        const select = el("select", "fbui-select");
-        let previous, filtered, selected;
-        function sync() {
-            const paths = comboValues(widget);
-            const narrow = findWidget(node, FILTERS[group])?.value !== false;
-            const current = widget.value;
-            if (paths === previous && narrow === filtered && selected === current) return;
-            previous = paths;
-            filtered = narrow;
-            selected = current;
-            const pinned = paths.filter(path => path === "None" || path === "(select a file)");
-            const files = menuFiles(paths, narrow, current);
-            // Keep a custom selection visible even if it lives outside the filtered folders.
-            if (current && !pinned.includes(current) && !files.includes(current)) files.push(current);
-            const list = document.createDocumentFragment();
-            for (const value of pinned) list.append(new Option(value, value));
-            let heading;
-            for (const item of modelMenu(files)) {
-                if (item.folder && heading?.label !== item.folder) {
-                    heading = el("optgroup");
-                    heading.label = item.folder;
-                    list.append(heading);
-                }
-                const option = new Option(item.label, item.value);
-                option.title = item.value;
-                (item.folder ? heading : list).append(option);
-            }
-            select.replaceChildren(list);
-            select.value = current;
-            select.title = current;
-        }
-        select.addEventListener("pointerdown", sync);
-        select.addEventListener("change", () => card.setWidget(name, select.value));
-        return { element: select, sync };
-    } };
-}
+const use2D = values => values.upscale_method === "2D";
 
 const ROWS = [
     { widgets: ["mode", "megapixels"], label: "Mode", control: modeTarget },
@@ -170,7 +120,12 @@ const ROWS = [
         when: (values, node) => values.turbo_lora !== "None" || linked(node, "turbo_lora") },
     { group: "upsamplers", label: "Upsamplers" },
     filterRow("upsamplers"),
-    fileRow("upscaler", "Upscaler", "upsamplers"),
+    { widget: "upscale_method", label: "Method", group: "upsamplers", kind: "segment",
+        info: ["Select matching 3D or 2D weights in models/latent_upscale_models. Each method remembers its own file."] },
+    fileRow("upscaler", "Upscaler", "upsamplers", values => !use2D(values)),
+    fileRow("upscaler_2d", "Upscaler", "upsamplers", use2D),
+    { widget: "sharpness", label: "Sharpness", group: "upsamplers", when: use2D,
+        info: ["1 stays closest to the draft. 6 adds the most detail. Older 2D models without sharpness conditioning ignore this setting."] },
     fileRow("refiner", "Refiner LoRA", "upsamplers"),
     { widget: "refiner_strength", label: "Strength", group: "upsamplers",
         when: (values, node) => values.refiner !== "None" || linked(node, "refiner") },

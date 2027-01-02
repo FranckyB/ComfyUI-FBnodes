@@ -1,9 +1,12 @@
 """On-disk H3 takes and pass planning. The clip list always stays in edit order."""
 
+from graphlib import CycleError, TopologicalSorter
 import hashlib
+import json
 from pathlib import Path
 import re
 import tempfile
+import threading
 
 
 def project_dir(output, name):
@@ -18,6 +21,101 @@ def inside(root, *parts):
     if path.resolve() != path or not path.is_relative_to(root):
         raise ValueError("Batch output must stay inside the project folder without symlinks.")
     return path
+
+
+PRESET_FILE = "project.json"
+_PROJECT_LOCK = threading.Lock()
+
+
+def list_projects(output):
+    root = inside(Path(output).resolve(), "H3 Upscales")
+    if not root.is_dir():
+        return []
+    projects = []
+    for folder in root.iterdir():
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            if project_dir(output, folder.name) != folder:
+                continue
+            preset = inside(folder, PRESET_FILE)
+        except ValueError:
+            continue
+        projects.append({"name": folder.name, "has_preset": preset.is_file()})
+    return sorted(projects, key=lambda project: project["name"].casefold())
+
+
+def _validate_preset(preset, fields):
+    if not isinstance(preset, dict) or preset.get("version") != 1:
+        raise ValueError("Unsupported H3 project preset version.")
+    settings, clips = preset.get("settings"), preset.get("clips")
+    # Projects saved before workflow attachment stay opted out.
+    if isinstance(settings, dict) and "attach_workflow" in fields:
+        settings = {"attach_workflow": False, **settings}
+    if not isinstance(settings, dict) or settings.keys() != fields.keys():
+        raise ValueError("The project preset does not match the batch settings.")
+    for key, spec in fields.items():
+        kind, options = spec[0], spec[1] if len(spec) > 1 else {}
+        value = settings[key]
+        if kind == "BOOLEAN":
+            valid = type(value) is bool
+        elif kind in ("INT", "FLOAT"):
+            valid = (type(value) in (int, float) and (kind != "INT" or type(value) is int)
+                     and options["min"] <= value <= options["max"])
+        else:
+            # Preserve filenames even when the project is opened on a different machine.
+            valid = isinstance(value, str) and bool(value) and len(value) <= 4096
+            if key in ("run_mode", "stitch_quality", "upscale_method", "sampler_name", "scheduler"):
+                valid = valid and value in kind and value != "Stitch only"
+        if not valid:
+            raise ValueError(f"Invalid project setting {key}.")
+    if not isinstance(clips, list):
+        raise ValueError("Invalid project clip list.")
+    for clip in clips:
+        if (not isinstance(clip, dict) or set(clip) != {"file", "source", "enabled"}
+                or not isinstance(clip["file"], str) or not clip["file"].lower().endswith(".latent")
+                or clip["source"] not in ("input", "output", "custom")
+                or type(clip["enabled"]) is not bool):
+            raise ValueError("Invalid project clip.")
+    return {"version": 1, "settings": settings, "clips": clips}
+
+
+def read_project(output, name, fields):
+    folder = project_dir(output, name)
+    path = inside(folder, PRESET_FILE)
+    result = {"name": folder.name, "exists": folder.is_dir(), "revision": None, "preset": None}
+    if path.exists():
+        if not path.is_file() or path.stat().st_size > 4 * 1024 * 1024:
+            raise ValueError("Invalid H3 project preset file.")
+        raw = path.read_bytes()
+        result["preset"] = _validate_preset(json.loads(raw), fields)
+        result["revision"] = hashlib.sha256(raw).hexdigest()
+    return result
+
+
+def save_project(output, name, fields, preset, *, create, revision):
+    folder = project_dir(output, name)
+    preset = _validate_preset(preset, fields)
+    raw = json.dumps(preset, indent=2, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(raw) > 4 * 1024 * 1024:
+        raise ValueError("Project preset is too large.")
+    with _PROJECT_LOCK:
+        if create:
+            if folder.exists():
+                raise FileExistsError("A project with that name already exists. Open it or choose a new name.")
+            folder.mkdir(parents=True)
+        else:
+            existing = read_project(output, name, fields)
+            if not existing["exists"] or existing["revision"] != revision:
+                raise FileExistsError("This project changed on disk. Reopen it or create a new project.")
+        # Publish only a complete preset. Never replace takes, selections or stitches.
+        path = inside(folder, PRESET_FILE)
+        with tempfile.TemporaryDirectory(dir=folder) as tmp:
+            staged = Path(tmp) / PRESET_FILE
+            staged.write_bytes(raw)
+            staged.replace(path)
+        return {"name": folder.name, "exists": True, "preset": preset,
+                "revision": hashlib.sha256(raw).hexdigest()}
 
 
 def latest_stitches(project):
@@ -149,52 +247,95 @@ def resolve_link(draft, links, role, output, drafts):
     return None
 
 
-def pass_order(drafts, stage, links, takes, redo):
-    """Schedule keystones before their dependents, even for a reordered timeline."""
-    order, visiting = [], set()
+def _pending_retake(path, stage, takes, redo):
+    # A mark identifies one published take. It expires as soon as the
+    # selection changes, including partway through a batch.
+    current = takes[path][stage]
+    return current is not None and redo.get(path, {}).get(str(stage)) == str(current)
 
-    def visit(path):
-        current = takes[path][stage]
-        if current and redo.get(path, {}).get(str(stage)) != str(current):
-            return
-        if path in order:
-            return
-        if path in visiting:
-            raise ValueError(f"Circular keystone links at {path.name}.")
+
+def pass_order(drafts, stage, links, takes, redo):
+    """Render ready shots in timeline order, resolving saved links per pass."""
+    pending = {}
+    for path in drafts:
+        if takes[path][stage] and not _pending_retake(path, stage, takes, redo):
+            continue
         if stage == 2 and not takes[path][1]:
             raise ValueError(f"{path.name} needs an approved Pass 1. Run Pass 1 or Both first.")
-        visiting.add(path)
         key = links[path].get("keystone")
-        if key in links:
-            visit(key)
-        elif key and not takes[key][stage]:
+        if key and key not in drafts and not takes[key][stage]:
             raise ValueError(f"{path.name} needs Pass {stage} of keystone {key.name}. "
                              "Add the keystone to the batch or upscale it in this project first.")
-        visiting.remove(path)
-        order.append(path)
+        pending[path] = links[path]
 
-    for draft in drafts:
-        visit(draft)
+    # Resolve only explicit draft links. Inferred reverse holds would make
+    # every continuation wait on its own successor.
+    deps = {p: {other for other in refs.values() if other in pending} for p, refs in pending.items()}
+    while True:
+        try:
+            plan = TopologicalSorter(deps)
+            plan.prepare()
+            break
+        except CycleError as exc:
+            # Release an optional hold within the cycle, never a keystone
+            # or a shot outside the cycle. Prefer keeping Before over After.
+            cycle = exc.args[1]
+            edges = [(child, parent) for parent, child in zip(cycle, cycle[1:])
+                     if pending[child].get("keystone") != parent]
+            if not edges:
+                raise ValueError(f"Circular keystone links at {cycle[0].name}.") from exc
+            child, parent = min(edges, key=lambda edge: pending[edge[0]].get("before") == edge[1])
+            deps[child].remove(parent)
+
+    order = []
+    positions = {path: i for i, path in enumerate(drafts)}
+    ready = set()
+    while plan.is_active():
+        ready.update(plan.get_ready())
+        path = min(ready, key=positions.get)
+        ready.remove(path)
+        order.append(path)
+        plan.done(path)
     return order
 
 
-def context_for(path, stage, drafts, records, links, takes):
-    """Follow explicit links, plus the inverse hold recorded by an adjacent shot."""
+def context_for(path, stage, drafts, records, links, takes, redo, *, warn=None):
+    """Respect the draft's opening. A continuation can also match its successor."""
     record = dict(records[path])
     paths = dict(links[path])
-    index = drafts.index(path)
-    for delta, role, edge, reverse, opposite in (
-        (-1, "before", "head", "after", "tail"), (1, "after", "tail", "before", "head")
-    ):
-        if record.get(role) or not 0 <= index + delta < len(drafts):
-            continue
-        adjacent = drafts[index + delta]
-        if links[adjacent].get(reverse) == path and takes[adjacent][stage]:
-            count = records[adjacent].get(opposite)
+    # An insert points to its destination, never the other way around.
+    # Only extend the ending when the next shot continues it.
+    following = drafts.index(path) + 1
+    if not record.get("after") and following < len(drafts):
+        adjacent = drafts[following]
+        if links[adjacent].get("before") == path and takes[adjacent][stage]:
+            count = records[adjacent].get("head")
             if count:
-                paths[role] = adjacent
-                record[role] = adjacent.name
-                record[edge] = count
+                paths["after"] = adjacent
+                record["after"] = adjacent.name
+                record["tail"] = count
+                redraw = records[adjacent].get("head_redraw")
+                if redraw:
+                    record["tail_redraw"] = redraw
+    # A saved role alone makes apply_context lock the draft samples, even
+    # without a source. Release the entire edge when its take is unavailable.
+    for role, edge in (("before", "head"), ("after", "tail")):
+        if not record.get(role):
+            continue
+        other = paths.get(role)
+        if other and takes[other][stage]:
+            if not _pending_retake(other, stage, takes, redo):
+                continue
+        elif warn:
+            missing = f"has no approved Pass {stage} take" if other else "was not found"
+            warn(f"{path.name} · Pass {stage} · {role.title()} clip {record[role]} {missing}. "
+                 f"Skipping the {role.title()} hold. Upscale that clip first to use it.")
+        paths.pop(role, None)
+        record.pop(role)
+        record[edge] = 0
+        record.pop(edge + "_redraw", None)
+        if isinstance(record.get("folders"), dict):
+            record["folders"] = {k: v for k, v in record["folders"].items() if k != role}
     sources = {role: takes[other][stage] for role, other in paths.items() if other and takes[other][stage]}
     if record.get("keystone") and "keystone" not in sources:
         raise ValueError(f"Upscale keystone {record['keystone']} to Pass {stage} first.")

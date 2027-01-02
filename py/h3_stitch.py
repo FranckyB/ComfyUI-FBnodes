@@ -57,30 +57,91 @@ def same_shot(name, path):
     return bool(re.fullmatch(re.escape(name[:-7]) + r"_Upscale(?:_\d{5,})?\.latent", actual))
 
 
-def join_length(left, right):
-    """A held section belongs to both shots, even when only the insert recorded the link."""
+def join_plan(left, right):
+    """Return the shared duration and the first incoming frame inside it."""
     a, b = left["links"], right["links"]
-    held = 0
-    if same_shot(a.get("after"), right["path"]):
-        held = a.get("tail", 0)
-    elif same_shot(b.get("before"), left["path"]):
-        held = b.get("head", 0)
-    if type(held) is not int or held < 0 or held > min(left["frames"], right["frames"]):
-        raise ValueError("Invalid H3 overlap. Check the linked clips or disable Saved overlaps.")
-    if held:
-        removed = left["frames"] - left["end"] + right["start"]
-        return max(0, held - removed)
-    return min(left["blend"], left["end"] - left["start"] - 1, right["end"] - right["start"] - 1)
+    after = same_shot(a.get("after"), right["path"])
+    before = same_shot(b.get("before"), left["path"])
+    # Both sides can name one another after retakes. The new take points
+    # to the actual selected folder, while the older take names a past one.
+    if after and before:
+        folders = b.get("folders")
+        folder = folders.get("before") if isinstance(folders, dict) else None
+        if isinstance(folder, str) and Path(left["path"]).parent.as_posix().endswith("/" + folder):
+            after = False
+    if after or before:
+        links, edge = (a, "tail") if after else (b, "head")
+        held = links.get(edge, 0)
+        placement = links.get(edge + "_redraw")
+        redraw = 17 if placement else 0
+        if (type(held) is not int or held < 0 or placement not in (None, "First 17", "Last 17")
+                or held + redraw > min(left["frames"], right["frames"])):
+            raise ValueError("Invalid H3 overlap. Check the linked clips.")
+        if held:
+            removed = left["frames"] - left["end"] + right["start"]
+            overlap = max(0, held + redraw - removed)
+            # H3 blends adjacent decode windows at the edges of the hold.
+            # Cut halfway through the remaining held frames, excluding redraws,
+            # so the incoming clip plays its own transition into new motion.
+            first = (17 if placement == "First 17" else 0) - right["start"]
+            last = min(overlap, max(0, first + held))
+            first = min(overlap, max(0, first))
+            return overlap, (first + last) // 2
+    return 0, 0
+
+
+def saved_spans(shots):
+    """Split each complete hold at the Batch cut. End points are exclusive."""
+    spans = [{"start": 0, "end": shot["frames"]} for shot in shots]
+    for i in range(1, len(shots)):
+        overlap, cut = join_plan(shots[i - 1], shots[i])
+        spans[i - 1]["end"] -= overlap - cut
+        spans[i]["start"] = cut
+    return spans
+
+
+def edit_spans(shots, edits):
+    """Apply Clip Stitcher overrides once, leaving untouched joins to Batch assembly."""
+    if not any(edits) and not any(shot["blend"] for shot in shots[:-1]):
+        return  # Identical to Batch, including audio across back-to-back holds.
+    defaults = saved_spans(shots)
+    for shot, span, edit in zip(shots, defaults, edits):
+        end = min(shot["frames"], max(1, int(edit.get("end", span["end"]))))
+        start = max(0, int(edit.get("start", span["start"])))
+        # A new neighbour can move an automatic point past a manual one.
+        # Give the edited edge priority and keep at least one frame.
+        start = min(start, shot["frames"] - 1)
+        if "end" in edit:
+            start = min(start, end - 1)
+        shot.update(start=start, end=max(start + 1, end))
+
+    lengths = [shot["end"] - shot["start"] for shot in shots]
+    for i in range(1, len(shots)):
+        left, right = shots[i - 1], shots[i]
+        # Keep the full overlap for the original audio crossfade only if both
+        # visible cut points still match. A manual join uses the exact bounds.
+        shared = left["frames"] - defaults[i - 1]["end"] + defaults[i]["start"]
+        if (not left["blend"] and left["end"] == defaults[i - 1]["end"]
+                and right["start"] == defaults[i]["start"]
+                and min(left["frames"] - left["start"], right["end"]) >= shared):
+            left["end"] = left["frames"]
+            right["start"] = 0
+        else:
+            right["dissolve"] = max(0, min(left["blend"], lengths[i - 1] - 1, lengths[i] - 1))
 
 
 def timeline(shots):
     cursor = 0
     for i, shot in enumerate(shots):
         length = shot["end"] - shot["start"]
-        overlap = join_length(shots[i - 1], shot) if i else 0
+        if "dissolve" in shot:
+            overlap, cut = shot["dissolve"], 0
+        else:
+            overlap, cut = join_plan(shots[i - 1], shot) if i else (0, 0)
         if length <= 0 or overlap > length or (i and overlap > cursor - shots[i - 1]["offset"]):
-            raise ValueError("Trim leaves too few frames for this join. Shorten the trim or disable Saved overlaps.")
+            raise ValueError("Trim leaves too few frames for this join. Shorten the trim.")
         shot["overlap"] = overlap
+        shot["cut"] = cut
         shot["offset"] = cursor - overlap
         cursor += length - overlap
     return cursor
@@ -107,8 +168,8 @@ def fade_edge(data, count, first):
 
 
 def assemble(shots, decode, audio_fade, *, write_frames=None):
-    """Stream hard cuts to a file or assemble an editable, full-precision VIDEO."""
-    if write_frames and any(s["blend"] or s["fade_in"] for s in shots):
+    """Stream to a file or assemble an editable, full-precision VIDEO."""
+    if write_frames and (shots[-1]["blend"] or shots[0]["fade_in"]):
         raise ValueError("Streaming H3 cuts only supports saved overlaps.")
     total = timeline(shots)
     frames = waveform = None
@@ -129,18 +190,22 @@ def assemble(shots, decode, audio_fade, *, write_frames=None):
         start, end = shot["start"], shot["end"]
         offset = shot["offset"]
         stop = offset + end - start
-        blend = shots[index - 1]["blend"] if index else 0
+        cut = shot["cut"]
         if write_frames:
-            # Exactly the same midpoint cuts as put_clip(..., dissolve=0).
-            # Keep the audio timeline for crossfades, release each video immediately.
-            following = shots[index + 1]["overlap"] if index + 1 < len(shots) else 0
-            first_frame = start + shot["overlap"] // 2
-            stop_frame = end - following + following // 2
+            following = shots[index + 1] if index + 1 < len(shots) else None
+            first_frame = start + cut
+            stop_frame = end - (following["overlap"] - following["cut"] if following else 0)
             if stop_frame <= first_frame:
                 raise ValueError("Overlapping neighbours leave no frames in this shot.")
             write_frames(images[first_frame:stop_frame], rate, audio.shape[-1])
         else:
-            put_clip(frames[offset:stop], images[start:end].detach().cpu(), shot["overlap"], blend)
+            blend = shot.get("dissolve", 0)
+            if blend:
+                weights = torch.linspace(0, 1, blend + 2, dtype=frames.dtype)[1:-1]
+                frames[offset:offset + blend].lerp_(images[start:start + blend].detach().cpu(),
+                                                    weights.view(blend, 1, 1, 1))
+            skip = cut + blend
+            frames[offset + skip:stop].copy_(images[start + skip:end].detach().cpu())
 
         # Convert absolute positions, avoiding accumulated rounding drift. H3's
         # 40 Hz audio stream can decode a fraction of a frame short or long.
@@ -151,7 +216,7 @@ def assemble(shots, decode, audio_fade, *, write_frames=None):
         audio = audio[src:src + last - first]
         if len(audio) < last - first:
             audio = torch.cat([audio, audio.new_zeros((last - first - len(audio), *audio.shape[1:]))])
-        put_clip(waveform[first:last], audio, shared, round(audio_fade * rate))
+        put_clip(waveform[first:last], audio, shared, shared if shot.get("dissolve") else round(audio_fade * rate))
         del images, sound, audio
 
     for shot, field, first in ((shots[0], "fade_in", True), (shots[-1], "blend", False)):

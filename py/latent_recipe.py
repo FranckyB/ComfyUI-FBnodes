@@ -48,6 +48,9 @@ def recipe_preview(recipe):
         for edge in ("head", "tail"):
             if type(links.get(edge)) is int and links[edge] > 0:
                 continuity[edge] = links[edge]
+                field = edge + "_redraw"
+                if links.get(field) in ("First 17", "Last 17"):
+                    continuity[field] = links[field]
     return {"continuity": continuity, "prompts": prompts, "loras": loras, "refmods": list(entries(recipe.get("refmods"))),
             "conditioning": mode, "model": text(primary.get("model")) if isinstance(primary, dict) else ""}
 

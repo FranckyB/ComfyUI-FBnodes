@@ -1,4 +1,4 @@
-"""Upscale a MiniMax H3 AV latent with Comfy's native learned upscaler."""
+"""Upscale a MiniMax H3 AV latent with a learned 2D or 3D upscaler."""
 
 import json
 import secrets
@@ -11,11 +11,19 @@ from ..py.minimax_upscale import (
     FOLDERS, SELECT, active_conditioning, collect_media, encode_video, file_choices, fit_waveform, recipe_loras, recipe_mods, recipe_prompt,
     preview_soundtrack, reference_inputs, target_size,
 )
-from ..py.h3_continuity import apply_context, streams
-from .save_video import _read_latent_file, _recipe_json, _video_details, _video_recipe
+from ..py.h3_continuity import OverlapNoise, apply_context, context_model, streams
+from .save_video import _latent_recipe, _read_latent_file, _recipe_json, _video_details, _video_recipe
 
 
-class MiniMaxH3UpscalerPlus:
+class UpscalerValidation:
+    @classmethod
+    def VALIDATE_INPUTS(cls, upscaler=None, upscaler_2d=None):
+        # Comfy would otherwise reject a missing file for the inactive method.
+        # Resolve only the selected file at execution, after links are known.
+        return True
+
+
+class MiniMaxH3UpscalerPlus(UpscalerValidation):
     CATEGORY = "FBnodes/Latent"
     RETURN_TYPES = ("VIDEO", "LATENT", "MANAGER_DATA")
     RETURN_NAMES = ("video", "latent", "manager_data")
@@ -66,6 +74,9 @@ class MiniMaxH3UpscalerPlus:
                 "turbo_strength": ("FLOAT", {"default": 1.0, "min": -10.0, "max": 10.0, "step": 0.01}),
                 "filter_upsamplers": ("BOOLEAN", {"default": True}),
                 "video": ("VIDEO", {"lazy": True, "tooltip": "Encoded at 24 fps only when no latent is supplied."}),
+                "upscale_method": (["3D", "2D"], {"default": "2D"}),
+                "upscaler_2d": files("upscaler_2d"),
+                "sharpness": ("INT", {"default": 2, "min": 1, "max": 6, "step": 1}),
             },
         }
 
@@ -84,7 +95,8 @@ class MiniMaxH3UpscalerPlus:
                 steps, denoise, sampler_name, scheduler, shift_video, shift_audio,
                 clip, video_vae, audio_vae, latent=None, manager_data=None, references=None, prompt=None,
                 mode="Automatic", filter_h3=True, turbo_lora="None", turbo_strength=1.0,
-                seed=None, filter_upsamplers=True, video=None, *, batch_sources=None, batch_models=None):
+                seed=None, filter_upsamplers=True, video=None, upscale_method="2D",
+                upscaler_2d=SELECT, sharpness=2, *, batch_sources=None, batch_models=None):
         import nodes
         from comfy_extras import nodes_custom_sampler as sampling
         from comfy_extras.nodes_audio import VAEDecodeAudio
@@ -98,7 +110,14 @@ class MiniMaxH3UpscalerPlus:
 
         if latent is None and video is None:
             raise ValueError("Connect a MiniMax H3 latent or a video.")
-        for key, file in (("model", model), ("upscaler", upscaler), ("clip", clip),
+        use_2d = upscale_method == "2D"
+        if use_2d:
+            upscaler = upscaler_2d
+        if not upscaler or upscaler == SELECT:
+            raise ValueError(f"Select a MiniMax H3 {upscale_method} model from latent_upscale_models.")
+        if upscaler not in folder_paths.get_filename_list(FOLDERS["upscaler"]):
+            raise ValueError(f"Missing {upscale_method} upscaler in latent_upscale_models: {upscaler}")
+        for key, file in (("model", model), ("clip", clip),
                           ("video_vae", video_vae), ("audio_vae", audio_vae)):
             if file == SELECT:
                 raise ValueError(f"Select a MiniMax H3 {key} from {FOLDERS[key]}.")
@@ -156,15 +175,28 @@ class MiniMaxH3UpscalerPlus:
             sound, = VAEDecodeAudio.execute(sound_vae, audio).result
 
         # Scale the video stream alone. Keep the source audio masked throughout refinement.
-        scaler, = load("upscaler", lambda: LatentUpscaleModelLoader.execute(upscaler).result)
+        if use_2d:
+            from ..py.h3_upscale_2d import load_2d
+            scaler = load("upscaler_2d", lambda: load_2d(upscaler, sharpness))
+        else:
+            scaler, = load("upscaler", lambda: LatentUpscaleModelLoader.execute(upscaler).result)
         scaled, = MiniMaxH3LatentUpscaleWithModel.execute(scaler, visual, width, height).result
         # Only the batch planner can supply approved neighbours for this pass.
         sources = {}
+        neighbour_noise = {}
         for role, path in (batch_sources or {}).items():
             neighbour = _read_latent_file(str(path), references=())[0]
             neighbour["fbnodes"] = {"source_path": str(path)}
-            streams(neighbour)
+            neighbour_shape = streams(neighbour)[0].shape
             if role != "keystone":
+                # Keep fresh seeds for retakes while matching an existing
+                # same-size neighbour, even from an earlier Comfy session.
+                if neighbour_shape[-2:] == scaled["samples"].shape[-2:]:
+                    saved_recipe = _latent_recipe(str(path)) or {}
+                    sampler_info = saved_recipe.get("models", {}).get("model_a", {}).get("sampler", {})
+                    neighbour_seed = sampler_info.get("seed")
+                    if type(neighbour_seed) is int and 0 <= neighbour_seed < 2**64:
+                        neighbour_noise[role] = (neighbour_seed, neighbour_shape)
                 neighbour, = MiniMaxH3LatentUpscaleWithModel.execute(scaler, neighbour, width, height).result
             sources[role] = neighbour
             del neighbour
@@ -194,7 +226,7 @@ class MiniMaxH3UpscalerPlus:
             positive, joint, _, _ = apply_context(
                 positive, joint, sources, saved.get("head") or 22, saved.get("tail") or 22,
                 saved.get("hold_audio", True), saved=saved, output=folder_paths.get_output_directory(),
-                saved_key=bundle.get("keystone"))
+                saved_key=bundle.get("keystone"), protected=True)
             context = joint["fbnodes"]
             if context.get("continuity"):
                 recipe["h3_continuity"] = context["continuity"]
@@ -209,10 +241,14 @@ class MiniMaxH3UpscalerPlus:
         sigmas, = sampling.BasicScheduler.execute(diffusion, scheduler, steps, denoise).result
         if refiner != "None" and refiner_strength:
             diffusion, = nodes.LoraLoaderModelOnly().load_lora_model_only(diffusion, refiner, refiner_strength)
+        if batch_sources is not None:
+            diffusion = context_model(diffusion, joint)
         guider, = sampling.BasicGuider.execute(diffusion, positive).result
         if seed is None:
             seed = secrets.randbits(50)  # Keep the saved seed within Seed+'s range.
         noise, = sampling.RandomNoise.execute(seed).result
+        if neighbour_noise:
+            noise = OverlapNoise(noise, neighbour_noise)
         sampler, = sampling.KSamplerSelect.execute(sampler_name).result
         # Keep the preview on the padded H3 timeline without stretching the source.
         preview = sound
@@ -233,6 +269,7 @@ class MiniMaxH3UpscalerPlus:
             "sampler": {"steps": steps, "denoise": denoise, "seed": seed, "sampler_name": sampler_name,
                         "scheduler": scheduler, "cfg": 1.0},
             "upscale": {"conditioning": conditioning, "megapixels": megapixels, "upscaler": upscaler,
+                        "upscale_method": upscale_method, **({"sharpness": sharpness} if use_2d else {}),
                         "turbo_lora": turbo_lora, "turbo_strength": turbo_strength,
                         "refiner": refiner, "refiner_strength": refiner_strength, "audio_vae": audio_vae,
                         "shift_video": shift_video, "shift_audio": shift_audio},

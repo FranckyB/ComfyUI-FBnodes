@@ -2,7 +2,9 @@
 import { api } from "../../../scripts/api.js";
 import { button, ICONS } from "../fbui/controls.js";
 import { chainCallback, el } from "../fbui/dom.js";
-import { openViewer } from "../fbui/modal.js";
+import { toast } from "../fbui/comfy.js";
+import { clipLabel } from "./clips.js";
+import { openModal, openViewer } from "../fbui/modal.js";
 import { RADIUS, ROW_GAP, ROW_HEIGHT, T } from "../fbui/theme.js";
 import { mediaFileUrl } from "../path_browser.js";
 import { mediaPreview, videoOpenButton } from "./load_plus.js";
@@ -100,6 +102,20 @@ function addPlayer(content, path) {
     content.append(stage);
 }
 
+export async function inspectLatent(path, source) {
+    try {
+        const response = await api.fetchApi("/fbnodes/path-browser/latent-info?" + new URLSearchParams({ path }));
+        if (!response.ok) throw new Error();
+        const body = el("div");
+        body.style.cssText = `display:flex;flex-direction:column;gap:${ROW_GAP}px;min-width:0;width:100%`;
+        showContents(body, path, await response.json());
+        openModal({ body, title: clipLabel({ file: path }), width: 560, source,
+            onClose: () => body.querySelector("video")?.pause() });
+    } catch {
+        toast("Could not open the latent recipe.", { severity: "warn" });
+    }
+}
+
 export function showContents(root, path, data) {
     const content = document.createDocumentFragment();
     if (data.video_preview) addPlayer(content, data.video_preview);
@@ -116,7 +132,9 @@ export function showContents(root, path, data) {
     for (const [role, label] of [["keystone", "Keystone"], ["before", "Before"], ["after", "After"]]) {
         const source = data.continuity?.[role];
         const held = role === "before" ? data.continuity?.head : role === "after" ? data.continuity?.tail : 0;
-        if (source) content.append(caption(label + " · " + source + (held ? " · " + held + " frames" : "")));
+        const redraw = role === "before" ? data.continuity?.head_redraw : data.continuity?.tail_redraw;
+        const timing = redraw ? held + " held · redraw " + redraw.toLowerCase() : held + " frames";
+        if (source) content.append(caption(label + " · " + source + (held ? " · " + timing : "")));
     }
     for (const prompt of data.prompts) {
         const area = el("textarea", "fbui-text");

@@ -2,6 +2,9 @@
 
 from pathlib import Path
 import runpy
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -45,7 +48,10 @@ class ContinuityTests(unittest.TestCase):
         self.assertTrue((refs[-1]["latent"] == 30).all())
         video, audio = result["samples"].tensors
         self.assertEqual(video[0, 0, :, 0, 0].tolist(), [*range(20, 27), *range(7, 15), 20, 21])
-        self.assertTrue((audio[..., :37] == 10).all())
+        # The source is 93 ticks long. Frame 34 starts at tick 57, leaving
+        # 36 real ticks. Independently rounding a 22-frame span gives 37.
+        self.assertTrue((audio[..., :36] == 10).all())
+        self.assertTrue((audio[..., 36] == 0).all())
         self.assertTrue((audio[..., -8:] == 20).all())
         vm, am = result["noise_mask"].tensors
         self.assertEqual(vm[0, 0, :, 0, 0].tolist(), [0]*7 + [1]*8 + [0]*2)
@@ -82,6 +88,152 @@ class ContinuityTests(unittest.TestCase):
         self.assertFalse(out["noise_mask"].tensors[1].any())
         self.assertTrue(torch.equal(audio, sound))
         self.assertEqual(saved["before"], "left.latent")
+
+    def test_continuity_node_automatically_places_redraws_for_any_hold(self):
+        modules = {"folder_paths": SimpleNamespace(get_output_directory=lambda: "/clips"),
+                   "fb.py.h3_continuity": SimpleNamespace(**helpers)}
+        with patch.dict(sys.modules, modules):
+            node = runpy.run_path(str(PY_DIR.parent / "nodes" / "h3_continuity.py"),
+                                  run_name="fb.nodes.h3_continuity")["MiniMaxH3ContinuityPlus"]()
+        inputs = node.INPUT_TYPES()
+        self.assertEqual(set(inputs["optional"]), {"keystone", "before", "after", "model"})
+        for field in ("head", "tail"):
+            self.assertEqual(inputs["required"][field][0], ["5", "22", "39", "56", "73"])
+            self.assertEqual(inputs["required"][field][1]["default"], "22")
+        for head, tail in (("22", "22"), ("5", "39")):
+            _, result, start, end, _ = node.prepare([], clip("draft", 0, steps=37), head, tail, True,
+                                                    before=clip("left", 10), after=clip("right", 20))
+            saved = result["fbnodes"]["continuity"]
+            self.assertEqual((saved["head_redraw"], saved["tail_redraw"]), ("Last 17", "First 17"))
+            self.assertEqual((start, end), (int(head), int(tail)))
+
+    def test_redraw_copies_aligned_video_and_full_audio_window_at_both_ends(self):
+        base = clip("draft", 0, steps=37)
+        left = clip("left", 100, steps=42)
+        right = clip("right", 200, steps=32)
+        for src in (left, right):
+            audio = src["samples"].tensors[1]
+            audio.copy_(torch.arange(audio.shape[-1]))
+        sources = {"before": left, "after": right}
+        _, out, head, tail = apply_context([], base, sources, 22, 22, True, head_redraw="Last 17", tail_redraw="First 17")
+        self.assertEqual((head, tail), (22, 22))
+        record = out["fbnodes"]["continuity"]
+        self.assertEqual((record["head_redraw"], record["tail_redraw"]), ("Last 17", "First 17"))
+        video, audio = out["samples"].tensors
+        self.assertTrue(torch.equal(video[:, :, :7], left["samples"].tensors[0][:, :, -12:-5]))
+        self.assertTrue(torch.equal(video[:, :, -7:], right["samples"].tensors[0][:, :, 5:12]))
+        self.assertTrue(torch.equal(video[:, :, 7:-7], base["samples"].tensors[0][:, :, 7:-7]))
+        self.assertTrue(torch.equal(audio[..., :65], left["samples"].tensors[1][..., -65:]))
+        self.assertTrue(torch.equal(audio[..., -65:], right["samples"].tensors[1][..., :65]))
+        vm, am = out["noise_mask"].tensors
+        self.assertEqual(vm[0, 0, :, 0, 0].tolist(), [0]*7 + [1]*23 + [0]*7)
+        self.assertEqual(am[0, 0, 0].tolist(), [0]*65 + [1]*77 + [0]*65)
+        _, up, _, _ = apply_context([], base, sources, 22, 22, True, saved=record)
+        self.assertTrue(torch.equal(up["samples"].tensors[0], video))
+        self.assertTrue(torch.equal(up["samples"].tensors[1], base["samples"].tensors[1]))
+        with self.assertRaisesRegex(ValueError, "leave no new frames"):
+            apply_context([], clip("short", 0), sources, 22, 22, True, head_redraw="Last 17", tail_redraw="First 17")
+
+    def test_drop_first_on_both_windows_holds_only_frames_18_through_39(self):
+        base = clip("draft", 0, steps=37)
+        sources = {"before": clip("left", 100), "after": clip("right", 200)}
+        _, out, front, back = apply_context([], base, sources, 22, 22, True,
+                                            head_redraw="First 17", tail_redraw="First 17")
+        self.assertEqual((front, back), (39, 22))
+        video, _ = out["samples"].tensors
+        self.assertTrue(torch.equal(video[:, :, :5], base["samples"].tensors[0][:, :, :5]))
+        self.assertTrue(torch.equal(video[:, :, 5:12], sources["before"]["samples"].tensors[0][:, :, -7:]))
+        self.assertTrue(torch.equal(video[:, :, -7:], sources["after"]["samples"].tensors[0][:, :, 5:12]))
+        vm, am = out["noise_mask"].tensors
+        self.assertEqual(vm[0, 0, :, 0, 0].tolist(), [1]*5 + [0]*7 + [1]*18 + [0]*7)
+        self.assertFalse(am[..., :65].any())
+        self.assertFalse(am[..., -65:].any())
+        rec = out["fbnodes"]["continuity"]
+        _, up, _, _ = apply_context([], base, sources, 22, 22, True, saved=rec)
+        self.assertTrue(torch.equal(up["samples"].tensors[0], video))
+
+    def test_context_wrapper_keeps_temporary_noise_and_keystone_out_of_both_outputs(self):
+        class Model:
+            def clone(self):
+                return Model()
+
+            def remove_wrappers_with_key(self, *args):
+                pass
+
+            def add_wrapper_with_key(self, kind, name, fn):
+                self.wrapper = fn
+
+        def unpack(tensor, shapes):
+            return [part.reshape(shape) for part, shape in
+                    zip(tensor.split([s.numel() for s in shapes]), shapes)]
+
+        modules = {"comfy.patcher_extension": SimpleNamespace(WrappersMP=SimpleNamespace(OUTER_SAMPLE=1)),
+                   "comfy.utils": SimpleNamespace(unpack_latents=unpack)}
+        base = clip("draft", 0, steps=37)
+        sources = {role: clip(role, value) for role, value in (("before", 10), ("after", 30), ("keystone", 50))}
+        pos, out, _, _ = apply_context([[None, {}]], base, sources, 22, 22, True, head_redraw="Last 17", tail_redraw="First 17", protected=True)
+        self.assertEqual(pos[0][1], {})
+        with patch.dict(sys.modules, modules):
+            model = helpers["context_model"](Model(), out)
+        shapes = [t.shape for t in out["samples"].tensors]
+        clean = torch.cat([t.flatten() for t in out["samples"].tensors])
+        mask = torch.cat([t.flatten() for t in out["noise_mask"].tensors])
+        previews = []
+
+        def execute(noise, latent, sampler, sigmas, temp_mask, callback, **kwargs):
+            self.assertTrue((unpack(latent, shapes)[0][:, :, :1] == 50).all())
+            vm, am = unpack(temp_mask, shapes)
+            ramp = [0, 1, 0.8, 0.6, 0.4, 0.2, 0]
+            torch.testing.assert_close(vm[0, 0, :, 0, 0], torch.tensor(ramp + [1]*23 + ramp[::-1]))
+            self.assertTrue(torch.equal(am, out["noise_mask"].tensors[1]))
+            changed = latent + 100
+            callback(0, changed, None, 1)
+            self.assertTrue(torch.equal(changed, latent + 100))
+            return changed
+
+        result = model.wrapper(execute, None, clean, None, None, mask,
+                               lambda step, x0, x, total: previews.append(x0), latent_shapes=shapes)
+        expected = out["samples"].tensors[0].clone()
+        expected[:, :, 7:-7] += 100
+        for value in (result, previews[0]):
+            self.assertTrue(torch.equal(unpack(value, shapes)[0], expected))
+        self.assertTrue(torch.equal(unpack(clean, shapes)[0], out["samples"].tensors[0]))
+        self.assertTrue(torch.equal(unpack(mask, shapes)[0], out["noise_mask"].tensors[0]))
+
+    def test_upscale_without_neighbour_keeps_draft_and_only_locks_saved_edge(self):
+        base = clip("draft", 3, steps=22)
+        video, sound = base["samples"].tensors
+        base["noise_mask"] = Pair([torch.full_like(video, 0.5), torch.zeros_like(sound)])
+        _, out, _, _ = apply_context([], base, {}, 39, 5, True, saved={"before": "left.latent"})
+        self.assertTrue(torch.equal(out["samples"].tensors[0], video))
+        mask = out["noise_mask"].tensors[0]
+        self.assertEqual(mask[0, 0, :, 0, 0].tolist(), [0]*12 + [0.5]*10)
+
+    def test_overlap_noise_matches_neighbour_without_reseeding_new_motion_or_audio(self):
+        class Noise:
+            seed = 17
+
+            def generate_noise(self, latent):
+                return Pair([torch.full_like(t, 3) for t in latent["samples"].tensors])
+
+        base = clip("draft", 0, steps=37)
+        sources = {"before": clip("left", 10, steps=22), "after": clip("right", 30, steps=12)}
+        _, out, _, _ = apply_context([], base, sources, 22, 22, True, head_redraw="Last 17", tail_redraw="First 17")
+        info = {role: (seed, sources[role]["samples"].tensors[0].shape)
+                for role, seed in (("before", 0), ("after", 42))}
+        noise = helpers["OverlapNoise"](Noise(), info)
+        state = torch.get_rng_state()
+        video, audio = noise.generate_noise(out).tensors
+        self.assertTrue(torch.equal(state, torch.get_rng_state()))
+        self.assertEqual(noise.seed, 17)
+        for role, (seed, shape) in info.items():
+            expected = torch.randn(shape, generator=torch.Generator().manual_seed(seed))
+            if role == "before":
+                self.assertTrue(torch.equal(video[:, :, :12], expected[:, :, -12:]))
+            else:
+                self.assertTrue(torch.equal(video[:, :, -12:], expected[:, :, :12]))
+        self.assertTrue((video[:, :, 12:-12] == 3).all())
+        self.assertTrue((audio == 3).all())
 
     def test_invalid_overlap_or_mismatched_resolution(self):
         for other, message in [(clip("short", 1, steps=2), "only 5"), (clip("wide", 1, width=8), "target size")]:

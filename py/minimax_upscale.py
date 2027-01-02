@@ -30,6 +30,7 @@ def refinement_soundtrack(fraction):
 # Prefer these basenames, regardless of the local subfolder or file extension.
 PRESET = {
     "model": "minimax_h3_fi2va_pruned_int8_convrot.safetensors",
+    "upscaler_2d": "minimax_h3_latent_upscaler_2d_conv_v1_fp16.safetensors",
     "upscaler": "minimax_h3_latent_upscaler_3d_bf16.safetensors",
     "refiner": "open_h3_regenerate_2k_r256pp_bf16.safetensors",
     "video_vae": "minimax_h3_video_vae_int8_convrot.safetensors",
@@ -41,10 +42,12 @@ MATCH_TERMS = {
     "clip": ("minimax", "h3"),
     "video_vae": ("minimax", "h3", "video", "vae"),
     "audio_vae": ("minimax", "h3", "audio", "vae"),
+    "upscaler_2d": ("h3", "2d"),
     "upscaler": ("h3", "latent", "upscal"),
     "refiner": ("h3", "regenerate", "2k"),
 }
 FOLDERS = {"model": "diffusion_models", "upscaler": "latent_upscale_models",
+           "upscaler_2d": "latent_upscale_models",
            "refiner": "loras", "video_vae": "vae", "audio_vae": "vae", "clip": "text_encoders"}
 SELECT = "(select a file)"
 
@@ -62,6 +65,10 @@ def file_choices(key, files):
             return 3
         if (key == "video_vae" and "audio" in filename) or (key == "audio_vae" and "video" in filename):
             return 3
+        if key == "upscaler" and "2d" in filename:
+            return 3
+        if key == "upscaler_2d" and "2d" in path and "minimax" in path:
+            return 1
         if all(term in path for term in MATCH_TERMS[key]):
             return 1
         # Custom H3 checkpoints may only identify the family in their folder.

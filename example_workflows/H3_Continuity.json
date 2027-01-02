@@ -2,7 +2,7 @@
   "id": "30eb1887-fd6d-487c-b022-2c4c166b3824",
   "revision": 0,
   "last_node_id": 23,
-  "last_link_id": 30,
+  "last_link_id": 31,
   "nodes": [
     {
       "id": 1,
@@ -181,8 +181,8 @@
           "name": "MODEL",
           "type": "MODEL",
           "links": [
-            12,
-            13
+            13,
+            31
           ]
         }
       ],
@@ -896,8 +896,8 @@
         325
       ],
       "size": [
-        300,
-        252
+        330,
+        295
       ],
       "flags": {},
       "order": 12,
@@ -965,6 +965,13 @@
           "shape": 7,
           "type": "LATENT",
           "link": null
+        },
+        {
+          "localized_name": "model",
+          "name": "model",
+          "shape": 7,
+          "type": "MODEL",
+          "link": 31
         }
       ],
       "outputs": [
@@ -995,6 +1002,14 @@
           "name": "trim_end",
           "type": "INT",
           "links": null
+        },
+        {
+          "localized_name": "model",
+          "name": "model",
+          "type": "MODEL",
+          "links": [
+            12
+          ]
         }
       ],
       "widgets_values": [
@@ -1793,8 +1808,8 @@
     ],
     [
       12,
-      3,
-      0,
+      13,
+      4,
       15,
       0,
       "MODEL"
@@ -1942,6 +1957,14 @@
       23,
       14,
       "H3_REFMOD_REFERENCES"
+    ],
+    [
+      31,
+      3,
+      0,
+      13,
+      8,
+      "MODEL"
     ]
   ],
   "groups": [],

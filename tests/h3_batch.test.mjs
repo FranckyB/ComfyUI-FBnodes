@@ -2,13 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import vm from "node:vm";
+import { isGroupHeader, visibleRows } from "../js/fbui/card_math.js";
 
 const takes = { 1: "/take/pass1_000003/movie.latent", 2: "/take/pass1_000003/pass2_000009/movie.latent" };
 
 function panel(state = takes, history = null, previewMethod = "default", quality = "Standard") {
     let entries, extra, active, listener, rows, saved;
     let summary, menu, afterGrip, footer;
-    const requests = [];
+    const requests = [], notices = [];
     const played = [], jobs = [];
     const stitches = { 1: "/take/cut1.mp4", 2: "/take/cut2.mp4" };
     const probe = { removeAttribute() {}, load() {} };
@@ -41,6 +42,8 @@ function panel(state = takes, history = null, previewMethod = "default", quality
         },
     };
     const context = vm.createContext({
+        isGroupHeader,
+        toast(message, opts) { notices.push([message, opts.severity]); },
         app, api, AbortController, themePackElement() {}, window: {}, document: { createElement() { return probe; }, addEventListener() {}, body: { append(element) { menu = element; } } },
         ICONS: {}, T: {}, JSON, parseClips: JSON.parse,
         previewUrl: path => path, openInSystemPlayer: path => external.push(path),
@@ -71,7 +74,13 @@ function panel(state = takes, history = null, previewMethod = "default", quality
         .replace(/^import .*;$/gm, "").replace(/^export /gm, "");
     vm.runInContext(code, context);
     class Node {}
-    context.registerBatch(Node, {}, []);
+    context.registerBatch(Node, {}, [
+        { group: "presets", label: "Presets" },
+        { group: "models", label: "Models" },
+        { group: "models", widget: "model", label: "Model" },
+        { group: "upsamplers", label: "Upsamplers" },
+        { group: "upsamplers", widget: "sharpness", label: "Sharpness", when: v => v.upscale_method === "2D" },
+    ]);
     const node = new Node();
     node.id = 7;
     node.graph = { id: "graph" };
@@ -81,10 +90,30 @@ function panel(state = takes, history = null, previewMethod = "default", quality
         setWidget(key, value) { if (key === "stitch_quality") inputs[key] = value; else { assert.equal(key, "clip_list"); saved = value; } },
     };
     const list = rows.find(row => row.panel).panel(node, card);
-    return { stitches, probe, external, rows, list, card, footer, requests, played, jobs, inputs, menu: () => menu.children[0].children, quality: summary.children[1], cuts: summary.children.slice(2), buttons: () => [afterGrip(entries[0]), ...extra(entries[0]).children],
+    return { node, notices, stitches, probe, external, rows, list, card, footer, requests, played, jobs, inputs, menu: () => menu.children[0].children, quality: summary.children[1], cuts: summary.children.slice(2), buttons: () => [afterGrip(entries[0]), ...extra(entries[0]).children],
         active: file => active({ file }), status: () => extra(entries[0]).children[0], saved: () => saved,
         event: detail => listener({ detail }) };
 }
+
+test("Options starts folded and preserves the four batch sections when reopened", () => {
+    const { node, rows } = panel();
+    const entries = Array.from(rows, row => isGroupHeader(row) ? row : { ...row, inGroup: row.group });
+    const open = { options: !!node.properties.fbui_open_options, passes: node.properties.fbui_open_passes };
+    const labels = (values = {}) => visibleRows(entries, values, open).map(row => row.panel ? "Clips" : row.label);
+    const top = ["Project", "Run", "Preview"];
+    assert.deepEqual(labels(), [...top, "Options", "Clips"]);
+    open.options = true;
+    assert.deepEqual(labels(), [...top, "Options", "Upscale passes", "Pass 1", "Pass 2",
+        "Presets", "Models", "Upsamplers", "Clips"]);
+    Object.assign(open, { passes: false, models: true, presets: true, upsamplers: true });
+    const settings = labels({ upscale_method: "2D" });
+    assert.ok(settings.includes("Model") && settings.includes("Sharpness") && settings.includes("Attach Workflow"));
+    assert.ok(!labels().includes("Sharpness") && !labels().includes("Pass 1"));
+    open.options = false;
+    assert.deepEqual(labels({ review: true, upscale_method: "2D" }), [...top, "Timeout", "Options", "Clips"]);
+    open.options = true;
+    assert.deepEqual(labels({ upscale_method: "2D" }), settings);
+});
 
 test("batch list restores without edits and binds a retake to the exact approved path", async () => {
     const ui = panel();
@@ -114,6 +143,17 @@ test("batch list restores without edits and binds a retake to the exact approved
     assert.equal(ui.status()["aria-busy"], "true");
 });
 
+test("a missing hold warns in its own workflow without activating a clip", () => {
+    const ui = panel();
+    const file = "/draft.latent";
+    ui.list.sync({ project: "Edit", clip_list: JSON.stringify([{ file }]) });
+    const warning = { file, project: "Edit", node_id: "7", stage: 1, status: "Warning", message: "Missing After" };
+    ui.event({ ...warning, graph_id: "other" });
+    ui.event({ ...warning, graph_id: "graph" });
+    assert.deepEqual(ui.notices, [["Missing After", "warn"]]);
+    assert.equal(ui.active(file), false);
+});
+
 test("only the current shot is highlighted through review, retry and completion", () => {
     const ui = panel();
     const files = ["/first.latent", "/second.latent"];
@@ -136,6 +176,10 @@ test("both pass settings stay visible without separate stitch controls", () => {
         assert.deepEqual([...row.widgets], ["megapixels", "steps", "denoise"].map(k => k + "_" + stage));
         assert.equal(row.when, undefined);
     }
+    const attach = rows.find(row => row.widget === "attach_workflow");
+    assert.equal(attach.group, "presets");
+    assert.equal(attach.label, "Attach Workflow");
+    assert.match(attach.title, /first enabled clip/);
     assert.equal(rows.filter(row => row.grow).length, 1);
     assert.equal(rows.some(row => ["stitch", "audio_fade"].includes(row.widget)), false);
 });
@@ -289,7 +333,8 @@ test("Project refresh reloads the renamed project and leaves only clip actions i
     ui.list.sync({ project: "First", clip_list });
     ui.list.sync({ project: "Second", clip_list });
     const count = ui.requests.length;
-    await ui.rows.find(row => row.widget === "project").button.onClick(null, ui.card);
+    assert.equal(ui.rows[0].widgets[0], "project");
+    await ui.card.reloadProject();
     assert.equal(ui.requests.length, count + 1);
     assert.deepEqual(ui.requests.at(-1), { project: "Second", files: ["/draft.latent"], include_stitches: true });
     assert.deepEqual(Array.from(ui.footer, button => button.text), ["Add clips", "Clear list"]);

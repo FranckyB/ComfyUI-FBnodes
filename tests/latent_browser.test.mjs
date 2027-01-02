@@ -3,6 +3,9 @@ import fs from "node:fs";
 import test from "node:test";
 import vm from "node:vm";
 
+const h3Files = fs.readFileSync(new URL("../js/common/h3_files.js", import.meta.url), "utf8")
+    .replace(/^import .*;$/gm, "").replace(/^export /gm, "");
+
 test("H3 Upscaler+ uses one card and keeps connected manual override sockets", async () => {
     const source = fs.readFileSync(new URL("../js/minimax_upscaler.js", import.meta.url), "utf8")
         .replace(/^import .*;$/gm, "");
@@ -15,6 +18,7 @@ test("H3 Upscaler+ uses one card and keeps connected manual override sockets", a
         queueMicrotask, hideInputsInDef() {}, helpBadge(node, lines) { help = lines; },
         mountCard(node, options) { rows = options.rows; return { refresh() {} }; },
     });
+    vm.runInContext(h3Files, context);
     vm.runInContext(source, context);
     class Upscaler {
         inputs = [{ name: "latent" }];
@@ -69,7 +73,15 @@ test("H3 Upscaler+ uses one card and keeps connected manual override sockets", a
     assert.deepEqual(Array.from(rows.filter(r => r.group === "models" && r.widgets), r => r.widgets[0]),
         ["model", "clip", "video_vae", "audio_vae", "turbo_lora"]);
     assert.deepEqual(Array.from(rows.filter(r => r.group === "upsamplers" && r.widgets), r => r.widgets[0]),
-        ["upscaler", "refiner"]);
+        ["upscaler", "upscaler_2d", "refiner"]);
+    const model = name => rows.find(r => r.widgets?.[0] === name);
+    for (const values of [{}, { upscale_method: "3D" }, { upscale_method: "2D" }]) {
+        const twoD = values.upscale_method === "2D";
+        assert.equal(model("upscaler").when(values), !twoD);
+        assert.equal(model("upscaler_2d").when(values), twoD);
+        assert.equal(row("sharpness").when(values), twoD);
+    }
+    assert.equal(row("upscale_method").kind, "segment");
     for (const row of rows.filter(r => r.widgets?.length === 1)) {
         const { element } = row.control(node, {});
         assert.equal(element.tag, "select", row.label);
@@ -78,10 +90,8 @@ test("H3 Upscaler+ uses one card and keeps connected manual override sockets", a
 });
 
 test("Upscaler file filter shows the whole catalog and preserves a custom LoRA", () => {
-    const source = fs.readFileSync(new URL("../js/minimax_upscaler.js", import.meta.url), "utf8")
-        .replace(/^import .*;$/gm, "");
-    const context = vm.createContext({ stitchQualitySetting: {}, app: { registerExtension() {} } });
-    vm.runInContext(source, context);
+    const context = vm.createContext({});
+    vm.runInContext(h3Files, context);
     const custom = Array.from({ length: 250 }, (_, i) => "Other/file_" + i + ".safetensors");
     const h3 = ["MiniMax/refiner.safetensors", "Other/H3_turbo.safetensors"];
     const paths = ["None", ...h3, ...custom];
@@ -240,4 +250,31 @@ test("Get Latent Components+ shows size and timing only when available", () => {
     assert.equal(context.latentTime(minimax), "5.17 s · 24 fps");
     delete node.properties.loadedReferences;
     assert.equal(row.when({}, node), false);
+});
+
+test("H3 continuity card preserves saved holds and the example routes the model to the guider", () => {
+    const source = fs.readFileSync(new URL("../js/simple_cards.js", import.meta.url), "utf8")
+        .replace(/^import .*;$/gm, "");
+    const workflow = JSON.parse(fs.readFileSync(new URL("../example_workflows/H3_Continuity.json", import.meta.url)));
+    const saved = workflow.nodes.find(n => n.type === "MiniMaxH3ContinuityPlus");
+    const guider = workflow.nodes.find(n => n.type === "BasicGuider");
+    const modelLink = workflow.links.find(link => link[0] === guider.inputs[0].link);
+    assert.equal(modelLink[1], saved.id);
+    assert.equal(saved.outputs[modelLink[2]].name, "model");
+    const widgets = saved.inputs.filter(i => i.widget).map(i => ({name: i.name}));
+    let extension, rows;
+    const context = vm.createContext({
+        app: { registerExtension(ext) { extension = ext; } }, textPanel() {}, el() {},
+        chainCallback(node, key, callback) { node[key] = callback; },
+        hideInputsInDef() {}, helpBadge() {}, mountCard(node, options) { rows = options.rows; },
+    });
+    vm.runInContext(source, context);
+    class Continuity {}
+    extension.beforeRegisterNodeDef(Continuity, { name: saved.type });
+    const node = Object.assign(new Continuity(), { widgets });
+    node.onNodeCreated();
+    assert.deepEqual(Array.from(rows, row => row.widget), ["head", "tail", "hold_audio"]);
+    widgets.forEach((widget, i) => { widget.value = saved.widgets_values[i]; });
+    assert.deepEqual(widgets.map(w => w.value), ["22", "22", true]);
+    assert.deepEqual(Object.fromEntries(widgets.map(w => [w.name, w.value])), saved.widgets_values_named);
 });

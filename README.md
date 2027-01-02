@@ -175,9 +175,9 @@ Join several video clips into one, with optional cross-dissolves. No generation,
 - **Pick clips** from input, output or anywhere on disk; it remembers the last folder
 - **Select several**: Shift-click for a range, or click and drag across files
 - **Reorder** by dragging, switch clips on or off, hover to preview
-- Use **Trim** for in and out points. **Blend** crossfades into the next shot or fades the last shot to black.
-- **H3 latents** decodes the original video and audio with both H3 VAEs. Add `.latent` files or use existing video rows with matching latents. Connect to **Save Video+** for the final encode.
-- **Saved overlaps** counts shared frames once for adjacent Before and After links. Use full shots of the same resolution. **Audio fade** crossfades within the overlap, even with a hard picture cut. For unrelated shots, set **Blend** to create an overlap.
+- Use **Trim** to set In and Out in seconds for video or frames for H3 latents. **Blend** crossfades into the next clip. **Fade** ends the last clip on black.
+- In **H3 latents**, open **Options** to choose the video and audio VAEs. Add matching-size latents or use video rows with matching latents. Click **ⓘ** to inspect a clip.
+- Matching Before and After links set the initial cuts and crossfade audio for 0.12 seconds. Both frame numbers are inclusive, starting at 0. Reordering clips updates untouched cuts and keeps manual edits.
 
 ### Crop Audio+
 Trim an incoming audio between two points in seconds. Kept for older workflows: use the core **Trim Audio Duration** node, or Trim on Load Audio+ / Load Video+.
@@ -226,11 +226,12 @@ For automatic **Before** updates, start with `(none)` and enable **Use last save
 
 ### MiniMax H3 Continuity+ (WIP)
 
-Build a sequence one shot at a time. Inspired by Geiru Context Suite. Put **Continuity+** between H3 conditioning and the sampler. Route its `positive` to the guider and its `latent` to the sampler. Keep your own prompt and sampling controls.
+Build a sequence one shot at a time. Inspired by Geiru Context Suite. Route the H3 model and positive conditioning through **Continuity+** to the guider and send its latent to the sampler.
 
-- Start with all three optional inputs empty. Save the sampled AV latent with **Save Video+ → Data**. Use **Load Latent+** to pick any saved shot for each role.
-- **Keystone** adds the first frame as an H3 image reference. **Before** holds the previous shot’s ending at the start. **After** holds the next shot’s opening at the end. Use both to insert a shot. Match the draft dimensions for both neighbours.
-- The holds include audio by default and count toward the shot length. Keep full drafts for upscaling. For an editing copy, connect the full video and its latent to **Trim H3 Overlap+** on a separate branch. It removes the repeated frames and corresponding audio at 24 fps. For manual cuts, use `trim_start` and `trim_end`.
+- Start with **Keystone**, **Before** and **After** empty. Save the full sampled latent with **Save Video+ → Data**. Use **Load Latent+** to pick any saved shot for each role.
+- **Before** anchors the opening. **After** anchors the ending. Use both for an insert. Match the draft dimensions. With **Before**, the model temporarily uses the keystone in the first held slot and restores the real frames after sampling. Without the model connection, holds stay locked and the keystone is an image reference.
+- **Before hold** and **After hold** default to 22 frames. Each connected side adds 17 transition frames automatically. **Before** redraws the last 17 frames of the overlap and **After** redraws the first 17. **Hold audio** covers the full overlap.
+- Stitch full shots for automatic cuts. For manual editing, **Trim H3 Overlap+** removes the held frames and audio. Connect the next latent to remove the ending it redraws, or the previous insert to remove the opening it redraws. Keep the full drafts for upscaling.
 
 Try the [draft workflow](example_workflows/H3_Continuity.json) at 416 × 256 (about 0.1 MP), then the [upscale workflow](example_workflows/H3_Upscale.json). The draft uses Prompt Manager and H3RefModPicker. Select your H3 Ref2VA model, encoders and matching sampler settings before running.
 
@@ -243,15 +244,22 @@ Connect **Load Latent+ → MiniMax H3 Upscaler+ → Save Video+**. The node reus
 - **Manual** lets you choose conditioning and override `manager_data`, `prompt` or references.
 - **Presets** contains the seed and sampler settings. Choose **fixed** to repeat a seed or **randomize** for a new one.
 - **Models** groups the diffusion model, CLIP, both VAEs and the optional Turbo LoRA. **Upsamplers** contains the upscaler and optional Refiner LoRA. Each section has its own file filter. Click a recommended filename in **?** to copy it.
+- Both upscalers default to **2D**. Select matching [MiniMax H3 2D weights](https://huggingface.co/LBH-123-AI/Minimax_h3_latent_Upscaler) in `models/latent_upscale_models`. For **2D**, **Sharpness** ranges from 1 to 6 and defaults to 2. Older weights may ignore it.
 - Connect both `video` and `latent` to **Save Video+** with **Data** on. A draft under the output folder saves alongside the original as `name_Upscale`.
 - Use **MiniMax H3 Batch Upscaler+** for keystones and matching frames between clips.
 
 ### MiniMax H3 Batch Upscaler+ (WIP)
 
-**Add clips** selects draft `.latent` files. Drag to set the cut order. Click **ⓘ** to check each prompt and its references. Use the same **Project** to resume under `output/H3 Upscales`.
+**Add clips** selects draft `.latent` files. Drag to set the cut order. Click **ⓘ** to check each prompt and its references.
 
+- Click **Project** to browse `output/H3 Upscales`. **New project** saves the current settings, clip order and enabled states in `project.json`. Reopen the folder to restore them alongside the approved takes.
+- Choose **Update project?** to save edits or **×** to keep them in the workflow only. For older folders without a preset, open the folder and click Save.
+- Open **Options** for Upscale Passes, Presets, Models and Upsamplers. Each section remembers its open state.
 - **Pass 1** defaults to 0.4 MP, 4 steps and 0.75 denoise. **Pass 2** refines the approved first pass at 1 MP, 2 steps and 0.35 denoise. Adjust either row or run **Both**.
-- Include the keystone or upscale it first in this project. Children use the approved keystone for their pass. Retakes use matching neighbours and saved overlaps.
+- **Run** upscales queued **Keystone**, **Before** and **After** shots before the clips that need them on each pass. **Stitch** keeps your list order. Include the keystone or upscale it first in this project.
+- A standalone shot keeps its own opening when an insert names it as **After**. Holds skip takes marked **Retake** until you approve a replacement. A missing neighbour or upscale triggers a warning and leaves that edge free.
+- Both passes use temporary context noise inspired by Geiru Context Suite. Noise fades to zero where new motion begins. The full shared latent is restored before decoding and saving. With a 22-frame hold, Stitch switches to the incoming shot at shared frame 12 so its transition into new motion plays in full. The 17 redraw frames stay outside the hold.
+- **Options → Presets → Attach Workflow** is off by default. Turn it on to reopen the original workflow by dragging a new upscale into ComfyUI. Stitched videos use the first enabled clip’s workflow.
 - **Preview** uses your latent preview settings for **Run** and individual clips. Turn it off to skip preview decoding while keeping **Review** available.
 - **Review** lets you approve each MP4 and latent pair or **Requeue** just that take with a new seed. Timeout cancels the run. Set it to 0 to wait indefinitely. With Review off, takes save automatically.
 - **▶** beside **Generate** or **Retake** runs just that clip. Beside a take number it plays the video. Click the number to choose another take or mark a **Retake** for the next run.

@@ -22,7 +22,7 @@ class MiniMaxUpscaleTests(unittest.TestCase):
             "folder_paths": SimpleNamespace(get_filename_list=lambda _: []),
             "fb.py.minimax_upscale": SimpleNamespace(**helpers),
             "fb.py.h3_continuity": SimpleNamespace(**runpy.run_path(str(root / "py" / "h3_continuity.py"))),
-            "fb.nodes.save_video": SimpleNamespace(_read_latent_file=None, _recipe_json=None,
+            "fb.nodes.save_video": SimpleNamespace(_latent_recipe=None, _read_latent_file=None, _recipe_json=None,
                                                    _video_details=None, _video_recipe=None),
         }
         with patch.dict(sys.modules, modules):
@@ -30,6 +30,9 @@ class MiniMaxUpscaleTests(unittest.TestCase):
                                   run_name="fb.nodes.minimax_upscale")["MiniMaxH3UpscalerPlus"]()
             optional = node.INPUT_TYPES()["optional"]
         self.assertTrue(optional["video"][1]["lazy"])
+        self.assertEqual(list(optional)[-3:], ["upscale_method", "upscaler_2d", "sharpness"])
+        self.assertEqual(optional["upscale_method"][1]["default"], "2D")
+        self.assertEqual(optional["sharpness"][1], {"min": 1, "max": 6, "step": 1, "default": 2})
         self.assertFalse(optional["seed"][1].get("forceInput"))
         self.assertTrue(optional["seed"][1]["control_after_generate"])
         self.assertFalse({"keystone", "before", "after", "saved_context"}.intersection(optional))
@@ -51,6 +54,15 @@ class MiniMaxUpscaleTests(unittest.TestCase):
         self.assertEqual(choices("upscaler", [])[1]["default"], helpers["SELECT"])
         self.assertEqual(choices("audio_vae", ["minimax_h3_video_vae.safetensors"])[1]["default"],
                          helpers["SELECT"])
+
+    def test_upscaler_checkpoints_are_selected_independently(self):
+        choose = helpers["file_choices"]
+        two = "H3/minimax_h3_latent_upscaler_2d_bf16.safetensors"
+        three = "H3/minimax_h3_latent_upscaler_3d_fp16.safetensors"
+        self.assertEqual(choose("upscaler", [two, three])[1]["default"], three)
+        self.assertEqual(choose("upscaler_2d", [three, two])[1]["default"], two)
+        self.assertEqual(choose("upscaler_2d", [three])[1]["default"], helpers["SELECT"])
+        self.assertEqual(choose("upscaler", [two])[1]["default"], helpers["SELECT"])
 
     def test_defaults_prefer_the_preset_then_the_first_matching_variant(self):
         choices = helpers["file_choices"]

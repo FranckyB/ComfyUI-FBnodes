@@ -3,13 +3,18 @@
 import ast
 import json
 from pathlib import Path
+import runpy
+import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import Mock, patch
 
 
 SOURCE = Path(__file__).resolve().parents[1] / "nodes" / "clip_stitcher.py"
 FUNCS = (
     "clip_span", "blend_frames", "fade_in_frames", "keeps_whole_file", "can_pass_through",
-    "_fmt_seconds", "_fmt_fps", "stitch_filter", "output_encode", "first_metadata",
+    "_fmt_seconds", "_fmt_fps", "stitch_filter", "output_encode",
 )
 
 
@@ -21,11 +26,68 @@ def load_funcs():
     )
     namespace = {"json": json}
     exec(compile(module, str(SOURCE), "exec"), namespace)
-    return tuple(namespace[name] for name in ("clip_span", "blend_frames", "can_pass_through", "stitch_filter", "output_encode", "first_metadata"))
+    return tuple(namespace[name] for name in ("clip_span", "blend_frames", "can_pass_through", "stitch_filter", "output_encode"))
 
 
 class ClipSpanTests(unittest.TestCase):
-    clip_span, blend_frames, can_pass_through, stitch_filter, output_encode, first_metadata = (staticmethod(fn) for fn in load_funcs())
+    clip_span, blend_frames, can_pass_through, stitch_filter, output_encode = (staticmethod(fn) for fn in load_funcs())
+
+    def test_h3_filter_defaults_on_and_legacy_fade_does_not_reach_stitcher(self):
+        modules = {
+            "av": SimpleNamespace(),
+            "comfy_api.latest": SimpleNamespace(InputImpl=None),
+            "folder_paths": SimpleNamespace(get_filename_list=lambda _: []),
+            "fb.py.minimax_upscale": SimpleNamespace(SELECT="", file_choices=lambda key, names: (names,)),
+            "fb.nodes.vace_stitcher": SimpleNamespace(resolve_clip_entry_path=lambda entry, _: entry["file"]),
+        }
+        with patch.dict(sys.modules, modules):
+            node = runpy.run_path(str(SOURCE), run_name="fb.nodes.clip_stitcher")["ClipStitcher"]()
+        optional = node.INPUT_TYPES()["optional"]
+        self.assertEqual(list(optional)[-2:], ["audio_fade", "filter_h3"])
+        self.assertTrue(optional["filter_h3"][1]["default"])
+        render = Mock()
+        with patch.dict(node.execute.__globals__, stitch_latents=render), patch("os.path.isfile", return_value=True):
+            result = node.execute("output", [{"file": "clip.mp4"}], 5, 0, "H3 latents", "video", "audio", True, 3.0)
+        self.assertEqual(node.RETURN_TYPES, ("VIDEO",))
+        self.assertEqual(node.RETURN_NAMES, ("video",))
+        self.assertEqual(result, (render.return_value,))
+        render.assert_called_once_with(["clip.latent"], [{"file": "clip.mp4"}], 0, "video", "audio")
+
+    def test_latent_header_defaults_follow_the_active_neighbours(self):
+        import torch
+        from safetensors.torch import save_file
+        from test_save_video import load_functions
+
+        stitch = runpy.run_path(str(SOURCE.parents[1] / "py" / "h3_stitch.py"))
+        video = load_functions()
+        video["torch"] = torch
+        modules = {
+            "comfy_api.latest": SimpleNamespace(InputImpl=None),
+            "folder_paths": SimpleNamespace(),
+            "fb.py.minimax_upscale": SimpleNamespace(SELECT="", file_choices=None),
+            "fb.nodes.vace_stitcher": SimpleNamespace(resolve_clip_entry_path=lambda entry: entry["file"]),
+            "fb.nodes.save_video": SimpleNamespace(**video),
+            "fb.py.h3_stitch": SimpleNamespace(**stitch),
+        }
+        with patch.dict(sys.modules, modules), tempfile.TemporaryDirectory() as directory:
+            cuts = runpy.run_path(str(SOURCE), run_name="fb.nodes.clip_stitcher")["latent_cuts"]
+            root = Path(directory)
+            tensors = {"latent_tensor": torch.zeros(1, 24, 37, 2, 2), "samples.1": torch.zeros(1)}
+            save_file(tensors, root / "a.latent")
+            (root / "a.mp4").touch()
+            links = {"before": "a.latent", "head": 22, "head_redraw": "Last 17"}
+            save_file(tensors, root / "b.latent", metadata={"manager_data": json.dumps({"h3_continuity": links})})
+            entries = [{"file": str(root / name)} for name in ("a.mp4", "missing.latent", "b.latent")]
+            rows = cuts(entries)
+            self.assertTrue(rows[1]["missing"])
+            self.assertEqual(rows[0]["end"], 124)
+            entries[1]["enabled"] = False
+            rows = cuts(entries)
+            self.assertEqual(rows[0]["preview"], str(root / "a.mp4"))
+            self.assertEqual((rows[0]["end"], rows[2]["start"]), (96, 11))
+            self.assertIsNone(rows[2]["preview"])
+            rows = cuts(entries[::-1])
+            self.assertEqual((rows[0]["end"], rows[2]["start"]), (124, 0))
 
     def test_trim_off_keeps_the_whole_clip(self):
         self.assertEqual(self.clip_span({"trim": False, "in_frame": 4, "out_frame": 8}, 20), (0, 20))
@@ -95,10 +157,6 @@ class ClipSpanTests(unittest.TestCase):
         self.assertEqual(suffix, ".mp4")
         self.assertIn("libx264", args)
         self.assertNotIn("-profile:v", args)
-
-    def test_metadata_is_the_first_clip_that_has_any(self):
-        self.assertEqual(self.first_metadata([{}, {"workflow": "{\"nodes\": []}"}]), json.dumps({"workflow": "{\"nodes\": []}"}))
-        self.assertEqual(self.first_metadata([{}, {}]), "")
 
 
 if __name__ == "__main__":

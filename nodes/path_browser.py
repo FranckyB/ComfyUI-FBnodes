@@ -322,6 +322,23 @@ async def latent_info(request):
     return server.web.json_response(info, headers={"Cache-Control": "no-store"})
 
 
+@server.PromptServer.instance.routes.post("/fbnodes/path-browser/latent-cuts")
+async def latent_cuts(request):
+    from .clip_stitcher import latent_cuts as read_cuts
+
+    try:
+        entries = await request.json()
+        if not isinstance(entries, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("file"), str) or not row["file"]
+            for row in entries
+        ):
+            return server.web.Response(status=400)
+        rows = await asyncio.to_thread(read_cuts, entries)
+    except (TypeError, ValueError):
+        return server.web.Response(status=422)
+    return server.web.json_response(rows, headers={"Cache-Control": "no-store"})
+
+
 def _latent_reference_preview(path, name):
     """Only read the first frame of a named image or video reference."""
     from PIL import Image

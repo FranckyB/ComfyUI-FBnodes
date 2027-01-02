@@ -131,9 +131,9 @@ const LATENT_COMPONENTS = [
 
 const CARDS = {
     MiniMaxH3ContinuityPlus: [
-        { widget: "head", label: "From before", kind: "select", title: "Frames held at the start" },
-        { widget: "tail", label: "From after", kind: "select", title: "Frames held at the end" },
-        { widget: "hold_audio", label: "Hold audio" },
+        { widget: "head", label: "Before hold", kind: "select", title: "Frames held from the previous shot" },
+        { widget: "tail", label: "After hold", kind: "select", title: "Frames held from the next shot" },
+        { widget: "hold_audio", label: "Hold audio", title: "Keep audio across the whole overlap, including redrawn frames." },
     ],
     CropAudioPlus: [
         { widget: "in_point", label: "In", suffix: "s" },
@@ -187,7 +187,7 @@ const CARDS = {
 
 // A short control does not need the wide card. A path or a stack of pairs does.
 const MIN_WIDTHS = {
-    MiniMaxH3ContinuityPlus: 300,
+    MiniMaxH3ContinuityPlus: 330,
     ApplyLoraPlus: 200,
     ApplyLTXLoraPlus: 200,
     SwitchAnyBool: 190,
@@ -209,10 +209,11 @@ app.registerExtension({
         chainCallback(nodeType.prototype, "onNodeCreated", function () {
             if (nodeData.name === "MiniMaxH3ContinuityPlus") {
                 helpBadge(this, [
-                    "Place between H3 conditioning and the sampler. Send positive to the guider and latent to the sampler.",
-                    "Choose a Load Latent+ for each optional role. Keystone adds its first frame as a reference. Before supplies the opening motion. After anchors the ending.",
+                    "Send model and positive through Continuity+ to the guider, and latent to the sampler. The model connection enables context noise and restores the held frames.",
+                    "Before anchors the opening. After anchors the ending. Keystone temporarily supplies the first held frame during sampling.",
+                    "Each connected side adds 17 frames to its hold for the transition. With 22 held, Before redraws the last 17 of a 39-frame overlap. After redraws the first 17.",
                     "Match the draft sizes. The two overlaps must leave room for new frames. Use Trim H3 Overlap+ on a separate branch for editing.",
-                    "Enable Data in Save Video+ and connect the sampled latent to keep these links for H3 Upscaler+.",
+                    "Enable Data in Save Video+ and connect the sampled latent to keep these links for H3 Batch Upscaler+.",
                 ]);
             }
             if (cardName === "SaveLatentPlus") {
